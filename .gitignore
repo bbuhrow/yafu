@@ -52,3 +52,5 @@ config.mk
 # BEGIN oh-my-opencode-slim clonedeps
 .slim/clonedeps/repos/
 # END oh-my-opencode-slim clonedeps
+# lasieve5_64 Windows BOINC build output (build_boinc_windows.sh)
+/factor/lasieve5_64/boinc-win/
