@@ -1,11 +1,11 @@
 /*
 cpu_dispatch.c -- one executable, two copies of the siever.
 
-build_boinc_windows.sh links a generic (x86-64) and an AVX-512 (x86-64-v4,
-AVX512_ALL=1) build of gnfs-lasieve4I<n>e into a single executable.  The
-AVX-512 copy's symbols are renamed (its main becomes lasieve_main_avx512),
-the generic copy's main becomes lasieve_main_generic, and this file supplies
-the real main(), which picks one at startup.
+build_boinc_windows.sh and build_boinc_linux.sh link a generic (x86-64) and
+an AVX-512 (x86-64-v4, AVX512_ALL=1) build of gnfs-lasieve4I<n>e into a
+single executable.  The AVX-512 copy's symbols are renamed (its main becomes
+lasieve_main_avx512), the generic copy's main becomes lasieve_main_generic,
+and this file supplies the real main(), which picks one at startup.
 
 Selection:
   --cpu=auto     (default) AVX-512 if the CPU has everything the x86-64-v4

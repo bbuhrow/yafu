@@ -331,9 +331,10 @@ gnfs-lasieve4I%e: $(LASIEVE_E_PREREQS)
 	$(LINK) $(CFLAGS) -o $@ $^ $(GMP_LIB) $(BOINC_LIBS) -lm
 
 # Everything gnfs-lasieve4I%e links except GMP, BOINC and the C runtime, as a
-# single relocatable object.  build_boinc_windows.sh renames the symbols of
-# one flavour's .ro and links two flavours into one executable that picks
-# the AVX-512 or generic code path at startup (cpu_dispatch.c).
+# single relocatable object.  build_boinc_windows.sh and build_boinc_linux.sh
+# rename the symbols of one flavour's .ro and link two flavours into one
+# executable that picks the AVX-512 or generic code path at startup
+# (cpu_dispatch.c).
 gnfs-lasieve4I%e.ro: $(LASIEVE_E_PREREQS)
 	$(CC) $(TARGET_FLAGS) -nostdlib -r -o $@ $^
 

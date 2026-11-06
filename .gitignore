@@ -54,5 +54,8 @@ config.mk
 # END oh-my-opencode-slim clonedeps
 # lasieve5_64 Windows BOINC build output (build_boinc_windows.sh)
 # lasieve5_64 BOINC build output (build_boinc_windows.sh, build_boinc_mac.sh)
+# lasieve5_64 BOINC build output (build_boinc_windows.sh, build_boinc_mac.sh,
+# build_boinc_linux.sh)
 /factor/lasieve5_64/boinc-win/
 /factor/lasieve5_64/boinc-mac/
+/factor/lasieve5_64/boinc-linux/
