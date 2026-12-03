@@ -301,11 +301,6 @@ static void nfs_run(fact_obj_t *fobj)
                 (uint32_t)fobj->THREADS, (uint32_t)0, nfs_args);
 			fobj->nfs_obj.mobj = obj;
 
-			if (fobj->nfs_obj.cadoMsieve) {
-				nfs_state = NFS_STATE_CADO;
-				break;
-			}
-
 			// initialize these before checking existing files.  If poly
 			// select is resumed they will be changed by check_existing_files.
 			job.last_leading_coeff = 0;
@@ -324,7 +319,7 @@ static void nfs_run(fact_obj_t *fobj)
 
 			// before we get started, check to make sure we can find ggnfs sievers
 			// if we are going to be doing sieving
-            if (check_for_sievers(fobj, 1) == 1)
+            if (!fobj->nfs_obj.cadoMsieve && check_for_sievers(fobj, 1) == 1)
             {
                 nfs_state = NFS_STATE_DONE;
             }
