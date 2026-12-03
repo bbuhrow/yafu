@@ -1750,30 +1750,30 @@ void nfs_set_sievername(fact_obj_t* fobj, nfs_job_t* job)
 
 int est_gnfs_size(nfs_job_t *job)
 {
+	double difficulty;
+
 	if (job->snfs == NULL)
 		return 999999;
 	else if ((job->snfs->difficulty < 0) || (job->snfs->difficulty > 512))
 		return 999999;
-    else
-    {
-        if (job->snfs->sdifficulty > job->snfs->difficulty)
-            return  (int)(0.56 * job->snfs->sdifficulty + 30);
-        else
-            return  (int)(0.56 * job->snfs->difficulty + 30);
-    }
-		
+
+	difficulty = (job->snfs->sdifficulty > job->snfs->difficulty) ?
+		job->snfs->sdifficulty : job->snfs->difficulty;
+	return (int)(0.56 * difficulty + 30.5);
 }
 
 int est_gnfs_size_via_poly(snfs_t *job)
 {
 	// keep this consistent with est_gnfs_size(), which nfs() uses to decide
 	// snfs vs. gnfs: factor() must reach the same decision.
+	double difficulty;
+
 	if ((job->difficulty < 0) || (job->difficulty > 512))
 		return 999999;
-	else if (job->sdifficulty > job->difficulty)
-		return  (int)(0.56 * job->sdifficulty + 30);
-	else
-		return  (int)(0.56*job->difficulty + 30);
+
+	difficulty = (job->sdifficulty > job->difficulty) ?
+		job->sdifficulty : job->difficulty;
+	return (int)(0.56 * difficulty + 30.5);
 }
 
 double** gnfs_table;
