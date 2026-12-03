@@ -214,6 +214,7 @@ typedef struct {
     int npieces;          /* new factor-list entries from splits, or ANY    */
     int degree;           /* algebraic degree, or ANY                       */
     double difficulty;    /* SNFS difficulty (+-0.01), or < 0 for ANY        */
+    int form_exp;          /* expected SNFS form exponent, or 0 to ignore     */
 } snfs_case;
 
 /* the Phi_63(10) * Phi_126(10) product: divides 10^126 - 1, draws one factor
@@ -273,6 +274,9 @@ static const snfs_case cases[] = {
     { "luc_aurif_515",  "luc(515)",    NULL, SNFS_LUCAS, ST_POLY, 44, 2, 4, 42.07 },
     { "luc_aurif_1005", "luc(1005)",   NULL, SNFS_LUCAS, ST_POLY, 55, 4, 4, 83.03 },
     { "luc_aurif_1495", "luc(1495)",   NULL, SNFS_LUCAS, ST_POLY, 112, 3, 4, 123.99 },
+    { "hcunn_brent_coeff", "5^11*11^143+1", NULL, SNFS_H_CUNNINGHAM, ST_POLY, ANY, ANY, ANY, -1, 11 },
+    { "brent_negative_even_root", "11^132+25", "11^132+25", SNFS_BRENT, ANY, ANY, ANY, ANY, -1 },
+    { "brent_power_not_divisible", "11^132+78125", "11^132+78125", SNFS_BRENT, ANY, ANY, ANY, ANY, -1 },
 };
 #define NCASES ((int)(sizeof cases / sizeof cases[0]))
 
@@ -360,6 +364,9 @@ static void snfs_case_run(tk_ctx *tk, const snfs_case *c)
         TK_CHECKF(tk, s->poly->rat.degree == 1, "%s: rational poly degree %u", c->expr,
             s->poly->rat.degree);
         TK_CHECKF(tk, deg >= 2 && deg <= 8, "%s: algebraic degree %d", c->expr, deg);
+        if (c->form_exp > 0)
+            TK_CHECKF(tk, s->exp1 == c->form_exp,
+                "%s: SNFS form exponent %d, expected %d", c->expr, s->exp1, c->form_exp);
 
         mpz_set(Y0, s->poly->rat.coeff[0]);
         mpz_set(Y1, s->poly->rat.coeff[1]);
@@ -413,7 +420,7 @@ CASE_FN(12) CASE_FN(13) CASE_FN(14) CASE_FN(15) CASE_FN(16) CASE_FN(17)
 CASE_FN(18) CASE_FN(19) CASE_FN(20) CASE_FN(21) CASE_FN(22) CASE_FN(23)
 CASE_FN(24) CASE_FN(25) CASE_FN(26) CASE_FN(27) CASE_FN(28) CASE_FN(29)
 CASE_FN(30) CASE_FN(31) CASE_FN(32) CASE_FN(33) CASE_FN(34) CASE_FN(35)
-CASE_FN(36)
+CASE_FN(36) CASE_FN(37) CASE_FN(38) CASE_FN(39)
 
 /* ------------------------------------------------------------------ *
  * Black-box: run the yafu binary
@@ -945,6 +952,9 @@ static const tk_test tk__snfs_tests[] = {
     { "luc_aurif_515",  t_case_34, "fast snfs integration lucas" },
     { "luc_aurif_1005", t_case_35, "fast snfs integration lucas" },
     { "luc_aurif_1495", t_case_36, "fast snfs integration lucas" },
+    { "hcunn_brent_coeff", t_case_37, "fast snfs integration" },
+    { "brent_negative_even_root", t_case_38, "fast snfs integration" },
+    { "brent_power_not_divisible", t_case_39, "fast snfs integration" },
     { "cli_snfs_default", t_cli_snfs_default, "snfs integration cli" },
     { "cli_gnfs_flag",    t_cli_gnfs_flag,    "snfs integration cli" },
     { "cli_snfs_xover",   t_cli_snfs_xover,   "snfs integration cli" },

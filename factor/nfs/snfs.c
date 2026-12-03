@@ -520,6 +520,66 @@ void skew_snfs_params(fact_obj_t *fobj, nfs_job_t *job)
 	return;
 }
 
+static int try_homogeneous_binomial_form(mpz_t base, int exponent, int leading_coeff,
+	mpz_t subtrahend, mpz_t n, snfs_t* form)
+{
+	int degree, max_degree;
+	mpz_t root, coeff_root, coeff;
+
+	if (leading_coeff <= 0 ||
+		((leading_coeff > 1) && (mpz_cmpabs_ui(subtrahend, 1) != 0)) ||
+		((leading_coeff == 1) && (mpz_cmpabs_ui(subtrahend, 2) < 0)))
+		return 0;
+
+	max_degree = exponent;
+	mpz_init_set_ui(coeff, (unsigned long)leading_coeff);
+	if (leading_coeff > 1)
+	{
+		int coeff_max_degree = (int)mpz_sizeinbase(coeff, 2) - 1;
+		if (coeff_max_degree < max_degree)
+			max_degree = coeff_max_degree;
+	}
+	if (mpz_cmpabs_ui(subtrahend, 1) > 0)
+	{
+		int subtrahend_max_degree = (int)mpz_sizeinbase(subtrahend, 2) - 1;
+		if (subtrahend_max_degree < max_degree)
+			max_degree = subtrahend_max_degree;
+	}
+
+	mpz_init(root);
+	mpz_init(coeff_root);
+	for (degree = 4; degree <= max_degree; degree++)
+	{
+		if ((exponent % degree) != 0)
+			continue;
+		if ((mpz_sgn(subtrahend) < 0) && ((degree & 1) == 0))
+			continue;
+		if (!mpz_root(coeff_root, coeff, (unsigned long)degree))
+			continue;
+		if (!mpz_root(root, subtrahend, (unsigned long)degree))
+			continue;
+
+		form->form_type = SNFS_H_CUNNINGHAM;
+		form->coeff1 = 1;
+		form->coeff2 = (mpz_sgn(root) < 0) ? 1 : -1;
+		form->exp1 = degree;
+		mpz_pow_ui(form->base1, base, (unsigned long)(exponent / degree));
+		mpz_mul(form->base1, form->base1, coeff_root);
+		mpz_abs(form->base2, root);
+		mpz_set(form->n, n);
+
+		mpz_clear(root);
+		mpz_clear(coeff_root);
+		mpz_clear(coeff);
+		return 1;
+	}
+
+	mpz_clear(root);
+	mpz_clear(coeff_root);
+	mpz_clear(coeff);
+	return 0;
+}
+
 int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 {
 	int i,j,maxa,maxb,startb;
@@ -643,6 +703,12 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 
 				//printf("c1 = %d, i = %d, j = %d, c2 = %d\n", c1, i, j, c2);
 
+				mpz_set_si(q, c2);
+				if (sign == POSITIVE)
+					mpz_neg(q, q);
+				if (try_homogeneous_binomial_form(b, j, c1, q, n, form))
+					goto done;
+
 				// note: an even exponent with a -1 constant term is NOT halved
 				// here.  b^(2k) - 1 = (b^k - 1)(b^k + 1) and n may draw factors
 				// from either half; remove_algebraic_factors() splits n along
@@ -719,6 +785,12 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 						logprint_oc(flogname, "a", "nfs: input divides %d^%d - %d\n", i, j, c2);
 					}
 				}
+
+				mpz_set_ui(q, (unsigned long)c2);
+				if (sign == POSITIVE)
+					mpz_neg(q, q);
+				if (try_homogeneous_binomial_form(b, j, 1, q, n, form))
+					goto done;
 
 				// j is the smallest exponent with n | i^j +/- c2, so for
 				// c2 == 1 and even j, n does not divide i^(j/2) +/- 1: never
@@ -817,6 +889,14 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
             logprint_oc(flogname, "a", "nfs: input divides %s^%d + %s\n",
                 mpz_get_str(s, 10, b), i, mpz_get_str(s2, 10, p));
 
+			mpz_neg(q, p);
+			if (try_homogeneous_binomial_form(b, i, 1, q, n, form))
+			{
+				free(s);
+				free(s2);
+				goto done;
+			}
+
             form->form_type = SNFS_BRENT;
             form->coeff1 = 1;
             mpz_set(form->base1, b);
@@ -846,6 +926,13 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
             logprint_oc(flogname, "a", "nfs: input divides %s^%d - %s\n", 
                 mpz_get_str(s, 10, b), i, mpz_get_str(s2, 10, p));
             
+			if (try_homogeneous_binomial_form(b, i, 1, p, n, form))
+			{
+				free(s);
+				free(s2);
+				goto done;
+			}
+
 			form->form_type = SNFS_BRENT;
 			form->coeff1 = 1;
 			mpz_set(form->base1, b);
