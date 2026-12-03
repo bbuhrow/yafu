@@ -277,6 +277,7 @@ static const snfs_case cases[] = {
     { "hcunn_brent_coeff", "5^11*11^143+1", NULL, SNFS_H_CUNNINGHAM, ST_POLY, ANY, ANY, ANY, -1, 11 },
     { "brent_negative_even_root", "11^132+25", "11^132+25", SNFS_BRENT, ANY, ANY, ANY, ANY, -1 },
     { "brent_power_not_divisible", "11^132+78125", "11^132+78125", SNFS_BRENT, ANY, ANY, ANY, ANY, -1 },
+    { "xyyxf_hcunn_11", "11^165-165^11", NULL, SNFS_XYYXF, ST_POLY, ANY, ANY, 5, -1 },
 };
 #define NCASES ((int)(sizeof cases / sizeof cases[0]))
 
@@ -420,7 +421,7 @@ CASE_FN(12) CASE_FN(13) CASE_FN(14) CASE_FN(15) CASE_FN(16) CASE_FN(17)
 CASE_FN(18) CASE_FN(19) CASE_FN(20) CASE_FN(21) CASE_FN(22) CASE_FN(23)
 CASE_FN(24) CASE_FN(25) CASE_FN(26) CASE_FN(27) CASE_FN(28) CASE_FN(29)
 CASE_FN(30) CASE_FN(31) CASE_FN(32) CASE_FN(33) CASE_FN(34) CASE_FN(35)
-CASE_FN(36) CASE_FN(37) CASE_FN(38) CASE_FN(39)
+CASE_FN(36) CASE_FN(37) CASE_FN(38) CASE_FN(39) CASE_FN(40)
 
 /* ------------------------------------------------------------------ *
  * Black-box: run the yafu binary
@@ -955,6 +956,7 @@ static const tk_test tk__snfs_tests[] = {
     { "hcunn_brent_coeff", t_case_37, "fast snfs integration" },
     { "brent_negative_even_root", t_case_38, "fast snfs integration" },
     { "brent_power_not_divisible", t_case_39, "fast snfs integration" },
+    { "xyyxf_hcunn_11", t_case_40, "fast snfs integration xyyxf_hcunn" },
     { "cli_snfs_default", t_cli_snfs_default, "snfs integration cli" },
     { "cli_gnfs_flag",    t_cli_gnfs_flag,    "snfs integration cli" },
     { "cli_snfs_xover",   t_cli_snfs_xover,   "snfs integration cli" },

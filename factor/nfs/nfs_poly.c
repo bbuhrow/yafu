@@ -26,6 +26,91 @@ benefit from your work.
 
 #ifdef USE_NFS
 
+static int snfs_totient(int n)
+{
+	int result = n, p;
+
+	for (p = 2; p * p <= n; p++)
+	{
+		if ((n % p) == 0)
+		{
+			result -= result / p;
+			do
+			{
+				n /= p;
+			} while ((n % p) == 0);
+		}
+	}
+	if (n > 1)
+		result -= result / n;
+	return result;
+}
+
+static int xyyxf_to_hcunningham(snfs_t* poly)
+{
+	int gcd, a, b, d, best_d = 0, best_phi = 0;
+	mpz_t positive_base, negative_base;
+
+	if ((poly->form_type != SNFS_XYYXF) ||
+		(abs(poly->coeff1) != 1) || (abs(poly->coeff2) != 1) ||
+		(poly->coeff1 == poly->coeff2))
+		return 0;
+
+	a = poly->exp1;
+	b = poly->exp2;
+	while (b != 0)
+	{
+		int r = a % b;
+		a = b;
+		b = r;
+	}
+	gcd = a;
+
+	for (d = 2; d <= gcd; d++)
+	{
+		int phi;
+		if ((gcd % d) != 0)
+			continue;
+		phi = snfs_totient(d);
+		if ((phi >= 4) && (phi <= 12) && (phi > best_phi))
+		{
+			best_d = d;
+			best_phi = phi;
+		}
+	}
+	if (best_d == 0)
+		return 0;
+
+	mpz_init(positive_base);
+	mpz_init(negative_base);
+	if (poly->coeff1 > 0)
+	{
+		mpz_set(positive_base, poly->base1);
+		mpz_pow_ui(positive_base, positive_base, (unsigned long)(poly->exp1 / best_d));
+		mpz_set(negative_base, poly->base2);
+		mpz_pow_ui(negative_base, negative_base, (unsigned long)(poly->exp2 / best_d));
+	}
+	else
+	{
+		mpz_set(positive_base, poly->base2);
+		mpz_pow_ui(positive_base, positive_base, (unsigned long)(poly->exp2 / best_d));
+		mpz_set(negative_base, poly->base1);
+		mpz_pow_ui(negative_base, negative_base, (unsigned long)(poly->exp1 / best_d));
+	}
+
+	mpz_set(poly->base1, positive_base);
+	mpz_set(poly->base2, negative_base);
+	poly->exp1 = best_d;
+	poly->exp2 = 0;
+	poly->coeff1 = 1;
+	poly->coeff2 = -1;
+	poly->form_type = SNFS_H_CUNNINGHAM;
+
+	mpz_clear(positive_base);
+	mpz_clear(negative_base);
+	return 1;
+}
+
 
 /* parameters */
 typedef struct {
@@ -232,7 +317,7 @@ snfs_t * snfs_find_form(fact_obj_t *fobj, mpz_t n)
 int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optimize_poly)
 {
 	snfs_t* poly, * polys = NULL;
-	int i, npoly, npoly_gen = 0;
+	int i, npoly, npoly_gen = 0, converted_xyyxf;
 	FILE *f;
 	nfs_job_t *jobs, *best;
 
@@ -267,6 +352,8 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		job->snfs = NULL;
 		return 0;
 	}
+
+	converted_xyyxf = xyyxf_to_hcunningham(poly);
 
 	// todo: move this and subsequent dealing with primitive factors out of here.  
 	// if the user is calling snfs or nfs and we find primitive factors we should maybe
@@ -342,6 +429,19 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 	else
 	{
 		polys = gen_brent_poly(fobj, poly, &npoly);
+	}
+
+	if (converted_xyyxf)
+	{
+		// The H-Cunningham difficulty heuristic assumes small bases.  A converted
+		// XYYXF form can have a large second base, so keep its estimate at least
+		// as large as the actual cofactor size.
+		double input_digits = (double)gmp_base10(poly->n);
+		for (i = 0; i < npoly; i++)
+		{
+			if (polys[i].difficulty < input_digits)
+				polys[i].difficulty = input_digits;
+		}
 	}
 
 	// everything generated is cleared at the end, whatever survives the

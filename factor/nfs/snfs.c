@@ -1098,6 +1098,34 @@ void find_xyyxf_form(mpz_t n, snfs_t *form, int verbose, char *flogname)
 				mpz_set(form->n, n);
 				goto done;
 			}
+
+		}
+	}
+
+	for (x=3; x<maxx; x++)
+	{
+		mpz_set_ui(xy, (unsigned long)x);
+		for (y=2; y<x; y++)
+		{
+			mpz_mul_ui(xy, xy, (unsigned long)x);
+			mpz_set_ui(yx, (unsigned long)y);
+			mpz_pow_ui(yx, yx, (unsigned long)x);
+
+			mpz_sub(g, xy, yx);
+			if (mpz_cmpabs(g, n) == 0)
+			{
+				if (verbose >= 0) printf("nfs: input divides %d^%d - %d^%d\n", x, y, y, x);
+				logprint_oc(flogname, "a", "nfs: input divides %d^%d - %d^%d\n", x, y, y, x);
+				form->form_type = SNFS_XYYXF;
+				mpz_set_ui(form->base1, (unsigned long)x);
+				mpz_set_ui(form->base2, (unsigned long)y);
+				form->exp1 = y;
+				form->exp2 = x;
+				form->coeff1 = 1;
+				form->coeff2 = -1;
+				mpz_set(form->n, n);
+				goto done;
+			}
 		}
 	}
 
