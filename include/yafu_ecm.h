@@ -67,6 +67,9 @@ extern void avxecm_rns_free_fixed(void *fx);
 extern int avxecm_s2fft_plan(uint32_t nbits, uint64_t B1, uint64_t B2, int threads,
     double mem_mb, int auto_b2, int bs, int edw_stage1,
     uint64_t *B2out, int *bsout, double *pairs);
+// the same for the EDS stage 2 (avxecm_stage2eds.h)
+extern int avxecm_s2eds_plan(uint32_t nbits, uint64_t B1, uint64_t B2, int threads,
+    double mem_mb, int auto_b2, int edw_stage1, uint64_t *B2out);
 extern void vecPM1(fact_obj_t* fobj);
 
 /* ============================ interface to utilities and table data ============================ */

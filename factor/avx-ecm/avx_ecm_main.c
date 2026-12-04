@@ -31,6 +31,7 @@ either expressed or implied, of the FreeBSD Project.
 #include "yafu_ecm.h"
 #include "avx_ecm.h"
 #include "avxecm_stage2fft.h"
+#include "avxecm_stage2eds.h"
 #include "soe.h"
 #include "gmp.h"
 #include "ytools.h"
@@ -52,7 +53,8 @@ either expressed or implied, of the FreeBSD Project.
 
 
 UNUSED_VAR static int debugctr = 0;
-void thread_init(thread_data_t* tdata, vec_monty_t* mdata, uint64_t B1, uint64_t B2);
+void thread_init(thread_data_t* tdata, vec_monty_t* mdata, uint64_t B1, uint64_t B2,
+    int pair_small);
 void test_vecarith(int numbits, int iterations, int validate);
 void vec_bench(int lo_words, int hi_words, int step_words, int reps, int validate);
 
@@ -861,7 +863,8 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
     for (i = 0; i < threads; i++)
     {
         int j;
-        thread_init(&tdata[i], montyconst, tdata[0].STAGE1_MAX, tdata[0].STAGE2_MAX);
+        thread_init(&tdata[i], montyconst, tdata[0].STAGE1_MAX, tdata[0].STAGE2_MAX,
+            fobj->ecm_obj.avx_stg2_fft != 0);
         tdata[i].curves = numcurves_per_thread;
         tdata[i].tid = i;
         tdata[i].numfactors = 0;
@@ -945,6 +948,7 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
     // backend, the base Mersenne number for Mersenne inputs)
     {
         struct avxecm_s2fft_s *s2 = NULL;
+        struct avxecm_s2eds_s *s2e = NULL;
         if (tdata[0].DO_STAGE2 && fobj->ecm_obj.avx_stg2_fft &&
             (tdata[0].STAGE2_MAX > tdata[0].STAGE1_MAX))
         {
@@ -957,11 +961,35 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
             int bs = fobj->ecm_obj.avx_stg2_bs;
             if (bs == AVXECM_BS_DEFAULT)
                 bs = auto_b2 ? AVXECM_BS_AUTO : 0;
-            s2 = avxecm_s2fft_setup(M, tdata[0].STAGE1_MAX, tdata[0].STAGE2_MAX,
-                (int)threads, (double)fobj->ecm_obj.avx_stg2_mem, auto_b2, bs,
-                fobj->ecm_obj.avx_curve == AVXECM_CURVE_EDW4X, verbose);
+            // EDS continuation unless FFT was asked for, or a Brent-Suyama
+            // polynomial (an FFT-only feature) was given explicitly
+            int use_eds = fobj->ecm_obj.avx_stg2_eds &&
+                ((fobj->ecm_obj.avx_stg2_bs == AVXECM_BS_DEFAULT) || (fobj->ecm_obj.avx_stg2_bs == 0));
+            if (fobj->ecm_obj.avx_stg2_eds && !use_eds && (verbose > 0))
+                printf("ecm: Brent-Suyama requested: using the FFT stage 2\n");
+            if (use_eds)
+            {
+                // EDS continuation (experimental): B2 as requested, or
+                // with -avxecm_stg2 2 chosen for the memory limit (no
+                // Brent-Suyama)
+                s2e = avxecm_s2eds_setup(M, tdata[0].STAGE1_MAX, tdata[0].STAGE2_MAX,
+                    (int)threads, (double)fobj->ecm_obj.avx_stg2_mem, auto_b2,
+                    fobj->ecm_obj.avx_curve == AVXECM_CURVE_EDW4X, verbose);
+                if ((s2e == NULL) && (verbose > 0))
+                    printf("ecm: EDS stage 2 unavailable for these parameters, using FFT\n");
+            }
+            if (s2e == NULL)
+                s2 = avxecm_s2fft_setup(M, tdata[0].STAGE1_MAX, tdata[0].STAGE2_MAX,
+                    (int)threads, (double)fobj->ecm_obj.avx_stg2_mem, auto_b2, bs,
+                    fobj->ecm_obj.avx_curve == AVXECM_CURVE_EDW4X, verbose);
             mpz_clear(M);
-            if (s2 != NULL)
+            if (s2e != NULL)
+            {
+                B2 = avxecm_s2eds_B2(s2e);
+                for (i = 0; i < threads; i++)
+                    tdata[i].STAGE2_MAX = B2;
+            }
+            else if (s2 != NULL)
             {
                 B2 = avxecm_s2fft_B2(s2);
                 for (i = 0; i < threads; i++)
@@ -973,7 +1001,10 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
             }
         }
         for (i = 0; i < threads; i++)
+        {
             tdata[i].s2fft = s2;
+            tdata[i].s2eds = s2e;
+        }
 
         // the curves as they will run, for the t-level accounting
         // (ecm_prob.h; the caller records them with the curve count)
@@ -987,6 +1018,8 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
             cp->nr = 0;
             if (!tdata[0].DO_STAGE2 || (tdata[0].STAGE2_MAX <= tdata[0].STAGE1_MAX))
                 cp->B2 = cp->B1;
+            else if (s2e != NULL)
+                cp->B2 = (double)avxecm_s2eds_B2(s2e);  // no Brent-Suyama
             else if (s2 != NULL)
             {
                 uint64_t cB2;
@@ -1250,12 +1283,18 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
     vec_monty_free(montyconst);
 	free(montyconst);
     avxecm_s2fft_free(tdata[0].s2fft);
+    avxecm_s2eds_free(tdata[0].s2eds);
     free(tdata);
 
 	return;
 }
 
-void thread_init(thread_data_t *tdata, vec_monty_t *mdata, uint64_t B1, uint64_t B2)
+// pair_small: a stage 2 continuation (FFT or EDS) is requested, so the
+// pairing stage 2's tables (Pa, Pb: ~100 MB per thread at 1024 bits for a
+// large B2) are kept minimal (U = 1); they are used only if the
+// continuation turns out unavailable
+void thread_init(thread_data_t *tdata, vec_monty_t *mdata, uint64_t B1, uint64_t B2,
+    int pair_small)
 {    
     int i, j;
 
@@ -1324,7 +1363,7 @@ void thread_init(thread_data_t *tdata, vec_monty_t *mdata, uint64_t B1, uint64_t
     int numinv;
     double addcost, invcost;
     double best = 99999999999.;
-    int bestU = 4;
+    int bestU = pair_small ? 1 : 4;
 
 
 #ifdef TARGET_KNL
@@ -1332,9 +1371,9 @@ void thread_init(thread_data_t *tdata, vec_monty_t *mdata, uint64_t B1, uint64_t
     // is more significant.  At B1=3M or above the max U is probably best.
     // If memory is an issue beyond the timings, then U will have to
     // be smaller.  (e.g., if we do a -maxmem option).
-    for (i = 1; i < 6; i++)
+    for (i = 1; i < (pair_small ? 1 : 6); i++)
 #else
-    for (i = 1; i < 8; i++)
+    for (i = 1; i < (pair_small ? 1 : 8); i++)
 #endif
     {
         double paircost;

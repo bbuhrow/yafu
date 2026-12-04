@@ -9,6 +9,9 @@ memory and the choice of B2 (§11), native-FP NTT for non-IFMA (§12),
 conversions, cache blocking and the per-ISA cost model (§13), Brent-Suyama
 and the automatic polynomial choice (§14). Open items: §10 (list), §13.6,
 §14.10.
+Since 2026-12-03 the EDS continuation (`docs/avxecm_stage2_eds_design.md`)
+is the default; this one is selected with `-avxecm_fft`, or automatically
+when a Brent-Suyama polynomial is requested with `-avxecm_bs`.
 References: Montgomery, *An FFT Extension of the Elliptic Curve Method of
 Factorization* (dissertation, 1992), ch. 3-5; Montgomery, *Speeding the
 Pollard and Elliptic Curve Methods of Factorization* (1987), §4-5;

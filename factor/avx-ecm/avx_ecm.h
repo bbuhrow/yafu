@@ -1285,6 +1285,7 @@ typedef struct
     uint32_t PRIME_RANGE;
     int DO_STAGE2;
     struct avxecm_s2fft_s *s2fft;   // FFT stage 2 (shared; NULL: pairing)
+    struct avxecm_s2eds_s *s2eds;   // EDS stage 2 (shared; replaces s2fft when set)
     int curve_type;                 // AVXECM_CURVE_*
 } thread_data_t;
 
@@ -1298,6 +1299,8 @@ typedef struct
 
 void vececm(thread_data_t *tdata);
 int avxecm_s2fft_run(struct avxecm_s2fft_s *s, int tid, vec_monty_t *mdata,
+    ecm_work *work, ecm_pt *P, int verbose);
+int avxecm_s2eds_run(struct avxecm_s2eds_s *s, int tid, vec_monty_t *mdata,
     ecm_work *work, ecm_pt *P, int verbose);
 void vec_ecm_pt_init(ecm_pt *pt, uint32_t words);
 void vec_ecm_pt_free(ecm_pt *pt);

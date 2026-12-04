@@ -978,6 +978,7 @@ ECM_SRCS = \
     arith/vecpoly/vp_kern.c \
     arith/vecpoly/vp_poly.c \
     factor/avx-ecm/avxecm_stage2fft.c \
+    factor/avx-ecm/avxecm_stage2eds.c \
     factor/avx-ecm/avxecm_edwards.c
 
 # FP-emulated vector kernels: the AVX2 versions switch MXCSR to round toward

@@ -125,12 +125,17 @@ typedef struct
 vp_ctx_t *vp_ctx_init(mpz_t N, int n, int logLmax);
 void vp_ctx_free(vp_ctx_t *ctx);
 vp_work_t *vp_work_init(vp_ctx_t *ctx);
+#define VP_WORK_NTT_ONLY 1      // vp_work_init2: no w->grp, no w->tmp[]
+#define VP_WORK_NO_NTT   2      // with NTT_ONLY: no w->ntt either (the caller
+                                // runs the kernels on its own buffers)
+vp_work_t *vp_work_init2(vp_ctx_t *ctx, int flags);
 void vp_work_free(vp_work_t *w);
 // NTT primes needed for n words and transforms up to 2^logLmax
 int vp_nprimes(int n, int logLmax);
 // bytes owned by a context (shared by all threads) / by one work area
 size_t vp_ctx_bytes(int n, int K, int logLmax);
 size_t vp_work_bytes(int n, int K, int logLmax);
+size_t vp_work_bytes2(int n, int K, int logLmax, int flags);
 uint64_t *vp_alloc(size_t ncoef, int n);    // ncoef coefficients, zeroed
 void vp_free(uint64_t *a);
 // lane values <-> integers (no Montgomery conversion)
@@ -159,6 +164,10 @@ int vpk_fp_ntt(void);
 // (all values Montgomery products) into coefficients a[0..count-1]
 void vpk_from_ntt(const vp_ctx_t *ctx, uint64_t *a, const uint64_t *v,
     uint32_t L, uint32_t start, uint32_t count);
+// the same with the residues of prime i at v + i stride 8 (stride >= start +
+// count; e.g. only the needed outputs of each prime's transform kept)
+void vpk_from_ntt_s(const vp_ctx_t *ctx, uint64_t *a, const uint64_t *v,
+    uint32_t stride, uint32_t L, uint32_t start, uint32_t count);
 // coefficient arithmetic mod 2N on [0, 2N): c = a + b, a - b, -a
 void vpk_add(const vp_ctx_t *ctx, uint64_t *c, const uint64_t *a,
     const uint64_t *b, uint32_t cnt);

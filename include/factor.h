@@ -202,6 +202,7 @@ typedef struct
     int avx_stg2_fft;       // AVX-ECM stage 2: 1 FFT continuation, 0 pairing
     double avx_stg2_mem;    // AVX-ECM FFT stage 2: MB per thread
     int avx_stg2_bs;        // AVX-ECM FFT stage 2 Brent-Suyama: 0 off, S > 1 x^S, S < -1 Dickson D_|S|
+    int avx_stg2_eds;       // AVX-ECM stage 2 continuation (avx_stg2_fft > 0): 1 EDS (default), 0 FFT
     int avx_curve;          // AVX-ECM curves: 0 Suyama, 1/2 Edwards family (iv), x-only / Edwards stage 1
 	char ecm_path[1024];
 	int use_external;

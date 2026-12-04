@@ -564,6 +564,31 @@ static int s2_auto_bs(int n, uint64_t B1, uint64_t B2, int threads, double cap, 
     return bbs;
 }
 
+// ---- shared with the EDS continuation (avxecm_stage2eds.c), which
+// chooses its automatic B2 by the same criterion ----
+
+// predicted stage 1 cost in template mulmods per unit of B1
+double avxecm_s2_c1(int edw_stage1)
+{
+    return edw_stage1 ? s2m.c1e : s2m.c1;
+}
+
+double avxecm_s2_target_digits(double B1)
+{
+    return s2_target_digits(B1);
+}
+
+// s2_prob without Brent-Suyama, for a factor of the given digits (the rho
+// table is built on the first call and kept; callers: the main thread)
+double avxecm_s2_prob(double digits, double B1, double B2)
+{
+    static double *r = NULL;
+    static int len = 0;
+    if (r == NULL)
+        r = s2_rho_table(&len);
+    return s2_prob(r, len, digits * log(10.0), B1, B2, 0, 0);
+}
+
 // The configuration avxecm_s2fft_setup builds, for a modulus of n words.
 // Order: resolve the polynomial option; automatic B2 (with the polynomial
 // when bs is AVXECM_BS_AUTO) or, for a fixed B2, the automatic polynomial;

@@ -274,8 +274,12 @@ void vec_ecm_stage2_fft_work_fcn(void *vptr)
     uint32_t tid = (uint32_t)tpdata->tindex;
     int verbose = (tid == 0) ? udata[tid].verbose : 0;
 
-    avxecm_s2fft_run(udata[tid].s2fft, (int)tid, udata[tid].mdata, udata[tid].work,
-        udata[tid].P, verbose);
+    if (udata[tid].s2eds != NULL)
+        avxecm_s2eds_run(udata[tid].s2eds, (int)tid, udata[tid].mdata, udata[tid].work,
+            udata[tid].P, verbose);
+    else
+        avxecm_s2fft_run(udata[tid].s2fft, (int)tid, udata[tid].mdata, udata[tid].work,
+            udata[tid].P, verbose);
 
     return;
 }
@@ -2911,9 +2915,10 @@ void vececm(thread_data_t* tdata)
 
         if (DO_STAGE2)
         {
-            if (tdata[0].s2fft != NULL)
+            if ((tdata[0].s2fft != NULL) || (tdata[0].s2eds != NULL))
             {
-                // FFT continuation (avxecm_stage2fft.c), one call per thread
+                // FFT or EDS continuation (avxecm_stage2fft.c / avxecm_stage2eds.c),
+                // one call per thread
                 gettimeofday(&startt, NULL);
                 for (i = 0; i < threads; i++)
                 {
@@ -2925,7 +2930,8 @@ void vececm(thread_data_t* tdata)
                 t_time = ytools_difftime(&startt, &stopt);
                 if (verbose > 1)
                 {
-                    printf("Stage 2 (FFT) took %1.4f seconds\n", t_time);
+                    printf("Stage 2 (%s) took %1.4f seconds\n",
+                        tdata[0].s2eds != NULL ? "EDS" : "FFT", t_time);
                 }
             }
             else

@@ -43,4 +43,11 @@ int avxecm_s2fft_plan(uint32_t nbits, uint64_t B1, uint64_t B2, int threads,
     uint64_t *B2out, int *bsout, double *pairs);
 void avxecm_s2fft_free(avxecm_s2fft_t *s);
 
+// the automatic-B2 model, shared with the EDS continuation: predicted
+// stage 1 template mulmods per unit of B1, the factor size B1 is usually
+// chosen for, and P(B1, B2) without Brent-Suyama for a factor of that size
+double avxecm_s2_c1(int edw_stage1);
+double avxecm_s2_target_digits(double B1);
+double avxecm_s2_prob(double digits, double B1, double B2);
+
 #endif

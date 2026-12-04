@@ -122,6 +122,49 @@ than Suyama's at the same B1 and B2 (t30 at 250k with GMP-ECM's stage 2:
 (their stage 1 is cheaper, so stage 2 is balanced against less time) and
 need about as many curves per t-level as Suyama's, each one cheaper.
 
+### a = 1 Edwards families with larger torsion (not used)
+
+`fam_delta.py` also measures the a = 1 families of Bernstein, Birkner,
+Lange, Peters ("ECM using Edwards curves"; `arith/edwards/curves_z12.json`,
+`curves_z2x8.json`), with a random parameter u mod p:
+
+* Z/12: d = (u^2+1)^3 (u^2-4u+1) / ((u-1)^6 (u+1)^2)
+* Z/2 x Z/8: x8 = (u^2-2u+2)/(u^2-2), d = (2 x8^2 - 1) / x8^4
+
+Both reproduce the d of the json curves (u = -3: 1375/1024; x8 = 17/7:
+25921/83521), and 12 | #E, 16 | #E held on 300 random primes.  A second
+run of all five families (40000 samples each, the same primes for every
+family):
+
+| family | E[v2] | E[v3] | delta - Suyama, 32-bit (seed 1) | 40-bit (seed 2) | mean |
+|---|---|---|---|---|---|
+| Suyama | 3.33 | 1.68 | | | 0 |
+| (iv), a = -1, Z/2 x Z/4 | 5.33 | 0.68 | +0.266 | +0.262 | +0.264 |
+| Z/2 x Z/8, a = 1 | 5.32 | 0.69 | +0.262 | +0.320 | +0.291 |
+| Z/12, a = 1 | 3.67 | 1.69 | +0.238 | +0.185 | +0.212 |
+| j1, a = -1, generic Z/2 x Z/4 | 4.66 | 0.68 | -0.192 | -0.170 | -0.181 |
+
+(+- 0.028 per run, +- 0.02 for the means.)  Z/2 x Z/8 has the same 2-adic
+and 3-adic statistics as (iv) (E[v2] = 16/3): (iv) gets by its Galois
+properties what Z/2 x Z/8 gets by rational torsion, on the a = -1 model.
+The +0.03 +- 0.03 between them is noise from l >= 5.  Z/12 is Suyama-like
+with a little more 2: from v2 and v3 alone it is 0.04 below (iv), consistent
+with GKL's ~1.4% lower yield for their Z/12 curve.
+
+The cost of a = 1: the cached extended addition is 8M instead of 7M, the
+doubling is the same 3M + 4S.  With w = 10 windows (one addition per ~11
+doublings) and the IFMA costs of `arith/edwards/ops_ifma.txt`, that is
++0.9% (208 bits) to +1.2% (2080 bits) stage-1 time; stage 2 runs on the
+Montgomery image and does not change.  At about 0.2 in ln(curves per
+t-level) per unit of delta (407 vs 430 above):
+
+| family | curves per t-level vs (iv) | stage-1 time vs (iv) | net |
+|---|---|---|---|
+| Z/2 x Z/8, a = 1 | ~0 (+- 0.5%) | +1% | ~1% worse |
+| Z/12, a = 1 | +1% | +1% | ~2% worse |
+
+So family (iv) stays the default.
+
 End-to-end check against exact simulation (`edw_ref.py yield`: point
 orders of random curves mod random primes, success = order B1-smooth but
 for one prime <= B2), model averaged over the same prime range:

@@ -28,7 +28,7 @@ either expressed or implied, of the FreeBSD Project.
 */
 
 /*
- * ========== Note: createed by Claude with prompting by bbuhrow ==========
+ * ========== Note: created by Claude with prompting by bbuhrow ==========
  * ECM success probabilities and t-level accounting (factor/gmp-ecm/ecm_prob.c,
  * docs/ecm_prob.md).
  *

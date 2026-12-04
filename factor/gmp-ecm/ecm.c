@@ -96,6 +96,19 @@ static void ecm_avxecm_curve_params(fact_obj_t* fobj, uint64_t b1, uint32_t nbit
         cp->B2 = cp->B1;
         return;
     }
+    // as vec_ecm_main: EDS unless FFT was asked for or Brent-Suyama given
+    if (e->avx_stg2_fft && e->avx_stg2_eds &&
+        ((e->avx_stg2_bs == 65) || (e->avx_stg2_bs == 0)))     // 65: AVXECM_BS_DEFAULT
+    {
+        uint64_t cB2;
+        int auto_b2 = (e->avx_stg2_fft == 2) && e->stg2_is_default;
+        if (avxecm_s2eds_plan(nbits, b1, B2, fobj->THREADS, e->avx_stg2_mem, auto_b2,
+            e->avx_curve == 2, &cB2))
+        {
+            cp->B2 = (double)cB2;       // no Brent-Suyama (cp->S = 0)
+            return;
+        }
+    }
     if (e->avx_stg2_fft)
     {
         uint64_t cB2;
