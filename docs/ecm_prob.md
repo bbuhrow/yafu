@@ -165,6 +165,41 @@ t-level) per unit of delta (407 vs 430 above):
 
 So family (iv) stays the default.
 
+### Hessian / JKL curves (not used)
+
+Heer, McGuire, Robinson, "JKL-ECM: an implementation of ECM using Hessian
+curves" (2016; `jkl-ecm-...pdf` in the repo root) use the Jeon-Kim-Lee
+twisted Hessian families.  Two reasons they do not fit AVX-ECM, each
+decisive on its own:
+
+* **Torsion needs special-form N.**  A Hessian curve has only Z/3 over Q;
+  the large torsion (Z/6 x Z/6, Z/4 x Z/8) lives over a quartic number
+  field and only helps for primes p where it injects.  The Z/6 x Z/6
+  family needs sqrt(-3) in F_p (p = 1 mod 3) for 18 | #E(F_p), and a second
+  QR condition for 36 | #E(F_p).  18 or 36 beats the Edwards ceiling of 12
+  or 16, but you can only prescribe it by factoring N = x^2 + 3 y^2 (their
+  57-digit record was on such an N); for general N only ~half the prime
+  factors (those = 1 mod 3) get even the 18, and you cannot tell which.
+* **The fast arithmetic needs small lane constants.**  Twisted Hessian is
+  7M + 1S doubling and 12M addition (vs a = -1 Edwards 3M + 4S and 7M).  It
+  is competitive only through the small-parameter trick, which turns 6 of
+  the addition's multiplies into multiplications by small constants
+  (6M + 6m, the m's being O(n)).  That is the same trick A5 of
+  `avxecm_edwards_plan.md` rules out here: each lane is a different curve,
+  so a, d and the coordinates are full-size lane-varying residues, with no
+  small constant to multiply by cheaply.  Stripped of it, Hessian doubling
+  alone is already > 2x the Edwards doubling that dominates stage 1.
+
+In JKL-ECM's own favorable setting (small parameters active) twisted
+Hessian beat their twisted Edwards by only ~6% in stage 1, and both were
+~2.8x slower than GMP-ECM (no assembly/SIMD; Tables A.1-A.3).  So the
+Hessian arithmetic edge is small and conditional, the torsion edge applies
+only to special-form inputs, and neither survives the one-curve-per-lane
+design.  Opposite trade from the a = 1 Edwards families above: there the
+torsion was fine and the cost a fixed ~1%; here the torsion can be better
+but only conditionally, and the SIMD arithmetic penalty is large and
+unconditional.
+
 End-to-end check against exact simulation (`edw_ref.py yield`: point
 orders of random curves mod random primes, success = order B1-smooth but
 for one prime <= B2), model averaged over the same prime range:

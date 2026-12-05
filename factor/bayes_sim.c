@@ -332,7 +332,10 @@ static void sim_reset_ecm(fact_obj_t *fobj)
 	}
 	fobj->ecm_obj.num_records = 0;
 	for (i = 0; i < ECMPROB_NDIG; i++)
+	{
 		fobj->ecm_obj.twork[i] = 0.0;
+		fobj->ecm_obj.pm1work[i] = 0.0;
+	}
 	for (i = 0; i < NUM_ECM_LEVELS; i++)
 		fobj->ecm_obj.tlevels[i] = 0.0;
 	fobj->ecm_obj.total_work = 0.0;

@@ -176,6 +176,11 @@ double ecmprob_delta(int family)
     case ECMPROB_FAM_P3:
         // EXTRA_SMOOTHNESS_32BITS_D: 1 / (3 * 3^(1/128))
         return DELTA_SUYAMA + log(0.330484606500389);
+    case ECMPROB_FAM_PM1:
+        // p - 1 (or p + 1) for a random prime p against a random integer:
+        // E[v_q(p - 1)] = q / (q-1)^2 against 1 / (q-1), so the extra
+        // smoothness is sum over primes q of ln q / (q-1)^2
+        return 1.226968;
     case ECMPROB_FAM_EDW_IV:
         // measured (arith/edwards/fam_delta.py, docs/ecm_prob.md):
         // E[v2(#E)] = 5.335, E[v3(#E)] = 0.676 against Suyama's 3.333 and
@@ -196,6 +201,7 @@ const char *ecmprob_family_name(int family)
     case ECMPROB_FAM_P2: return "Montgomery param 2";
     case ECMPROB_FAM_P3: return "Montgomery param 3";
     case ECMPROB_FAM_EDW_IV: return "twisted Edwards family (iv)";
+    case ECMPROB_FAM_PM1: return "P-1 / P+1 (p - 1, p + 1)";
     default: return "unknown";
     }
 }
@@ -584,6 +590,42 @@ void ecmprob_work_add(double *w, const ecm_curve_param_t *c, double curves)
     }
     for (i = 0; i < ECMPROB_NDIG; i++)
         w[i] += curves * pv[i];
+}
+
+void ecmprob_ppm1_work(double *w, double B1, double B2, int sides,
+    double c1, double c2)
+{
+    ecm_curve_param_t c;
+    double g1[ECMPROB_NDIG], g[ECMPROB_NDIG];
+    int i, k;
+
+    memset(&c, 0, sizeof(c));
+    c.family = ECMPROB_FAM_PM1;
+    c.B1 = B1;
+    c.B2 = B1;                          // stage 1 alone
+    memset(g1, 0, sizeof(g1));
+    ecmprob_work_add(g1, &c, 1.0);
+    memcpy(g, g1, sizeof(g));
+    if (B2 > B1)
+    {
+        c.B2 = B2;
+        memset(g, 0, sizeof(g));
+        ecmprob_work_add(g, &c, 1.0);
+    }
+    if (sides < 1)
+        sides = 1;
+    for (i = 0; i < ECMPROB_NDIG; i++)
+    {
+        // a side is found if it is B1-smooth (and covered in stage 1) or
+        // smooth but for one prime in (B1, B2] (and covered in stage 2);
+        // p - 1 and p + 1 are taken as independent
+        double qs = c1 * g1[i] + c2 * (g[i] - g1[i]), miss = 1.0;
+        if (qs > 1.0) qs = 1.0;
+        if (qs < 0.0) qs = 0.0;
+        for (k = 0; k < sides; k++)
+            miss *= 1.0 - qs;
+        w[i] = (miss > 1e-300) ? -log(miss) : 690.0;
+    }
 }
 
 double ecmprob_work_tlevel(const double *w)

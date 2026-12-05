@@ -22,7 +22,7 @@ As W grows, the remaining mass moves toward D/2, so a deeply pretested input is 
 
 **Value of a find.** If a d-digit factor is found, the sieve time saved is T(D) - V(D-d), where V(c) = P(c-digit cofactor composite) * T(c). It is averaged over the bands the step reaches. T is a callback: min(SIQS, GNFS) from tune data, or the SNFS time when an SNFS polynomial will be used.
 
-**Rule.** Each failure lowers every later success probability, so this is a monotone stopping problem and one-step look-ahead is optimal. Every candidate B1 is evaluated for a step of equal time (default T(D)/1000, at least `min_curves`). The step with the best benefit/cost runs while that ratio is at least 1; otherwise the sieve starts. Sunk ECM time does not enter the decision.
+**Rule.** Each failure lowers every later success probability, so this is a monotone stopping problem and one-step look-ahead is optimal. Every candidate B1 is evaluated for a step of equal time (default T(D)/1000, at least `min_curves`), but never more than the curves its level has left (`max_curves`), so the ratio describes the step that actually runs. The step with the best benefit/cost runs while that ratio is at least 1; otherwise the sieve starts. Sunk ECM time does not enter the decision.
 
 API: `ecmbayes_prior`, `ecmbayes_option_init` (call once per B1, caches one curve's work grid), `ecmbayes_decide`. `ecmbayes_pfind` and `ecmbayes_saving` are exposed for logging.
 
@@ -153,13 +153,28 @@ The three points fit ln T = a + b·D (x2 per 6.0 digits) and the GNFS shape ln T
 
 `bayes_sieve_sec()` does not extrapolate more than 5 digits below a method's first line; there the plan uses the `tune()` fit instead. Without this, NFS lines extrapolated from C120-C140 down to C95 gave 151 s against 206 s for SIQS, a crossover near C92, while `tune()` measures about C101 on this machine (lpb steps at C101/C106 and fixed overheads make small NFS jobs slower than the fit). The result is a small step at C105 (the `tune()` fit gives about 750 s at C104.9, the lines 580 s at C105). Estimates the plan used on balanced semiprimes after this change: C95 206 s (SIQS), C100 493 s and C103 689 s (`tune()` NFS fit, below SIQS), C108 861 s, C125 6966 s, C140 38590 s, C160 321600 s (NFS lines).
 
+### 3.2 P-1 / P+1 times (`bayestune(16)`, also run with ECM)
+
+`factor()`'s P-1 levels run either GMP-ECM P-1 or, on AVX512 builds, the vectorized P+/-1 (`vecPPM1_1N_core`: 8 random Lucas bases, about half of which test p - 1 and half p + 1). The tune measures whichever one `factor()` would run, with the options given on the command line, through `pollard_loop()`:
+- sizes C60, C80, C100, C130, C160, C200, C250, C310 at B1 = 150k, 3.75M and 15M (the B1 of the three P-1 levels; 15M is skipped above C250);
+- one run per point, redrawn (up to 5 times) if it finds a factor;
+- the ECM bit (1) turns this part on as well, because the plan uses both.
+
+Each point is a line `ppm1 <digits> <bits> <B1> <wall s> <B2> <sides> <c1> <c2>`:
+- B2 is the bound the run actually covered: GMP-ECM's default (read back, or its fit 1.75e9 (B1/1e6)^1.74, which is within about 6%), the FFT stage 2's automatic B2 (which depends on `-avxecm_stg2mem`), or GMP-ECM's default on the lanes that went to GMP-ECM P+1;
+- sides = 1 for P-1, 2 for vec P+/-1;
+- c1 and c2 are the per-side coverage of stage 1 and stage 2: 1 for P-1; 1 - 2^-8 for vec stage 1; for stage 2, 1 - 2^-8 with the FFT on all lanes or 1 - 2^-m with m GMP-ECM lanes.
+
+A `# ppm1_options:` line records `use_vecppm1`, `vec_stg2_fft`, `vec_stg2_lanes`, `avx_stg2_mem` and `prefer_gmpecm`, and the header's ECM options now include `avx_stg2_mem`. `bayes_ppm1_cost()` reads the lines back: B1 must match a measured one within 1%; time is log-linear in digits between sizes and scales as size^2 outside; B2, sides and coverage come from the nearest size. P-1 runs single-threaded, so there is no thread scaling.
+
 ## 4. `-plan bayesian`
 
 `-plan bayesian` (alias `bayes`) is `PRETEST_BAYES`. It needs `tune()` data (`tune_info` for this CPU) and `bayes_tune.txt`; without either, it prints one notice and follows the normal plan. With both, in `schedule_work()`:
 - At each ECM state, `bayes_schedule()` builds one option per standard B1 level that still has curves left:
   - curve parameters from `ecm_plan_curve_params`;
   - seconds per curve from `bayes_ecm_sec_per_curve`;
-  - at least 8 x threads curves per step.
+  - at least 8 x threads curves per step, and at most the curves left at that level.
+  - **Why the cap matters (fixed 2026-12-05).** Before, the cap was applied only after the decision. Each level was ranked at T(D)/1000 worth of curves, which at low B1 is far more than the level holds and far past saturation (everything that B1 can find, it has found). So the step with the most reach won, the largest B1 with time to spare, and the low levels were skipped. At C150 (T = 4.7e5 s) the plan went from the three P-1 runs straight to 1184 curves at B1 = 3M. At C355, where T is extrapolated to about 1e15 s, it went to B1 = 850M after the P-1 runs: every level was ranked at about 9e9 curves, then cut to that level's 96804. With the cap, both run the levels in order (B1 = 2k, 11k, 50k, 250k, 1M, 3M, ...), each step a whole level until a level holds more than T/1000 worth of curves. The P-1 / P+1 options still compete, but after a few ECM levels their saving per second falls behind the next ECM level.
 - It calls `ecmbayes_decide()` with `ecm_obj.twork`, the prior, and T(d) = min(SIQS, GNFS):
   - **Prior:** `-bayes_prior random` (the default) is the random-integer prior. `-bayes_prior hard` puts the smaller factor within 5 digits of half the size, for inputs known to be balanced semiprimes. On the C80 test, `hard` skips ECM entirely: 6.9 s, against 9.9 s with `random`.
   - **Sieve times:** each method uses the whole-job times from the `siqs <digits> <s> [threads]` / `nfs <digits> <s> [threads]` lines of `bayes_tune.txt` when the file has at least two of them (log-linear interpolation, extrapolation from the nearest two points). Each line is scaled linearly from its own thread count (the file's `threads:` header when the line has none). Otherwise it uses the tune fits divided by threads x 0.75, as in `get_*_time_estimate`.
@@ -193,6 +208,22 @@ How to read these:
 - The C80 stop is deeper than the normal plan because ECM is cheap next to the estimated 7 s SIQS. That is the right choice in expectation over random inputs, but it costs about 3 s on a balanced semiprime.
 - Single inputs can't show the expected gain. The comparison needs a set of random composites (or aliquot cofactors) per size, run with both plans.
 - At C100 the decision used a SIQS estimate of 432 s, extrapolated from the tune fit. The measured SIQS times (§3.1) confirm it to within about 30%.
+
+### 4.1 P-1 / P+1 in the plan
+
+The P-1 levels are one-shot options in the same decision:
+- **Work model.** A run with bounds (B1, B2) finds a d-digit p if p - 1 (or, for vec P+/-1, p + 1 on a P+1 base) is (B1, B2)-semismooth. `ecm_prob.c` has a P-1 family (`ECMPROB_FAM_PM1`) whose extra smoothness is the mean exponent of q in p - 1 over random primes, sum ln q / (q - 1)^2 = 1.2270. With G1 = P(B1-smooth) and G = P((B1, B2)-semismooth) from that model, one side finds p with probability q_side = c1 G1 + c2 (G - G1). The run finds p with probability q = 1 - (1 - q_side)^sides, and its work is w[d] = -ln(1 - q) (`ecmprob_ppm1_work`).
+- **Kept apart from ECM.** The P±1 work is accumulated in `ecm_obj.pm1work[]`, not `twork[]`, so the reported t-level stays ECM-only. Runs at increasing B1 are nested (a larger run covers what a smaller one did), so `pm1work` is the elementwise maximum over runs, not the sum. The decision uses W = twork + pm1work.
+- **Options.** At each ECM decision and at each P-1 state, every P-1 level not yet run adds an option with `max_curves = 1`: its cost is the tuned time, its work is what it adds over `pm1work`. Without `ppm1` lines in `bayes_tune.txt` (an older file), no P-1 option is offered, and the P-1 states run as in the normal plan.
+- **Decisions** print as "best step P-1/P+1 at B1=..., B2=...".
+- After a run, `pollard_loop()` records what it covered (`pm1_obj.last_B1/B2/sides/c1/c2`); `do_work()` turns that into work, so a run whose stage 2 fell back or whose B2 differed from the tune is still counted as run.
+
+Benchmark (tools/bench_ppm1.py, 1 thread, i7-1165G7, 256 MB, `-vecppm1_fft 2`): vec P+/-1 finds about twice as many factors as GMP-ECM P-1 for 2.5-3.5x the time. Its efficiency (P(find)/s) is 0.53-0.73 of GMP P-1, and about equal to GMP P-1 plus GMP P+1 run separately. The Bayes plan handles this by cost: if vec P+/-1 is not worth its time on an input, it is not run.
+
+First runs (i7-1165G7, WSL, tune with `-vecppm1_fft 2 -avxecm_stg2mem 128`; `-v -v` prints every P-1/P+1 option's figures):
+- C85 = p30 p55, 4 threads: the options are evaluated at every step but never chosen. ECM at B1 = 11k-250k gives 5-30x the saving per second, because P±1 runs on one thread and its wall time is charged against all four. The plan runs no P-1 at all, where the normal plan would have run B1 = 150k.
+- C118 = p40 p80, 1 thread: the plan runs vec P+/-1 at B1 = 150k (0.17 s), then 3.75M (3.2 s), then switches to ECM. After those two runs the 15M level's find probability falls from 0.32 to 0.07, because the runs are nested, and the level is not run.
+- Open: P±1 uses one thread of a multi-threaded run. Running it alongside ECM curves, or splitting the vec P+/-1 stage 2 across threads, would make it competitive there.
 
 ### Sieve-time lines and tools
 
@@ -269,3 +300,16 @@ How to read this:
 - At C60-C70 the plans are within noise of each other. Believing SIQS twice as expensive as it is costs about 8-10% there, so a sieve estimate biased high (for example a fit with too few points) hurts small inputs.
 - The replay's ECM finds come from the same `ecm_prob` model the rule uses. The normal-plan check validates it only up to B1 = 250k, so a real benchmark with the rule active should confirm the C80-C90 gain.
 - With `-plan bayesian` the P-1 level-2 state is rarely reached: the rule leaves lower ECM levels unfinished, and P-1 level 2 follows the 25-digit level. The replay counts what that costs; it is included in the numbers above.
+
+## 7. Memory options, B2 and the plan
+
+`-avxecm_stg2mem` sets the memory of the FFT stage 2 for AVX-ECM and, with `-vecppm1_fft 2`, for vec P+/-1. Both choose B2 automatically within it, so the option changes both the time per run and the probability of a find. How the plan treats this:
+
+1. **The find side is already right.** The ECM options take B2 from `ecm_plan_curve_params`, which uses `avx_stg2_mem`; the P±1 options take B2 from the tune lines measured with that limit. The work credited after a run is what it actually covered.
+2. **The cost side must match.** Seconds per curve and per P±1 run depend on the limit, so `bayes_tune.txt` is specific to it. The tune records it (header and `# ppm1_options:`), and the plan warns once (`bayes_tune_check_options`) when the run's options differ from the tune's: P±1 method, FFT mode or memory limit. Re-tune with the same options as the production runs: `bayestune(17)` re-measures ECM and P±1 and keeps the sieve lines.
+3. **A limit is a cap, not a target.** More memory buys a larger B2 at a cost that grows faster than the find probability, and the automatic B2 already picks the best probability per second up to the cap. A limit set lower than necessary only lowers B2; it does not change which method the plan should prefer by much.
+4. **Possible extensions, not implemented:**
+   - tune at 2-3 limits (for example 64, 256 and 1024 MB) and interpolate cost and B2 by limit, so a different `-avxecm_stg2mem` doesn't need a re-tune;
+   - let the plan choose the limit per step (up to the user's cap) by benefit per second, which would also cover small inputs, where a large B2 is wasted next to a short sieve.
+5. **Default FFT mode.** `-vecppm1_fft 0` (GMP-ECM P+1 on some lanes for stage 2) stays the default. Mode 2 is worth making the default only if a benchmark shows vec P+/-1 with the FFT stage 2 beats the GMP-ECM-lane version in P(find) per second at the plan's B1 levels.
+

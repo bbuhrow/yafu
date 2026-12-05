@@ -104,6 +104,7 @@ void init_factobj(fact_obj_t* fobj)
     // initialize stuff for rho	
     fobj->rho_obj.iterations = 1000;
     fobj->rho_obj.curr_poly = 0;
+    fobj->rho_obj.use_vecrho = 1;
 
     // initialize stuff for pm1	
     fobj->pm1_obj.B1 = 100000;
@@ -114,6 +115,9 @@ void init_factobj(fact_obj_t* fobj)
     fobj->pm1_obj.pm1_tune_freq = 0;
     fobj->pm1_obj.vecnum = 0;
     fobj->pm1_obj.ttime = 0.0;
+    fobj->pm1_obj.use_vecppm1 = 1;
+    fobj->pm1_obj.vec_stg2_lanes = 2;
+    fobj->pm1_obj.vec_stg2_fft = 0;
 
     // initialize stuff for pp1	
     fobj->pp1_obj.B1 = 20000;
@@ -152,6 +156,7 @@ void init_factobj(fact_obj_t* fobj)
     for (i = 0; i < ECMPROB_NDIG; i++)
     {
         fobj->ecm_obj.twork[i] = 0.0;
+        fobj->ecm_obj.pm1work[i] = 0.0;
     }
     for (i = 0; i < NUM_ECM_LEVELS; i++)
     {
@@ -528,6 +533,7 @@ void copy_factobj(fact_obj_t* dest, fact_obj_t* src, int parameters_only)
     // initialize stuff for rho	
     dest->rho_obj.iterations = src->rho_obj.iterations;
     dest->rho_obj.curr_poly = src->rho_obj.curr_poly;
+    dest->rho_obj.use_vecrho = src->rho_obj.use_vecrho;
 
     // initialize stuff for pm1	
     if (!parameters_only)
@@ -541,6 +547,9 @@ void copy_factobj(fact_obj_t* dest, fact_obj_t* src, int parameters_only)
     dest->pm1_obj.pm1_multiplier = src->pm1_obj.pm1_multiplier;
     dest->pm1_obj.pm1_tune_freq = src->pm1_obj.pm1_tune_freq;
     dest->pm1_obj.vecnum = src->pm1_obj.vecnum;
+    dest->pm1_obj.use_vecppm1 = src->pm1_obj.use_vecppm1;
+    dest->pm1_obj.vec_stg2_lanes = src->pm1_obj.vec_stg2_lanes;
+    dest->pm1_obj.vec_stg2_fft = src->pm1_obj.vec_stg2_fft;
 
     // initialize stuff for pp1	
     if (!parameters_only)
@@ -825,6 +834,7 @@ void reset_factobj(fact_obj_t *fobj)
     for (i = 0; i < ECMPROB_NDIG; i++)
     {
         fobj->ecm_obj.twork[i] = 0.0;
+        fobj->ecm_obj.pm1work[i] = 0.0;
     }
     for (i = 0; i < NUM_ECM_LEVELS; i++)
     {

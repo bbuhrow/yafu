@@ -1629,6 +1629,7 @@ void ecm_rns_tune(fact_obj_t *fobj)
 #define BAYES_TUNE_FILE "bayes_tune.txt"
 #define BT_MAXSIZES 64
 #define BT_MAXB1 8
+#define BT_MAXPPM1 64
 
 static struct
 {
@@ -1646,6 +1647,15 @@ static struct
     double sdig[2][BT_MAXSIZES];
     double ssec[2][BT_MAXSIZES];
     int sthr[2][BT_MAXSIZES];
+    // P-1 / P+1 runs ("ppm1" lines): digits, B1, wall s (1 thread), B2
+    // covered, sides, stage 1 / stage 2 coverage
+    int nppm1;
+    double pdig[BT_MAXPPM1], pb1[BT_MAXPPM1], psec[BT_MAXPPM1], pb2[BT_MAXPPM1];
+    double pc1[BT_MAXPPM1], pc2[BT_MAXPPM1];
+    int psides[BT_MAXPPM1];
+    // the options the file was measured with (-1: not recorded)
+    double ecm_mem, ppm1_mem;
+    int ppm1_vec, ppm1_fft;
 } bt_ecm;
 
 // n = p * q with p, q near digits/2 digits, n exactly 'digits' digits
@@ -1724,6 +1734,37 @@ static double bt_ecm_point(fact_obj_t *fobj, mpz_t n, int digits,
 #define BT_DO_SIQS 2
 #define BT_DO_NFS 4
 #define BT_DO_NFS_COMPARE 8
+#define BT_DO_PPM1 16       // P-1 / P+1 (pollard_loop); also run with ECM
+
+// one P-1 / P+1 run through pollard_loop() with the current options (vec
+// P+/-1 or GMP-ECM P-1, stage 2 mode, stage-2 memory limit): wall seconds,
+// and through the pointers what the run covered (pm1_obj.last_*).  -1 if a
+// factor was found (the time is then not usable) or nothing ran.
+static double bt_ppm1_run(fact_obj_t *fobj, mpz_t n, uint64_t B1, double *B2,
+    int *sides, double *c1, double *c2)
+{
+    struct timeval start, stop;
+    double t;
+
+    reset_factobj(fobj);
+    mpz_set(fobj->N, n);
+    mpz_set(fobj->pm1_obj.gmp_n, n);
+    fobj->pm1_obj.B1 = B1;
+    fobj->pm1_obj.stg2_is_default = 1;
+
+    gettimeofday(&start, NULL);
+    pollard_loop(fobj);
+    gettimeofday(&stop, NULL);
+    t = ytools_difftime(&start, &stop);
+
+    if ((mpz_cmp(fobj->pm1_obj.gmp_n, n) != 0) || !fobj->pm1_obj.last_valid)
+        return -1.0;
+    *B2 = fobj->pm1_obj.last_B2;
+    *sides = fobj->pm1_obj.last_sides;
+    *c1 = fobj->pm1_obj.last_c1;
+    *c2 = fobj->pm1_obj.last_c2;
+    return t;
+}
 
 // whole GNFS job time per second of sieving: poly select ~7% of the job,
 // filtering + LA + sqrt ~33% of the sieve time (complete C120/C130/C140 yafu
@@ -2084,13 +2125,17 @@ void bayes_tune(fact_obj_t *fobj, int what)
     mpz_t n;
     struct timeval tstart, tnow;
     // the previous file, by section: parts not measured this time are kept
-    char *old[4] = { NULL, NULL, NULL, NULL };      // header, ecm, siqs, nfs
-    size_t oldlen[4] = { 0, 0, 0, 0 };
+    char *old[5] = { NULL, NULL, NULL, NULL, NULL };    // header, ecm, siqs, nfs, ppm1
+    size_t oldlen[5] = { 0, 0, 0, 0, 0 };
 
     if (what <= 0)
         what = BT_DO_ECM | BT_DO_SIQS | BT_DO_NFS;
     if (what & BT_DO_NFS_COMPARE)
         what |= BT_DO_NFS;
+    // P-1 / P+1 depend on the same options as ECM (the stage-2 memory limit
+    // sets both B2s), so they are re-measured with it
+    if (what & BT_DO_ECM)
+        what |= BT_DO_PPM1;
 
     {
         FILE *f = fopen(BAYES_TUNE_FILE, "r");
@@ -2108,6 +2153,8 @@ void bayes_tune(fact_obj_t *fobj, int what)
                 else if ((strncmp(line, "nfs ", 4) == 0) || (strncmp(line, "# nfs", 5) == 0) ||
                     (strncmp(line, "#   ", 4) == 0) || (strncmp(line, "# sieve", 7) == 0))
                     s = 3;
+                else if ((strncmp(line, "ppm1 ", 5) == 0) || (strncmp(line, "# ppm1", 6) == 0))
+                    s = 4;
                 bt_append(&old[s], &oldlen[s], line);
             }
             fclose(f);
@@ -2118,7 +2165,7 @@ void bayes_tune(fact_obj_t *fobj, int what)
     if (out == NULL)
     {
         printf("bayestune: could not open %s for writing\n", BAYES_TUNE_FILE);
-        for (i = 0; i < 4; i++)
+        for (i = 0; i < 5; i++)
             free(old[i]);
         return;
     }
@@ -2146,9 +2193,12 @@ void bayes_tune(fact_obj_t *fobj, int what)
         fprintf(out, "cpu: %s\n", fobj->CPU_ID_STR);
         fprintf(out, "threads: %d\n", threads);
         fprintf(out, "date: %s", ctime(&now));
+        // avx_stg2_mem: the stage-2 memory limit (-avxecm_stg2mem) sets the
+        // automatic B2, so it changes both the times and the finds
         fprintf(out, "ecm_options: avxecm_curve=%d avx_stg2_fft=%d ext_xover=%" PRIu64
-            " prefer_gmpecm=%d\n", fobj->ecm_obj.avx_curve, fobj->ecm_obj.avx_stg2_fft,
-            fobj->ecm_obj.ecm_ext_xover, fobj->ecm_obj.prefer_gmpecm);
+            " prefer_gmpecm=%d avx_stg2_mem=%g\n", fobj->ecm_obj.avx_curve,
+            fobj->ecm_obj.avx_stg2_fft, fobj->ecm_obj.ecm_ext_xover,
+            fobj->ecm_obj.prefer_gmpecm, fobj->ecm_obj.avx_stg2_mem);
     }
     else
         fputs(old[0], out);
@@ -2213,6 +2263,66 @@ void bayes_tune(fact_obj_t *fobj, int what)
                     s1 / (sN * threads), s1, sN, threads);
                 fprintf(out, "ecm_eff 150 250000 %d %.6g %.6g %.4f\n", threads, s1, sN,
                     s1 / (sN * threads));
+            }
+        }
+    }
+
+    // P-1 / P+1: one pollard_loop() run per point at factor()'s three P-1
+    // levels (set_work_params), with this run's options: the vectorized
+    // P+/-1 or GMP-ECM P-1, its stage 2 mode and the stage-2 memory limit.
+    // Single-threaded, so the times do not scale with -threads.
+    if (!(what & BT_DO_PPM1))
+    {
+        if (old[4] != NULL)
+            fputs(old[4], out);
+    }
+    else
+    {
+        static const int psizes[] = { 60, 80, 100, 130, 160, 200, 250, 310 };
+        static const uint64_t pb1s[] = { 150000, 3750000, 15000000 };
+        const int np = (int)(sizeof(psizes) / sizeof(psizes[0]));
+        const int npb = (int)(sizeof(pb1s) / sizeof(pb1s[0]));
+
+        fprintf(out, "# ppm1_options: use_vecppm1=%d vec_stg2_fft=%d vec_stg2_lanes=%d "
+            "avx_stg2_mem=%g prefer_gmpecm=%d\n", fobj->pm1_obj.use_vecppm1,
+            fobj->pm1_obj.vec_stg2_fft, fobj->pm1_obj.vec_stg2_lanes,
+            fobj->ecm_obj.avx_stg2_mem, fobj->ecm_obj.prefer_gmpecm);
+        fprintf(out, "# ppm1 <digits> <bits> <B1> <wall s, 1 thread> <B2 covered> <sides> "
+            "<stage 1 coverage> <stage 2 coverage>\n");
+        printf("bayestune: P-1/P+1 wall-clock time per run (1 thread)\n");
+        printf("   C  |        B1 |  seconds |       B2 | sides | elapsed\n");
+
+        for (i = 0; i < np; i++)
+        {
+            bt_semiprime(n, psizes[i], rs);
+            for (j = 0; j < npb; j++)
+            {
+                double B2 = 0, c1 = 0, c2 = 0, t = -1.0;
+                int sides = 0, tries;
+
+                // the largest B1 only up to C250 (run time)
+                if ((pb1s[j] > 10000000) && (psizes[i] > 250))
+                    continue;
+                for (tries = 0; tries < 5; tries++)
+                {
+                    t = bt_ppm1_run(fobj, n, pb1s[j], &B2, &sides, &c1, &c2);
+                    if (t >= 0)
+                        break;
+                    bt_semiprime(n, psizes[i], rs);
+                }
+                gettimeofday(&tnow, NULL);
+                if (t < 0)
+                {
+                    printf(" %4d | %9" PRIu64 " | factor found 5 times, skipped\n",
+                        psizes[i], pb1s[j]);
+                    continue;
+                }
+                printf(" %4d | %9" PRIu64 " | %8.3f | %8.3g | %5d | %6.0f s\n", psizes[i],
+                    pb1s[j], t, B2, sides, ytools_difftime(&tstart, &tnow));
+                fflush(stdout);
+                fprintf(out, "ppm1 %d %d %" PRIu64 " %.6g %.6g %d %.6g %.6g\n", psizes[i],
+                    (int)mpz_sizeinbase(n, 2), pb1s[j], t, B2, sides, c1, c2);
+                fflush(out);
             }
         }
     }
@@ -2317,7 +2427,7 @@ void bayes_tune(fact_obj_t *fobj, int what)
     reset_factobj(fobj);
     mpz_clear(n);
     gmp_randclear(rs);
-    for (i = 0; i < 4; i++)
+    for (i = 0; i < 5; i++)
         free(old[i]);
 
     gettimeofday(&tnow, NULL);
@@ -2334,6 +2444,8 @@ int bayes_tune_load(fact_obj_t *fobj)
     char line[1024];
 
     memset(&bt_ecm, 0, sizeof(bt_ecm));
+    bt_ecm.ecm_mem = bt_ecm.ppm1_mem = -1.0;
+    bt_ecm.ppm1_vec = bt_ecm.ppm1_fft = -1;
     in = fopen(BAYES_TUNE_FILE, "r");
     if (in == NULL)
         return 0;
@@ -2342,9 +2454,43 @@ int bayes_tune_load(fact_obj_t *fobj)
     {
         int d, bits, curves;
         double B1, spc, B2;
+        char *opt;
 
         if (strncmp(line, "threads:", 8) == 0)
             bt_ecm.threads = atoi(line + 8);
+        else if (strncmp(line, "ecm_options:", 12) == 0)
+        {
+            if ((opt = strstr(line, "avx_stg2_mem=")) != NULL)
+                bt_ecm.ecm_mem = atof(opt + 13);
+        }
+        else if (strncmp(line, "# ppm1_options:", 15) == 0)
+        {
+            if ((opt = strstr(line, "avx_stg2_mem=")) != NULL)
+                bt_ecm.ppm1_mem = atof(opt + 13);
+            if ((opt = strstr(line, "use_vecppm1=")) != NULL)
+                bt_ecm.ppm1_vec = atoi(opt + 12);
+            if ((opt = strstr(line, "vec_stg2_fft=")) != NULL)
+                bt_ecm.ppm1_fft = atoi(opt + 13);
+        }
+        else if (strncmp(line, "ppm1 ", 5) == 0)
+        {
+            // ppm1 <digits> <bits> <B1> <s> <B2> <sides> <c1> <c2>
+            double dd, pb1, sec, pb2, c1, c2;
+            int pbits, sides;
+            if ((sscanf(line + 5, "%lf %d %lf %lf %lf %d %lf %lf", &dd, &pbits, &pb1,
+                &sec, &pb2, &sides, &c1, &c2) == 8) && (sec > 0) &&
+                (bt_ecm.nppm1 < BT_MAXPPM1))
+            {
+                int k = bt_ecm.nppm1++;
+                bt_ecm.pdig[k] = dd;
+                bt_ecm.pb1[k] = pb1;
+                bt_ecm.psec[k] = sec;
+                bt_ecm.pb2[k] = pb2;
+                bt_ecm.psides[k] = sides;
+                bt_ecm.pc1[k] = c1;
+                bt_ecm.pc2[k] = c2;
+            }
+        }
         else if (strncmp(line, "cpu:", 4) == 0)
         {
             char *s = line + 4;
@@ -2424,6 +2570,95 @@ int bayes_tune_load(fact_obj_t *fobj)
             printf("bayestune: %s was measured on '%s', this is '%s'\n",
                 BAYES_TUNE_FILE, bt_ecm.cpu, fobj->CPU_ID_STR);
     }
+    return 1;
+}
+
+// Once per process: say so if this run's stage-2 memory limit or P-1 / P+1
+// options differ from those bayes_tune.txt was measured with.  The memory
+// limit sets the automatic B2 of AVX-ECM and of the vectorized P+/-1, so the
+// measured times no longer match the curves and runs the plan models (the
+// find model itself always uses the B2 this run will cover).
+void bayes_tune_check_options(fact_obj_t *fobj)
+{
+    static int checked = 0;
+    double mem;
+
+    if (checked || (fobj == NULL) || (fobj->VFLAG < 0))
+        return;
+    if (!bt_ecm.loaded && !bayes_tune_load(NULL))
+        return;
+    checked = 1;
+    mem = fobj->ecm_obj.avx_stg2_mem;
+
+    if (bt_ecm.ecm_mem < 0)
+        printf("bayestune: %s does not record the stage-2 memory limit it was measured "
+            "with; re-run bayestune() if -avxecm_stg2mem (now %g MB) differs\n",
+            BAYES_TUNE_FILE, mem);
+    else if (fabs(bt_ecm.ecm_mem - mem) > 0.01 * mem)
+        printf("bayestune: ECM times in %s are for a %g MB stage-2 memory limit, this run "
+            "uses %g MB (different B2s): re-run bayestune() with -avxecm_stg2mem %g\n",
+            BAYES_TUNE_FILE, bt_ecm.ecm_mem, mem, mem);
+
+    if (bt_ecm.nppm1 > 0)
+    {
+        if ((bt_ecm.ppm1_mem >= 0) && (fabs(bt_ecm.ppm1_mem - mem) > 0.01 * mem) &&
+            (fobj->pm1_obj.vec_stg2_fft == 2))
+            printf("bayestune: P-1/P+1 times in %s are for a %g MB stage-2 memory limit, "
+                "this run uses %g MB\n", BAYES_TUNE_FILE, bt_ecm.ppm1_mem, mem);
+        if (((bt_ecm.ppm1_vec >= 0) && (bt_ecm.ppm1_vec != fobj->pm1_obj.use_vecppm1)) ||
+            ((bt_ecm.ppm1_fft >= 0) && (bt_ecm.ppm1_fft != fobj->pm1_obj.vec_stg2_fft)))
+            printf("bayestune: P-1/P+1 times in %s were measured with use_vecppm1=%d "
+                "vec_stg2_fft=%d, this run has %d / %d: re-run bayestune(16)\n",
+                BAYES_TUNE_FILE, bt_ecm.ppm1_vec, bt_ecm.ppm1_fft,
+                fobj->pm1_obj.use_vecppm1, fobj->pm1_obj.vec_stg2_fft);
+    }
+}
+
+// P-1 / P+1 run at B1 on a composite of 'digits' digits, from the "ppm1"
+// lines measured at that B1 (within 1%): wall seconds (log-linear in the
+// digits between lines, ~ size^2 outside them) and, from the line nearest
+// in size, the B2 covered, the sides tested and the stage 1 / 2 coverage.
+// Returns 0 if there is no line at this B1.
+int bayes_ppm1_cost(fact_obj_t *fobj, double digits, double B1, double *sec,
+    double *B2, int *sides, double *c1, double *c2)
+{
+    int k, lo = -1, hi = -1, inear = -1;
+    double t;
+
+    if (!bt_ecm.loaded && !bayes_tune_load(NULL))
+        return 0;
+    for (k = 0; k < bt_ecm.nppm1; k++)
+    {
+        if (fabs(log(bt_ecm.pb1[k] / B1)) > 0.01)
+            continue;
+        if ((bt_ecm.pdig[k] <= digits) && ((lo < 0) || (bt_ecm.pdig[k] > bt_ecm.pdig[lo])))
+            lo = k;
+        if ((bt_ecm.pdig[k] >= digits) && ((hi < 0) || (bt_ecm.pdig[k] < bt_ecm.pdig[hi])))
+            hi = k;
+        if ((inear < 0) ||
+            (fabs(bt_ecm.pdig[k] - digits) < fabs(bt_ecm.pdig[inear] - digits)))
+            inear = k;
+    }
+    if (inear < 0)
+        return 0;
+
+    if ((lo >= 0) && (hi >= 0) && (bt_ecm.pdig[hi] > bt_ecm.pdig[lo]))
+    {
+        double f = (digits - bt_ecm.pdig[lo]) / (bt_ecm.pdig[hi] - bt_ecm.pdig[lo]);
+        t = exp(log(bt_ecm.psec[lo]) * (1.0 - f) + log(bt_ecm.psec[hi]) * f);
+    }
+    else
+    {
+        double r = digits / bt_ecm.pdig[inear];
+        t = bt_ecm.psec[inear] * r * r;
+    }
+
+    (void)fobj;     // single-threaded: no thread scaling
+    *sec = t;
+    *B2 = bt_ecm.pb2[inear];
+    *sides = bt_ecm.psides[inear];
+    *c1 = bt_ecm.pc1[inear];
+    *c2 = bt_ecm.pc2[inear];
     return 1;
 }
 
