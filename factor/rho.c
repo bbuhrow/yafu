@@ -23,6 +23,94 @@ code to the public domain.
 #include "ytools.h"
 #include "gmp_xface.h"
 #include "monty.h"
+#include "vecrho.h"
+
+#if defined(USE_AVX512F) || defined(USE_AVX2)
+static void report_rho_factor(fact_obj_t *fobj, FILE *flog, mpz_t f)
+{
+	char* s = mpz_get_str(NULL, 10, f);
+	int prp = is_mpz_prp(f, fobj->NUM_WITNESSES);
+
+	add_to_factor_list(fobj->factors, f, fobj->VFLAG, fobj->NUM_WITNESSES, 0);
+
+	if (fobj->VFLAG >= 0)
+		gmp_printf("rho: found %s%d factor = %Zd\n", prp ? "prp" : "c",
+			gmp_base10(f), f);
+
+	if (flog != NULL)
+	{
+		logprint(flog, "%s%d = %s\n", prp ? "prp" : "c", gmp_base10(f), s);
+		fflush(flog);
+	}
+	free(s);
+}
+
+// brent_loop with 8 polynomials at once, one per vector lane
+// (factor/vecrho.c).  Lanes 0..num_poly-1 use the serial loop's polynomials
+// (3, 2, 1 by default), the rest x^2 + (lane + 1), so the default set is
+// c = 3, 2, 1, 4, 5, 6, 7, 8.  Every lane gets the full iteration budget;
+// factors found are divided out and the lanes continue on the cofactor.
+static void vec_brent_loop(fact_obj_t *fobj, FILE *flog)
+{
+	uint32_t c[VECRHO_LANES];
+	vecrho_result_t res;
+	int i, maxf = 0;
+	clock_t start = clock();
+
+	if (is_mpz_prp(fobj->rho_obj.gmp_n, fobj->NUM_WITNESSES))
+	{
+		report_rho_factor(fobj, flog, fobj->rho_obj.gmp_n);
+		mpz_set_ui(fobj->rho_obj.gmp_n, 1);
+		fobj->rho_obj.ttime = (double)(clock() - start) / (double)CLOCKS_PER_SEC;
+		return;
+	}
+
+	for (i = 0; i < VECRHO_LANES; i++)
+		c[i] = ((uint32_t)i < fobj->rho_obj.num_poly) ?
+			fobj->rho_obj.polynomials[i] : (uint32_t)(i + 1);
+
+	if (fobj->autofact_obj.autofact_active && fobj->autofact_obj.stop_strict)
+	{
+		if (fobj->autofact_obj.want_only_1_factor)
+			maxf = 1;
+		else if (fobj->autofact_obj.stopk > 0)
+		{
+			maxf = fobj->autofact_obj.stopk - fobj->factors->total_factors;
+			if (maxf < 1)
+				maxf = 1;
+		}
+	}
+
+	if (fobj->VFLAG >= 0)
+		printf("rho: x^2 + {%u,%u,%u,%u,%u,%u,%u,%u} (8 lanes), starting %d iterations on C%u\n",
+			c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], fobj->rho_obj.iterations,
+			(int)gmp_base10(fobj->rho_obj.gmp_n));
+
+	logprint(flog, "rho: x^2 + {%u,%u,%u,%u,%u,%u,%u,%u} (8 lanes), starting %d iterations on C%u\n",
+		c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], fobj->rho_obj.iterations,
+		(int)gmp_base10(fobj->rho_obj.gmp_n));
+
+	vecrho_result_init(&res);
+	vecrho_brent(fobj->rho_obj.gmp_n, c, fobj->rho_obj.iterations, maxf, &res);
+
+	for (i = 0; i < res.nfactors; i++)
+		report_rho_factor(fobj, flog, res.factor[i]);
+
+	// a probable-prime cofactor is a factor too (the serial loop finds it
+	// with its prp check before the next polynomial)
+	if ((maxf == 0 || res.nfactors < maxf) &&
+		(mpz_cmp_ui(fobj->rho_obj.gmp_n, 1) > 0) &&
+		is_mpz_prp(fobj->rho_obj.gmp_n, fobj->NUM_WITNESSES))
+	{
+		report_rho_factor(fobj, flog, fobj->rho_obj.gmp_n);
+		mpz_set_ui(fobj->rho_obj.gmp_n, 1);
+	}
+
+	vecrho_result_clear(&res);
+	fobj->rho_obj.curr_poly = fobj->rho_obj.num_poly;
+	fobj->rho_obj.ttime = (double)(clock() - start) / (double)CLOCKS_PER_SEC;
+}
+#endif
 
 void brent_loop(fact_obj_t *fobj)
 {
@@ -53,6 +141,17 @@ void brent_loop(fact_obj_t *fobj)
 			printf("could not open %s for writing, results will not be logged\n", fobj->flogname);
         }
     }
+
+#if defined(USE_AVX512F) || defined(USE_AVX2)
+	// the vector code needs an odd modulus (Montgomery arithmetic)
+	if (fobj->rho_obj.use_vecrho && mpz_odd_p(fobj->rho_obj.gmp_n))
+	{
+		vec_brent_loop(fobj, flog);
+		if (flog != NULL)
+			fclose(flog);
+		return;
+	}
+#endif
 
 	// initialize some local args
 	mpz_init(d);

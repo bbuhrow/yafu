@@ -104,6 +104,7 @@ void init_factobj(fact_obj_t* fobj)
     // initialize stuff for rho	
     fobj->rho_obj.iterations = 1000;
     fobj->rho_obj.curr_poly = 0;
+    fobj->rho_obj.use_vecrho = 1;
 
     // initialize stuff for pm1	
     fobj->pm1_obj.B1 = 100000;
@@ -532,6 +533,7 @@ void copy_factobj(fact_obj_t* dest, fact_obj_t* src, int parameters_only)
     // initialize stuff for rho	
     dest->rho_obj.iterations = src->rho_obj.iterations;
     dest->rho_obj.curr_poly = src->rho_obj.curr_poly;
+    dest->rho_obj.use_vecrho = src->rho_obj.use_vecrho;
 
     // initialize stuff for pm1	
     if (!parameters_only)

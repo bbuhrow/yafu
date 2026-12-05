@@ -38,7 +38,7 @@ extern "C" {
 #include <stdint.h>
 
     // the number of recognized command line options
-#define NUMOPTIONS 154
+#define NUMOPTIONS 155
 // maximum length of command line option strings
 #define MAXOPTIONLEN 20
 // maximum length of help string for each option
@@ -114,6 +114,7 @@ typedef struct
     double avxecm_stg2mem;      // AVX-ECM FFT stage 2 memory per thread, MB (-1: default)
     int avxecm_bs;              // AVX-ECM FFT stage 2 Brent-Suyama: 0 off, S > 1 x^S, S < -1 Dickson
     int avxecm_eds;             // AVX-ECM stage 2: 1 EDS continuation (default), 0 FFT, -1 not given
+    int novecrho;               // rho: serial mbrent loop instead of the 8-lane vectorized rho
     int novecppm1;              // factor's P-1: GMP-ECM P-1 instead of the vectorized P+/-1
     int vecppm1_stg2;           // vectorized P+/-1: lanes running stage 2 (-1: default)
     int vecppm1_fft;            // vectorized P+/-1: FFT stage 2 (0 off, 1 on, 2 auto-B2; -1: default)

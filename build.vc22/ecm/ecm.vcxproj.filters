@@ -60,9 +60,6 @@
     <ClCompile Include="..\..\factor\avx-ecm\vecarith52_avx2.c">
       <Filter>Source Files\avx-ecm</Filter>
     </ClCompile>
-    <ClCompile Include="..\..\arith\vecmont\vecarith52_tmpl.c">
-      <Filter>Source Files\avx-ecm</Filter>
-    </ClCompile>
     <ClCompile Include="..\..\arith\rns\rns_ref.c">
       <Filter>Source Files\avx-ecm</Filter>
     </ClCompile>

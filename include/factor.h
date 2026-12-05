@@ -285,6 +285,10 @@ typedef struct
 	uint32_t curr_poly;			//current polynomial in the list of polynomials
 	double ttime;
 
+	// brent_loop on AVX2 / AVX-512 builds: run 8 polynomials at once, one
+	// per vector lane (factor/vecrho.c), in place of the serial mbrent loop
+	int use_vecrho;
+
 } rho_obj_t;
 
 typedef struct

@@ -169,6 +169,8 @@
     <ClCompile Include="..\..\factor\gmp-ecm\micropm1.c" />
     <ClCompile Include="..\..\factor\gmp-ecm\tinyecm.c" />
     <ClCompile Include="..\..\factor\rho.c" />
+    <ClCompile Include="..\..\factor\vecrho.c" />
+    <ClCompile Include="..\..\arith\vecmont\vecarith52_tmpl.c" />
     <ClCompile Include="..\..\factor\squfof.c" />
     <ClCompile Include="..\..\factor\trialdiv.c" />
     <ClCompile Include="..\..\top\aprcl\mpz_aprcl.c" />

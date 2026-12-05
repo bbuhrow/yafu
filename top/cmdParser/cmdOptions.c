@@ -90,7 +90,8 @@ char OptionArray[NUMOPTIONS][MAXOPTIONLEN] = {
     "siqsLarge", "siqsKernel", "siqsSparseKernel", "siqsLPisa", "noneon",
     "avxecm_rns_bits", "avxecm_stg2", "avxecm_stg2mem", "avxecm_bs", "avxecm_curve",
     "keeppoly", "mindegree", "maxdegree", "bayes_prior", "avxecm_eds",
-    "avxecm_fft", "novecppm1", "vecppm1_stg2", "vecppm1_fft" };
+    "avxecm_fft", "novecppm1", "vecppm1_stg2", "vecppm1_fft",
+    "novecrho" };
 
 // help strings displayed with -h
 // needs to be the same length as the above arrays, even if 
@@ -250,6 +251,7 @@ char OptionHelp[NUMOPTIONS][MAXHELPLEN] = {
     "                  : factor P-1: use GMP-ECM's P-1 instead of the vectorized P+/-1 (AVX512 builds)",
     "(Integer < 32-bit): vectorized P+/-1: lanes (of 8) that run GMP-ECM P+1 stage 2, 0..8",
     "(Integer < 32-bit): vectorized P+/-1: FFT stage 2 on all 8 lanes, 0 off / 1 on / 2 auto-B2",
+    "                  : rho: use the serial 3-polynomial rho instead of the 8-lane vectorized rho (AVX2/AVX512 builds)",
 };
 
 // indication of whether or not an option needs a corresponding argument.
@@ -292,7 +294,8 @@ int needsArg[NUMOPTIONS] = {
     1,             // bayes_prior
     0,             // avxecm_eds
     0,             // avxecm_fft
-    0, 1, 1        // novecppm1, vecppm1_stg2, vecppm1_fft
+    0, 1, 1,       // novecppm1, vecppm1_stg2, vecppm1_fft
+    0              // novecrho
 };
 
 // command line option aliases, specified by '--'
@@ -329,7 +332,7 @@ char LongOptionAliases[NUMOPTIONS][MAXOPTIONLEN] = {
     "", "", "", "", "",
     "", "", "", "", "",
     "", "", "", "", "",
-    ""
+    "", ""
 };
 
 
@@ -1528,6 +1531,11 @@ void applyOpt(char* opt, char* arg, options_t* options)
         // argument "novecppm1": GMP-ECM P-1 instead of the vectorized P+/-1
         options->novecppm1 = 1;
     }
+    else if (strcmp(opt, OptionArray[154]) == 0)
+    {
+        // argument "novecrho": the serial rho instead of the vectorized one
+        options->novecrho = 1;
+    }
     else if (strcmp(opt, OptionArray[152]) == 0)
     {
         // argument "vecppm1_stg2": vectorized P+/-1 lanes that run stage 2
@@ -1758,6 +1766,7 @@ options_t* initOpt(void)
     options->avxecm_curve = -1;
     options->avxecm_eds = -1;           // not given: fobj default (EDS)
     options->novecppm1 = 0;
+    options->novecrho = 0;
     options->vecppm1_stg2 = -1;         // not given: fobj default
     options->vecppm1_fft = -1;          // not given: fobj default
     options->keeppoly = 3;

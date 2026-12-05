@@ -903,6 +903,8 @@ COMMON_SRCS = \
     factor/ecm_bayes.c \
     factor/factor_common.c \
     factor/rho.c \
+    factor/vecrho.c \
+    arith/vecmont/vecarith52_tmpl.c \
     factor/squfof.c \
     factor/trialdiv.c \
     arith/arith.c \
@@ -968,7 +970,6 @@ ECM_SRCS = \
     factor/avx-ecm/vecarith52_common.c \
     factor/avx-ecm/avxecm_rns.c \
     factor/avx-ecm/vecarith52_avx2.c \
-    arith/vecmont/vecarith52_tmpl.c \
     arith/rns/rns_ref.c \
     arith/rns/rns_avx512.c \
     arith/rns/rns_yao_ref.c \

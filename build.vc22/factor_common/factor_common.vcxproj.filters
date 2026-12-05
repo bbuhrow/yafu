@@ -36,6 +36,12 @@
     <ClCompile Include="..\..\factor\rho.c">
       <Filter>Source Files\small_factor</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\factor\vecrho.c">
+      <Filter>Source Files\small_factor</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\arith\vecmont\vecarith52_tmpl.c">
+      <Filter>Source Files\arith</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\factor\squfof.c">
       <Filter>Source Files\small_factor</Filter>
     </ClCompile>

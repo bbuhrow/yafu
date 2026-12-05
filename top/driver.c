@@ -1756,6 +1756,8 @@ void options_to_factobj(fact_obj_t* fobj, options_t* options)
     fobj->ecm_obj.avx_stg2_bs = options->avxecm_bs;
     if (options->avxecm_eds >= 0)
         fobj->ecm_obj.avx_stg2_eds = options->avxecm_eds;
+    if (options->novecrho)
+        fobj->rho_obj.use_vecrho = 0;
     if (options->novecppm1)
         fobj->pm1_obj.use_vecppm1 = 0;
     if (options->vecppm1_stg2 >= 0)
