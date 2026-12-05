@@ -959,6 +959,7 @@ ECM_SRCS = \
     factor/gmp-ecm/pp1.c \
     factor/gmp-ecm/pm1.c \
     factor/avx-ecm/avxecm.c \
+    factor/avx-ecm/avxppm1.c \
     factor/avx-ecm/avx_ecm_main.c \
     factor/avx-ecm/vec_common.c \
     factor/avx-ecm/vecarith.c \
@@ -978,6 +979,7 @@ ECM_SRCS = \
     arith/vecpoly/vp_kern.c \
     arith/vecpoly/vp_poly.c \
     factor/avx-ecm/avxecm_stage2fft.c \
+    factor/avx-ecm/avxppm1_stage2fft.c \
     factor/avx-ecm/avxecm_stage2eds.c \
     factor/avx-ecm/avxecm_edwards.c
 

@@ -132,6 +132,17 @@ int pm1_wrapper(fact_obj_t *fobj)
 
 
 // top level routine: the only one visible to the rest of the program
+#if defined(USE_AVX512F)
+// use the vectorized P+/-1 (avxppm1.c) in place of GMP-ECM's P-1?
+static int pm1_use_vecppm1(fact_obj_t* fobj)
+{
+	return (fobj->pm1_obj.use_vecppm1 &&
+		!fobj->ecm_obj.prefer_gmpecm &&
+		fobj->HAS_AVX512F &&
+		(mpz_sizeinbase(fobj->pm1_obj.gmp_n, 2) >= 64));
+}
+#endif
+
 void pollard_loop(fact_obj_t *fobj)
 {
 	//run pollard's p-1 algorithm once on the input, using a 
@@ -164,6 +175,25 @@ void pollard_loop(fact_obj_t *fobj)
 		mpz_set_ui(fobj->pm1_obj.gmp_n, 1);
 		return;
 	}
+
+#if defined(USE_AVX512F)
+	// vectorized P+/-1: VECLEN P+1 bases at once, about half of which are
+	// P-1 tests for any given factor, so both are covered for little more
+	// than the price of one GMP-ECM P-1.
+	if (pm1_use_vecppm1(fobj))
+	{
+		pm1_print_B1_B2(fobj);
+		if (fobj->VFLAG >= 0)
+		{
+			printf("pm1: using vec P+/-1 with 8 bases, stage 2 on %d lanes\n",
+				fobj->pm1_obj.vec_stg2_lanes);
+		}
+		vecPPM1_1N_core(fobj, fobj->pm1_obj.gmp_n, fobj->pm1_obj.B1,
+			fobj->pm1_obj.B2, fobj->pm1_obj.stg2_is_default,
+			fobj->pm1_obj.vec_stg2_lanes, &fobj->pp1_obj.lcg_state);
+		return;
+	}
+#endif
 
 	//initialize the flag to watch for interrupts, and set the
 	//pointer to the function to call if we see a user interrupt

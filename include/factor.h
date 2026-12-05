@@ -131,6 +131,14 @@ typedef struct
     int vecnum;
     char resume_file[256];
 
+    // pollard_loop on AVX512: the vectorized P+/-1 (8 P+1 bases, about
+    // half of them P-1 tests for any factor) in place of GMP-ECM's P-1
+    int use_vecppm1;
+    int vec_stg2_lanes;         // lanes that run GMP-ECM P+1 stage 2
+    int vec_stg2_fft;           // vectorized FFT stage 2 (all 8 lanes):
+                                // 0 off (GMP-ECM per lane), 1 FFT, 2 FFT
+                                // with B2 from the memory limit
+
 	// fit parameters to compute time_per_curve as a function of B1
 	double pm1_exponent;
 	double pm1_multiplier;

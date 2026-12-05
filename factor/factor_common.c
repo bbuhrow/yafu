@@ -114,6 +114,9 @@ void init_factobj(fact_obj_t* fobj)
     fobj->pm1_obj.pm1_tune_freq = 0;
     fobj->pm1_obj.vecnum = 0;
     fobj->pm1_obj.ttime = 0.0;
+    fobj->pm1_obj.use_vecppm1 = 1;
+    fobj->pm1_obj.vec_stg2_lanes = 2;
+    fobj->pm1_obj.vec_stg2_fft = 0;
 
     // initialize stuff for pp1	
     fobj->pp1_obj.B1 = 20000;
@@ -541,6 +544,9 @@ void copy_factobj(fact_obj_t* dest, fact_obj_t* src, int parameters_only)
     dest->pm1_obj.pm1_multiplier = src->pm1_obj.pm1_multiplier;
     dest->pm1_obj.pm1_tune_freq = src->pm1_obj.pm1_tune_freq;
     dest->pm1_obj.vecnum = src->pm1_obj.vecnum;
+    dest->pm1_obj.use_vecppm1 = src->pm1_obj.use_vecppm1;
+    dest->pm1_obj.vec_stg2_lanes = src->pm1_obj.vec_stg2_lanes;
+    dest->pm1_obj.vec_stg2_fft = src->pm1_obj.vec_stg2_fft;
 
     // initialize stuff for pp1	
     if (!parameters_only)

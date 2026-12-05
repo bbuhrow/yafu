@@ -71,6 +71,11 @@ extern int avxecm_s2fft_plan(uint32_t nbits, uint64_t B1, uint64_t B2, int threa
 extern int avxecm_s2eds_plan(uint32_t nbits, uint64_t B1, uint64_t B2, int threads,
     double mem_mb, int auto_b2, int edw_stage1, uint64_t *B2out);
 extern void vecPM1(fact_obj_t* fobj);
+// vectorized P+/-1 on one input n (avxppm1.c): factors found are added to
+// the factor list and divided out of n; returns how many were found
+extern int vecPPM1_1N_core(fact_obj_t* fobj, mpz_t n, uint64_t B1, uint64_t B2,
+    int stg2_is_default, int stg2_lanes, uint64_t* lcg_state);
+extern void vecPPM1_1N(fact_obj_t* fobj);
 
 /* ============================ interface to utilities and table data ============================ */
 // the curve parameters (family, B2, Brent-Suyama, pairs) that curves at

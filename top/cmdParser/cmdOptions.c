@@ -90,7 +90,7 @@ char OptionArray[NUMOPTIONS][MAXOPTIONLEN] = {
     "siqsLarge", "siqsKernel", "siqsSparseKernel", "siqsLPisa", "noneon",
     "avxecm_rns_bits", "avxecm_stg2", "avxecm_stg2mem", "avxecm_bs", "avxecm_curve",
     "keeppoly", "mindegree", "maxdegree", "bayes_prior", "avxecm_eds",
-    "avxecm_fft" };
+    "avxecm_fft", "novecppm1", "vecppm1_stg2", "vecppm1_fft" };
 
 // help strings displayed with -h
 // needs to be the same length as the above arrays, even if 
@@ -247,6 +247,9 @@ char OptionHelp[NUMOPTIONS][MAXHELPLEN] = {
     "(String)          : -plan bayesian: factor-size prior, random (default) or hard",
     "                  : AVX-ECM stage 2: EDS continuation (the default)",
     "                  : AVX-ECM stage 2: FFT continuation instead of the EDS one (needed for Brent-Suyama)",
+    "                  : factor P-1: use GMP-ECM's P-1 instead of the vectorized P+/-1 (AVX512 builds)",
+    "(Integer < 32-bit): vectorized P+/-1: lanes (of 8) that run GMP-ECM P+1 stage 2, 0..8",
+    "(Integer < 32-bit): vectorized P+/-1: FFT stage 2 on all 8 lanes, 0 off / 1 on / 2 auto-B2",
 };
 
 // indication of whether or not an option needs a corresponding argument.
@@ -288,7 +291,8 @@ int needsArg[NUMOPTIONS] = {
     1, 1, 1,       // keeppoly, mindegree, maxdegree
     1,             // bayes_prior
     0,             // avxecm_eds
-    0              // avxecm_fft
+    0,             // avxecm_fft
+    0, 1, 1        // novecppm1, vecppm1_stg2, vecppm1_fft
 };
 
 // command line option aliases, specified by '--'
@@ -324,7 +328,8 @@ char LongOptionAliases[NUMOPTIONS][MAXOPTIONLEN] = {
     "", "", "", "", "",
     "", "", "", "", "",
     "", "", "", "", "",
-    "", "", "", "", ""
+    "", "", "", "", "",
+    ""
 };
 
 
@@ -1518,6 +1523,31 @@ void applyOpt(char* opt, char* arg, options_t* options)
         // argument "avxecm_fft": the FFT stage 2 continuation instead
         options->avxecm_eds = 0;
     }
+    else if (strcmp(opt, OptionArray[151]) == 0)
+    {
+        // argument "novecppm1": GMP-ECM P-1 instead of the vectorized P+/-1
+        options->novecppm1 = 1;
+    }
+    else if (strcmp(opt, OptionArray[152]) == 0)
+    {
+        // argument "vecppm1_stg2": vectorized P+/-1 lanes that run stage 2
+        options->vecppm1_stg2 = (int)strtol(arg, NULL, 10);
+        if ((options->vecppm1_stg2 < 0) || (options->vecppm1_stg2 > 8))
+        {
+            printf("*** vecppm1_stg2 must be 0..8; ignoring ***\n");
+            options->vecppm1_stg2 = -1;
+        }
+    }
+    else if (strcmp(opt, OptionArray[153]) == 0)
+    {
+        // argument "vecppm1_fft": vectorized P+/-1 FFT stage 2 mode
+        options->vecppm1_fft = (int)strtol(arg, NULL, 10);
+        if ((options->vecppm1_fft < 0) || (options->vecppm1_fft > 2))
+        {
+            printf("*** vecppm1_fft must be 0..2; ignoring ***\n");
+            options->vecppm1_fft = -1;
+        }
+    }
     else if (strcmp(opt, OptionArray[147]) == 0)
     {
         // argument "maxdegree": SNFS polys above this degree are discarded
@@ -1727,6 +1757,9 @@ options_t* initOpt(void)
     options->avxecm_bs = 65;            // not given (AVXECM_BS_DEFAULT)
     options->avxecm_curve = -1;
     options->avxecm_eds = -1;           // not given: fobj default (EDS)
+    options->novecppm1 = 0;
+    options->vecppm1_stg2 = -1;         // not given: fobj default
+    options->vecppm1_fft = -1;          // not given: fobj default
     options->keeppoly = 3;
     options->degree = 0;
     options->mindegree = 0;
