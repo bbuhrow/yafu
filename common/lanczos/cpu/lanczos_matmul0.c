@@ -367,15 +367,25 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 
 	c->first_block_size = first_block_size;
 
-	control.init = matrix_thread_init;
-	control.shutdown = matrix_thread_free;
+	/* allocate every thread's scratch space here, on the calling
+	   thread, before any task can run. Tasks index thread_data by
+	   task_num, not by the worker that happens to run them, so
+	   allocating lazily from each worker's startup routine races:
+	   a task could reach a slot whose worker has not started yet
+	   and find tmp_b still NULL. Small matrices (SIQS) reach the
+	   first multiply quickly enough to lose that race occasionally */
+
+	for (i = 0; i < num_threads; i++)
+		matrix_thread_init(p, (int)i);
+
+	control.init = NULL;
+	control.shutdown = NULL;
 	control.data = p;
 
 	if (num_threads > 1) {
-		c->threadpool = threadpool_init((int)(num_threads - 1), 
+		c->threadpool = threadpool_init((int)(num_threads - 1),
 						200, &control);
 	}
-	matrix_thread_init(p, (int)(num_threads - 1));
 
 	/* pre-generate the structures to drive the thread pool */
 
@@ -470,7 +480,8 @@ void matrix_extra_free(packed_matrix_t *p) {
 		threadpool_drain(c->threadpool, 1);
 		threadpool_free(c->threadpool);
 	}
-	matrix_thread_free(p, (int)(p->num_threads - 1));
+	for (i = 0; i < p->num_threads; i++)
+		matrix_thread_free(p, (int)i);
 
 	free(c->tasks);
 	free(c);

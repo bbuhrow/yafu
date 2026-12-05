@@ -675,9 +675,13 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
         tdata[0].STAGE2_MAX = B2;
     }
 
-    // not currently used, but the mechanisms exist to pass in an initial
-    // list of primes to use here.
-    tdata[0].PRIME_RANGE = 1000000000;
+    // stage 1 and the pairing stage 2 take their primes in batches of this
+    // width (vececm): at most ~5 MB of primes, and ~10 MB of pairing maps
+    // (pairmap_size below).  A batch costs a sieve call and a short restart
+    // (a partial Edwards chunk in stage 1, the 2L giant-step points in stage
+    // 2), well under 1% of its 10^5..10^6 primes.  Must be even, so that the
+    // batch boundaries are not prime.
+    tdata[0].PRIME_RANGE = 10000000;
 
     if (numcurves < threads)
     {
@@ -890,8 +894,16 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
             uint32_t D = tdata[i].work->D;
             int k;
 
-            tdata[i].pairmap_v = (uint32_t*)calloc(tdata[0].PRIME_RANGE, sizeof(uint32_t));
-            tdata[i].pairmap_u = (uint32_t*)calloc(tdata[0].PRIME_RANGE, sizeof(uint32_t));
+            // pair() (avxecm.c) runs over windows of y = PRIME_RANGE: each
+            // map entry is one prime of the window or a step of amin (by
+            // U >= 1, over at most y / 2D + 2 values of a).  The primes are
+            // fewer than 2y / ln y (Montgomery-Vaughan: pi(x + y) - pi(x) <
+            // 2y / ln y for y > 1).
+            double y = (double)tdata[0].PRIME_RANGE;
+            size_t pairmap_size = (size_t)(2.0 * y / log(y)) + (size_t)(y / (2.0 * D)) + 64;
+
+            tdata[i].pairmap_v = (uint32_t*)xcalloc(pairmap_size, sizeof(uint32_t));
+            tdata[i].pairmap_u = (uint32_t*)xcalloc(pairmap_size, sizeof(uint32_t));
 
             tdata[i].Qmap = (uint32_t*)malloc(2 * D * sizeof(uint32_t));
             tdata[i].Qrmap = (uint32_t*)malloc(2 * D * sizeof(uint32_t));

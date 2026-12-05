@@ -979,7 +979,7 @@ void vecPP1(fact_obj_t* fobj)
             insert_mpz_to_vec(montyconst->one, r, i);
         }
 
-        montyconst->vrho[i] = mpz_get_ui(montyconst->nhat) & VEC_MAXDIGIT;
+        montyconst->vrho[i] = mpz_get_64(montyconst->nhat) & VEC_MAXDIGIT;
     }
 
     if (verbose > 1)
@@ -1688,7 +1688,7 @@ void vecPM1(fact_obj_t* fobj)
             insert_mpz_to_vec(montyconst->one, r, i);
         }
 
-        montyconst->vrho[i] = mpz_get_ui(montyconst->nhat) & VEC_MAXDIGIT;
+        montyconst->vrho[i] = mpz_get_64(montyconst->nhat) & VEC_MAXDIGIT;
     }
 
     if (verbose > 1)
@@ -2338,7 +2338,7 @@ int vecPPM1_1N_core(fact_obj_t* fobj, mpz_t n, uint64_t B1, uint64_t B2,
 
     for (i = 0; i < VECLEN; i++)
     {
-        montyconst->vrho[i] = mpz_get_ui(montyconst->nhat) & VEC_MAXDIGIT;
+        montyconst->vrho[i] = mpz_get_64(montyconst->nhat) & VEC_MAXDIGIT;
     }
 
     if (verbose > 1)
