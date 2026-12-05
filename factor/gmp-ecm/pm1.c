@@ -151,7 +151,10 @@ void pollard_loop(fact_obj_t *fobj)
 	mpz_t d,t;
 	clock_t start, stop;
 	UNUSED_VAR double tt;
-		
+
+	// nothing run yet (the work model reads these after the call)
+	fobj->pm1_obj.last_valid = 0;
+
 	//check for trivial cases
 	if ((mpz_cmp_ui(fobj->pm1_obj.gmp_n, 1) == 0) || (mpz_cmp_ui(fobj->pm1_obj.gmp_n, 0) == 0))
 		return;
@@ -185,8 +188,12 @@ void pollard_loop(fact_obj_t *fobj)
 		pm1_print_B1_B2(fobj);
 		if (fobj->VFLAG >= 0)
 		{
-			printf("pm1: using vec P+/-1 with 8 bases, stage 2 on %d lanes\n",
-				fobj->pm1_obj.vec_stg2_lanes);
+			if (fobj->pm1_obj.vec_stg2_fft)
+				printf("pm1: using vec P+/-1 with 8 bases, FFT stage 2 on all lanes (%s B2)\n",
+					(fobj->pm1_obj.vec_stg2_fft == 2) ? "automatic" : "GMP-ECM-sized");
+			else
+				printf("pm1: using vec P+/-1 with 8 bases, GMP-ECM stage 2 on %d lanes\n",
+					fobj->pm1_obj.vec_stg2_lanes);
 		}
 		vecPPM1_1N_core(fobj, fobj->pm1_obj.gmp_n, fobj->pm1_obj.B1,
 			fobj->pm1_obj.B2, fobj->pm1_obj.stg2_is_default,
@@ -208,7 +215,24 @@ void pollard_loop(fact_obj_t *fobj)
 		
 	pm1_print_B1_B2(fobj);
 	pm1_wrapper(fobj);
-		
+
+	// what this run covered: one side (p - 1), the B2 GMP-ECM chose (it
+	// writes its default back into params->B2; if not, a fit of its default)
+	fobj->pm1_obj.last_B1 = (double)fobj->pm1_obj.B1;
+	if (mpz_sgn(pm1_data.params->B2) > 0)
+		fobj->pm1_obj.last_B2 = mpz_get_d(pm1_data.params->B2);
+	else if (fobj->pm1_obj.stg2_is_default == 0)
+		fobj->pm1_obj.last_B2 = (double)fobj->pm1_obj.B2;
+	else
+		fobj->pm1_obj.last_B2 = 1.75e9 * pow((double)fobj->pm1_obj.B1 / 1e6, 1.74);
+	fobj->pm1_obj.last_sides = 1;
+	fobj->pm1_obj.last_c1 = 1.0;
+	fobj->pm1_obj.last_c2 = 1.0;
+	fobj->pm1_obj.last_valid = 1;
+	if (fobj->VFLAG > 1)
+		printf("pm1: GMP-ECM P-1 covered B1 = %1.0f, B2 = %1.4g\n",
+			fobj->pm1_obj.last_B1, fobj->pm1_obj.last_B2);
+
 	//check to see if 'f' is non-trivial
 	if ((mpz_cmp_ui(fobj->pm1_obj.gmp_f, 1) > 0)
 		&& (mpz_cmp(fobj->pm1_obj.gmp_f, fobj->pm1_obj.gmp_n) < 0))

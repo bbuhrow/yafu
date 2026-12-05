@@ -155,6 +155,7 @@ void init_factobj(fact_obj_t* fobj)
     for (i = 0; i < ECMPROB_NDIG; i++)
     {
         fobj->ecm_obj.twork[i] = 0.0;
+        fobj->ecm_obj.pm1work[i] = 0.0;
     }
     for (i = 0; i < NUM_ECM_LEVELS; i++)
     {
@@ -831,6 +832,7 @@ void reset_factobj(fact_obj_t *fobj)
     for (i = 0; i < ECMPROB_NDIG; i++)
     {
         fobj->ecm_obj.twork[i] = 0.0;
+        fobj->ecm_obj.pm1work[i] = 0.0;
     }
     for (i = 0; i < NUM_ECM_LEVELS; i++)
     {

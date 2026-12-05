@@ -2518,6 +2518,16 @@ int vecPPM1_1N_core(fact_obj_t* fobj, mpz_t n, uint64_t B1, uint64_t B2,
         printf("pm1: vec P+/-1 stage 1 took %1.4f seconds.\n", t_time);
     }
 
+    // what this run covers, for the work model (ecmprob_ppm1_work): both
+    // sides, each in stage 1 unless all VECLEN bases fall on the other side;
+    // stage 2 below
+    fobj->pm1_obj.last_B1 = (double)STAGE1_MAX;
+    fobj->pm1_obj.last_B2 = (double)STAGE1_MAX;
+    fobj->pm1_obj.last_sides = 2;
+    fobj->pm1_obj.last_c1 = 1.0 - pow(2.0, -(double)VECLEN);
+    fobj->pm1_obj.last_c2 = 0.0;
+    fobj->pm1_obj.last_valid = 1;
+
     int fft_done = 0;
     if ((nfound == 0) && fobj->pm1_obj.vec_stg2_fft)
     {
@@ -2561,6 +2571,9 @@ int vecPPM1_1N_core(fact_obj_t* fobj, mpz_t n, uint64_t B1, uint64_t B2,
 
             for (i = 0; i < VECLEN; i++)
                 mpz_clear(res[i]);
+            // all VECLEN lanes ran stage 2
+            fobj->pm1_obj.last_B2 = (double)avxppm1_s2fft_B2(s2);
+            fobj->pm1_obj.last_c2 = fobj->pm1_obj.last_c1;
             avxppm1_s2fft_free(s2);
             fft_done = 1;
 
@@ -2619,6 +2632,15 @@ int vecPPM1_1N_core(fact_obj_t* fobj, mpz_t n, uint64_t B1, uint64_t B2,
 
             mpz_set(r, n);
             ecm_factor(g, r, STAGE1_MAX, params);
+
+            // the B2 GMP-ECM covered (it writes its default back); a side is
+            // covered in stage 2 unless every lane run so far fell on the
+            // other side
+            if (mpz_sgn(params->B2) > 0)
+                fobj->pm1_obj.last_B2 = mpz_get_d(params->B2);
+            else
+                fobj->pm1_obj.last_B2 = 2.76e9 * pow((double)STAGE1_MAX / 1e6, 1.7);
+            fobj->pm1_obj.last_c2 = 1.0 - pow(2.0, -(double)(i + 1));
 
             if ((mpz_cmp_ui(g, 1) > 0) && (mpz_cmp(g, n) < 0))
             {
