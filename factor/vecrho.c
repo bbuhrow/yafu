@@ -47,6 +47,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "vecrho.h"
 #include "../arith/vecmont/vecmont.h"
+#include "arith.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -184,7 +185,7 @@ static int vr_setup(vr_state_t *st, const mpz_t n, const uint32_t *c)
         mpz_invert(ninv, n, t);
         mpz_sub(ninv, t, ninv);
         for (l = 0; l < NL; l++)
-            st->md.vrho[l] = mpz_get_ui(ninv) & MASK52;
+            st->md.vrho[l] = mpz_get_64(ninv) & MASK52;
         mpz_clear(ninv);
     }
     for (l = 0; l < NL; l++)

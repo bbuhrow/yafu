@@ -72,6 +72,9 @@ extern const tk_module tk_module_ocl_ecm;   /* OpenCL batch-factoring kernels (m
 #ifdef TK_WITH_LAYER3
 extern const tk_module tk_module_siqs;   /* Layer 3: links the full factoring archives */
 extern const tk_module tk_module_snfs;   /* Layer 3: snfs forms/polys + factor() method choice */
+extern const tk_module tk_module_vecrho;   /* Layer 2 (full build): 8-lane rho */
+extern const tk_module tk_module_vecppm1;  /* Layer 2 (full build): vectorized P+/-1 */
+extern const tk_module tk_module_avxecm;   /* Layer 2 (full build): AVX-ECM stage 2 options */
 #endif
 #endif
 
@@ -95,6 +98,9 @@ static const tk_module *const modules[] = {
 #ifdef TK_WITH_LAYER3
     &tk_module_siqs,
     &tk_module_snfs,
+    &tk_module_vecrho,
+    &tk_module_vecppm1,
+    &tk_module_avxecm,
 #endif
 #endif
 };
