@@ -22,7 +22,7 @@ As W grows, the remaining mass moves toward D/2, so a deeply pretested input is 
 
 **Value of a find.** If a d-digit factor is found, the sieve time saved is T(D) - V(D-d), where V(c) = P(c-digit cofactor composite) * T(c). It is averaged over the bands the step reaches. T is a callback: min(SIQS, GNFS) from tune data, or the SNFS time when an SNFS polynomial will be used.
 
-**Rule.** Each failure lowers every later success probability, so this is a monotone stopping problem and one-step look-ahead is optimal. Every candidate B1 is evaluated for a step of equal time (default T(D)/1000, at least `min_curves`). The step with the best benefit/cost runs while that ratio is at least 1; otherwise the sieve starts. Sunk ECM time does not enter the decision.
+**Rule.** Each failure lowers every later success probability, so this is a monotone stopping problem and one-step look-ahead is optimal. Every candidate B1 is evaluated for a step of equal time (default T(D)/1000, at least `min_curves`), but never more than the curves its level has left (`max_curves`), so the ratio describes the step that actually runs. The step with the best benefit/cost runs while that ratio is at least 1; otherwise the sieve starts. Sunk ECM time does not enter the decision.
 
 API: `ecmbayes_prior`, `ecmbayes_option_init` (call once per B1, caches one curve's work grid), `ecmbayes_decide`. `ecmbayes_pfind` and `ecmbayes_saving` are exposed for logging.
 
@@ -173,7 +173,8 @@ A `# ppm1_options:` line records `use_vecppm1`, `vec_stg2_fft`, `vec_stg2_lanes`
 - At each ECM state, `bayes_schedule()` builds one option per standard B1 level that still has curves left:
   - curve parameters from `ecm_plan_curve_params`;
   - seconds per curve from `bayes_ecm_sec_per_curve`;
-  - at least 8 x threads curves per step.
+  - at least 8 x threads curves per step, and at most the curves left at that level.
+  - **Why the cap matters (fixed 2026-12-05).** Before, the cap was applied only after the decision. Each level was ranked at T(D)/1000 worth of curves, which at low B1 is far more than the level holds and far past saturation (everything that B1 can find, it has found). So the step with the most reach won, the largest B1 with time to spare, and the low levels were skipped. At C150 (T = 4.7e5 s) the plan went from the three P-1 runs straight to 1184 curves at B1 = 3M. At C355, where T is extrapolated to about 1e15 s, it went to B1 = 850M after the P-1 runs: every level was ranked at about 9e9 curves, then cut to that level's 96804. With the cap, both run the levels in order (B1 = 2k, 11k, 50k, 250k, 1M, 3M, ...), each step a whole level until a level holds more than T/1000 worth of curves. The P-1 / P+1 options still compete, but after a few ECM levels their saving per second falls behind the next ECM level.
 - It calls `ecmbayes_decide()` with `ecm_obj.twork`, the prior, and T(d) = min(SIQS, GNFS):
   - **Prior:** `-bayes_prior random` (the default) is the random-integer prior. `-bayes_prior hard` puts the smaller factor within 5 digits of half the size, for inputs known to be balanced semiprimes. On the C80 test, `hard` skips ECM entirely: 6.9 s, against 9.9 s with `random`.
   - **Sieve times:** each method uses the whole-job times from the `siqs <digits> <s> [threads]` / `nfs <digits> <s> [threads]` lines of `bayes_tune.txt` when the file has at least two of them (log-linear interpolation, extrapolation from the nearest two points). Each line is scaled linearly from its own thread count (the file's `threads:` header when the line has none). Otherwise it uses the tune fits divided by threads x 0.75, as in `get_*_time_estimate`.

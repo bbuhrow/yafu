@@ -1637,6 +1637,13 @@ static int bayes_schedule(factor_work_t *fwork, fact_obj_t *fobj, int numdigits,
 		if (done >= maxc)
 			continue;
 		optv[nopt] = cache[lvl];
+		// evaluate the step that would actually run: no more than the curves
+		// left at this level.  Without this, an input far beyond the tune
+		// data (sieve time extrapolated to ~1e14 s) has every level evaluated
+		// at T/1000 worth of curves (billions), where every small B1 is
+		// saturated, so the largest B1 always won; the step was then cut to
+		// the level's maximum, which is not the step the ratio described.
+		optv[nopt].max_curves = (double)(maxc - done);
 		ostate[nopt] = s;
 		oleft[nopt] = maxc - done;
 		nopt++;
