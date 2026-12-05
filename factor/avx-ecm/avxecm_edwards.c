@@ -353,28 +353,34 @@ static void edw_mul_chunk(vec_monty_t *mdata, ecm_work *work, mpz_t k)
 }
 
 // Stage 1 over the primes of one range, like vec_ecm_stage1 (avxecm.c):
-// 2^k < b1, then q^j < b1 for primes[1..] < b1.  The prime powers are
-// multiplied into chunks of about e->chunk bits, each a signed-window
-// scalar multiplication of the Edwards point work->edw->R.  On return P holds
-// the Montgomery image (Z + Y : Z - Y) for stage 2.
+// q^j < b1 for the primes q < b1 of the range.  The range is one batch of
+// stage 1: R carries over from the previous batch, and only the first batch
+// (primes[0] = 2) has 2^k < b1.  The prime powers are multiplied into chunks
+// of about e->chunk bits, each a signed-window scalar multiplication of the
+// Edwards point work->edw->R.  On return P holds the Montgomery image
+// (Z + Y : Z - Y) of R, for stage 2.
 void avxecm_edw_stage1(vec_monty_t *mdata, ecm_work *work, ecm_pt *P,
     uint64_t b1, uint64_t *primes, uint64_t nump, int verbose)
 {
     avxecm_edw_t *e = work->edw;
     mpz_t k;
-    uint64_t q, i;
+    uint64_t q, i = 0;
 
     mpz_init_set_ui(k, 1);
-    e->ndbl = e->nadd = 0;
 
-    q = 2;
-    while (q < b1)
+    if (primes[0] == 2)
     {
-        mpz_mul_2exp(k, k, 1);
-        q *= 2;
+        e->ndbl = e->nadd = 0;
+        q = 2;
+        while (q < b1)
+        {
+            mpz_mul_2exp(k, k, 1);
+            q *= 2;
+        }
+        i = 1;
     }
 
-    for (i = 1; (i < nump) && (primes[i] < b1); i++)
+    for (; (i < nump) && (primes[i] < b1); i++)
     {
         uint64_t c = 1;
         q = primes[i];
@@ -408,7 +414,7 @@ void avxecm_edw_stage1(vec_monty_t *mdata, ecm_work *work, ecm_pt *P,
     {
         printf("\nStage 1 (Edwards, w <= %d (last chunk %d), chunk %d bits) completed at prime %"
             PRIu64 "\nStage 1 computed %u point-adds and %u point-doubles\n", e->w, e->wlast, e->chunk,
-            primes[i - 1], e->nadd, e->ndbl);
+            (i > 0) ? primes[i - 1] : 0, e->nadd, e->ndbl);
         fflush(stdout);
     }
 
