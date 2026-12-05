@@ -2622,7 +2622,7 @@ void bayes_tune_check_options(fact_obj_t *fobj)
 int bayes_ppm1_cost(fact_obj_t *fobj, double digits, double B1, double *sec,
     double *B2, int *sides, double *c1, double *c2)
 {
-    int k, lo = -1, hi = -1, near = -1;
+    int k, lo = -1, hi = -1, inear = -1;
     double t;
 
     if (!bt_ecm.loaded && !bayes_tune_load(NULL))
@@ -2635,11 +2635,11 @@ int bayes_ppm1_cost(fact_obj_t *fobj, double digits, double B1, double *sec,
             lo = k;
         if ((bt_ecm.pdig[k] >= digits) && ((hi < 0) || (bt_ecm.pdig[k] < bt_ecm.pdig[hi])))
             hi = k;
-        if ((near < 0) ||
-            (fabs(bt_ecm.pdig[k] - digits) < fabs(bt_ecm.pdig[near] - digits)))
-            near = k;
+        if ((inear < 0) ||
+            (fabs(bt_ecm.pdig[k] - digits) < fabs(bt_ecm.pdig[inear] - digits)))
+            inear = k;
     }
-    if (near < 0)
+    if (inear < 0)
         return 0;
 
     if ((lo >= 0) && (hi >= 0) && (bt_ecm.pdig[hi] > bt_ecm.pdig[lo]))
@@ -2649,16 +2649,16 @@ int bayes_ppm1_cost(fact_obj_t *fobj, double digits, double B1, double *sec,
     }
     else
     {
-        double r = digits / bt_ecm.pdig[near];
-        t = bt_ecm.psec[near] * r * r;
+        double r = digits / bt_ecm.pdig[inear];
+        t = bt_ecm.psec[inear] * r * r;
     }
 
     (void)fobj;     // single-threaded: no thread scaling
     *sec = t;
-    *B2 = bt_ecm.pb2[near];
-    *sides = bt_ecm.psides[near];
-    *c1 = bt_ecm.pc1[near];
-    *c2 = bt_ecm.pc2[near];
+    *B2 = bt_ecm.pb2[inear];
+    *sides = bt_ecm.psides[inear];
+    *c1 = bt_ecm.pc1[inear];
+    *c2 = bt_ecm.pc2[inear];
     return 1;
 }
 
