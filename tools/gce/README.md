@@ -48,17 +48,19 @@ GMP/ECM versions live in [gce-config.ps1](gce-config.ps1).
 
 ## One-time setup
 
-1. Install the Google Cloud CLI, open a **new** terminal, and log in. The
+1. Allow local PowerShell scripts to run, if you haven't already. These
+   scripts need it, and so does the `gcloud` command in PowerShell (without
+   it you get "running scripts is disabled on this system"):
+   ```powershell
+   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+   ```
+2. Install the Google Cloud CLI, open a **new** terminal, and log in. The
    `gcloud init` step also picks your project.
    ```powershell
    winget install Google.CloudSDK
    ```
    ```powershell
    gcloud init
-   ```
-2. Allow local scripts to run, if you haven't already:
-   ```powershell
-   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
    ```
 3. Build the images. This takes about 20–30 minutes each and you don't need
    to watch it. The first run also enables the Compute API and adds an ssh

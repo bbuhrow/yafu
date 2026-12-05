@@ -34,7 +34,7 @@ function New-TempDir {
 }
 
 function Assert-Prereqs {
-    if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
+    if (-not (Get-Command gcloud.cmd -ErrorAction SilentlyContinue)) {
         throw "gcloud not found. Install the Google Cloud CLI (winget install Google.CloudSDK), open a new terminal, and run 'gcloud init'."
     }
     foreach ($t in 'ssh', 'scp', 'ssh-keygen', 'git') {
@@ -46,14 +46,16 @@ function Assert-Prereqs {
 
 # Run gcloud, keeping stdout and stderr apart.  Returns an object with
 # ExitCode, Out, Err and (with -Json) Data.  Throws on failure unless -AllowFail.
-# Arguments avoid characters cmd.exe would mangle (gcloud is a .cmd on
-# Windows): output is always JSON, and filters never use ^ or parentheses
-# without spaces.
+# Calls gcloud.cmd explicitly: plain `gcloud` in PowerShell resolves to the
+# SDK's gcloud.ps1 wrapper, which needs script execution enabled and reports
+# stderr and exit codes differently.  Arguments avoid characters cmd.exe
+# would mangle: output is always JSON, and filters never use ^ or
+# parentheses without spaces.
 function Invoke-Gcloud {
     param([Parameter(Mandatory = $true)][string[]]$Arguments, [switch]$Json, [switch]$AllowFail)
     $ErrorActionPreference = 'Continue'
     if ($Json) { $Arguments = $Arguments + '--format=json' }
-    $all = & gcloud @Arguments 2>&1
+    $all = & gcloud.cmd @Arguments 2>&1
     $code = $LASTEXITCODE
     $out = @($all | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
     $err = @($all | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { $_.Exception.Message })
