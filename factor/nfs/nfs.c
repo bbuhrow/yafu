@@ -290,11 +290,9 @@ static void nfs_run(fact_obj_t *fobj)
 		switch (nfs_state)
 		{
 		case NFS_STATE_INIT:
-
             s = mpz_get_str(NULL, 10, fobj->nfs_obj.gmp_n);
             strcpy(input, s);
             free(s);
-
 			// create an msieve_obj
 			// this will initialize the savefile to the outputfile name provided
 			obj = msieve_obj_new(input, flags, fobj->nfs_obj.outputfile, fobj->nfs_obj.logfile,
@@ -302,6 +300,9 @@ static void nfs_run(fact_obj_t *fobj)
 				(uint32_t)fobj->L1CACHE, (uint32_t)fobj->L2CACHE, 
                 (uint32_t)fobj->THREADS, (uint32_t)0, nfs_args);
 			fobj->nfs_obj.mobj = obj;
+			gmp2mp_t(fobj->nfs_obj.gmp_n, &mpN);
+			factor_list_init(&factor_list);
+			factor_list_add(obj, &factor_list, &mpN);
 
 			// initialize these before checking existing files.  If poly
 			// select is resumed they will be changed by check_existing_files.
@@ -321,7 +322,7 @@ static void nfs_run(fact_obj_t *fobj)
 
 			// before we get started, check to make sure we can find ggnfs sievers
 			// if we are going to be doing sieving
-            if (check_for_sievers(fobj, 1) == 1)
+            if (!fobj->nfs_obj.cadoMsieve && check_for_sievers(fobj, 1) == 1)
             {
                 nfs_state = NFS_STATE_DONE;
             }
@@ -354,11 +355,6 @@ static void nfs_run(fact_obj_t *fobj)
 				//	free(s);
 				//}
             }
-
-			// convert input to msieve bigint notation and initialize a list of factors
-			gmp2mp_t(fobj->nfs_obj.gmp_n, &mpN);
-			factor_list_init(&factor_list);
-            factor_list_add(obj, &factor_list, &mpN);
 
 			break;
 		case NFS_STATE_POLY:
@@ -766,7 +762,7 @@ static void nfs_run(fact_obj_t *fobj)
 			sprintf(syscmd, "%s %sparameters/factor/params.c%d N=%s ", buffer, fobj->nfs_obj.cado_dir, cadoPower, input);
 
 			// Roundup of fobj->num_threads / 2
-			int nrclients = (int)((uint32_t)(fobj->num_threads / 2) + (obj->num_threads % 2));
+			int nrclients = (int)((uint32_t)(fobj->num_threads / 2) + (fobj->num_threads % 2));
 			// Spawn clients based on fobj->num_threads
 			// Use sprintf to append to end of syscmd
 			sprintf(syscmd + strlen(syscmd), "slaves.nrclients=%d slaves.hostnames=localhost ", nrclients);
@@ -1754,30 +1750,30 @@ void nfs_set_sievername(fact_obj_t* fobj, nfs_job_t* job)
 
 int est_gnfs_size(nfs_job_t *job)
 {
+	double difficulty;
+
 	if (job->snfs == NULL)
 		return 999999;
 	else if ((job->snfs->difficulty < 0) || (job->snfs->difficulty > 512))
 		return 999999;
-    else
-    {
-        if (job->snfs->sdifficulty > job->snfs->difficulty)
-            return  (int)(0.56 * job->snfs->sdifficulty + 30);
-        else
-            return  (int)(0.56 * job->snfs->difficulty + 30);
-    }
-		
+
+	difficulty = (job->snfs->sdifficulty > job->snfs->difficulty) ?
+		job->snfs->sdifficulty : job->snfs->difficulty;
+	return (int)(0.56 * difficulty + 30.5);
 }
 
 int est_gnfs_size_via_poly(snfs_t *job)
 {
 	// keep this consistent with est_gnfs_size(), which nfs() uses to decide
 	// snfs vs. gnfs: factor() must reach the same decision.
+	double difficulty;
+
 	if ((job->difficulty < 0) || (job->difficulty > 512))
 		return 999999;
-	else if (job->sdifficulty > job->difficulty)
-		return  (int)(0.56 * job->sdifficulty + 30);
-	else
-		return  (int)(0.56*job->difficulty + 30);
+
+	difficulty = (job->sdifficulty > job->difficulty) ?
+		job->sdifficulty : job->difficulty;
+	return (int)(0.56 * difficulty + 30.5);
 }
 
 double** gnfs_table;

@@ -277,6 +277,7 @@ uint32_t factor_list_add(msieve_obj* obj, factor_list_t* list, mp_t* new_factor)
 
 //----------------------- SNFS FUNCTIONS -------------------------------------//
 int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
+int xyyxf_to_cyclo_form(fact_obj_t* fobj, snfs_t* form);
 void find_hcunn_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 void find_xyyxf_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 void find_direct_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
@@ -326,5 +327,4 @@ extern double ggnfs_table_Gimarel[GGNFS_TABLE_ROWS_NEW][GGNFS_TABLE_COLS_NEW];
 
 
 #endif
-
 

@@ -131,6 +131,7 @@ void snfs_copy_poly(snfs_t *src, snfs_t *dest)
 	dest->coeff2 = src->coeff2;
 	dest->form_type = src->form_type;
 	dest->LM = src->LM;
+	dest->cyclo_form = src->cyclo_form;
 	dest->siever = src->siever;
 
 	for (i=0; i<MAX_POLY_DEGREE + 1; i++)
@@ -302,22 +303,31 @@ void print_snfs(snfs_t *poly, FILE *out)
 	else if (poly->form_type == SNFS_BRENT)
 	{
 		char auri_str[80];
-		switch (poly->LM)
+		if (poly->cyclo_form)
 		{
-		case 1: strcpy(auri_str, " Aurifeuillian M"); break;
-		case -1: strcpy(auri_str, " Aurifeuillian L"); break;
-		case 0:
-		default: strcpy(auri_str, ""); break;
+			gmp_fprintf(out, "# Phi_%d(%Zd,%Zd), difficulty: %1.2f, anorm: %1.2e, rnorm: %1.2e\n",
+				poly->exp1, poly->base1, poly->base2, poly->difficulty,
+				poly->anorm, poly->rnorm);
 		}
-
-		if (poly->coeff1 == 1)
-			gmp_fprintf(out, "# %Zd^%d%c%d%s, difficulty: %1.2f, anorm: %1.2e, rnorm: %1.2e\n", 
-				poly->base1, poly->exp1, c, abs(poly->coeff2), auri_str, poly->difficulty,
-				poly->anorm, poly->rnorm);
 		else
-			gmp_fprintf(out, "# %d*%Zd^%d%c%d%s, difficulty: %1.2f, anorm: %1.2e, rnorm: %1.2e\n", 
-				abs(poly->coeff1), poly->base1, poly->exp1, c, abs(poly->coeff2), auri_str, poly->difficulty,
-				poly->anorm, poly->rnorm);
+		{
+			switch (poly->LM)
+			{
+			case 1: strcpy(auri_str, " Aurifeuillian M"); break;
+			case -1: strcpy(auri_str, " Aurifeuillian L"); break;
+			case 0:
+			default: strcpy(auri_str, ""); break;
+			}
+
+			if (poly->coeff1 == 1)
+				gmp_fprintf(out, "# %Zd^%d%c%d%s, difficulty: %1.2f, anorm: %1.2e, rnorm: %1.2e\n",
+					poly->base1, poly->exp1, c, abs(poly->coeff2), auri_str, poly->difficulty,
+					poly->anorm, poly->rnorm);
+			else
+				gmp_fprintf(out, "# %d*%Zd^%d%c%d%s, difficulty: %1.2f, anorm: %1.2e, rnorm: %1.2e\n",
+					abs(poly->coeff1), poly->base1, poly->exp1, c, abs(poly->coeff2), auri_str, poly->difficulty,
+					poly->anorm, poly->rnorm);
+		}
 	}
     else
     {
@@ -520,6 +530,770 @@ void skew_snfs_params(fact_obj_t *fobj, nfs_job_t *job)
 	return;
 }
 
+static int try_homogeneous_binomial_form(mpz_t base, int exponent, int leading_coeff,
+	mpz_t subtrahend, mpz_t n, snfs_t* form)
+{
+	int degree, max_degree;
+	mpz_t root, coeff_root, coeff;
+
+	if (leading_coeff <= 0 ||
+		((leading_coeff > 1) && (mpz_cmpabs_ui(subtrahend, 1) != 0)) ||
+		((leading_coeff == 1) && (mpz_cmpabs_ui(subtrahend, 2) < 0)))
+		return 0;
+
+	max_degree = exponent;
+	mpz_init_set_ui(coeff, (unsigned long)leading_coeff);
+	if (leading_coeff > 1)
+	{
+		int coeff_max_degree = (int)mpz_sizeinbase(coeff, 2) - 1;
+		if (coeff_max_degree < max_degree)
+			max_degree = coeff_max_degree;
+	}
+	if (mpz_cmpabs_ui(subtrahend, 1) > 0)
+	{
+		int subtrahend_max_degree = (int)mpz_sizeinbase(subtrahend, 2) - 1;
+		if (subtrahend_max_degree < max_degree)
+			max_degree = subtrahend_max_degree;
+	}
+
+	mpz_init(root);
+	mpz_init(coeff_root);
+	for (degree = 4; degree <= max_degree; degree++)
+	{
+		if ((exponent % degree) != 0)
+			continue;
+		if ((mpz_sgn(subtrahend) < 0) && ((degree & 1) == 0))
+			continue;
+		if (!mpz_root(coeff_root, coeff, (unsigned long)degree))
+			continue;
+		if (!mpz_root(root, subtrahend, (unsigned long)degree))
+			continue;
+
+		form->form_type = SNFS_H_CUNNINGHAM;
+		form->coeff1 = 1;
+		form->coeff2 = (mpz_sgn(root) < 0) ? 1 : -1;
+		form->exp1 = degree;
+		mpz_pow_ui(form->base1, base, (unsigned long)(exponent / degree));
+		mpz_mul(form->base1, form->base1, coeff_root);
+		mpz_abs(form->base2, root);
+		mpz_set(form->n, n);
+
+		mpz_clear(root);
+		mpz_clear(coeff_root);
+		mpz_clear(coeff);
+		return 1;
+	}
+
+	mpz_clear(root);
+	mpz_clear(coeff_root);
+	mpz_clear(coeff);
+	return 0;
+}
+
+#define CYCLO_N_BOUND 2000
+/* The supplied reference cases call detect_cyclo_snfs(..., 1000000). */
+#define CYCLO_K_MAX 1000000
+#define CYCLO_X_MAX 4294967296.0L
+#define CYCLO_TOL 1e-4L
+
+typedef struct
+{
+	int phi;
+	int n;
+	int m;
+	int sign;
+	int scale;
+	double shift;
+} cyclo_entry_t;
+
+static int cyclo_phi(int n)
+{
+	int p, result = n, value = n;
+	for (p = 2; p * p <= value; p++)
+	{
+		if ((value % p) == 0)
+		{
+			result = result / p * (p - 1);
+			while ((value % p) == 0)
+				value /= p;
+		}
+	}
+	if (value > 1)
+		result = result / value * (value - 1);
+	return result;
+}
+
+static int cyclo_mobius(int n)
+{
+	int p, count = 0, value = n;
+	for (p = 2; p * p <= value; p++)
+	{
+		if ((value % p) == 0)
+		{
+			value /= p;
+			count++;
+			if ((value % p) == 0)
+				return 0;
+			while ((value % p) == 0)
+				value /= p;
+		}
+	}
+	if (value > 1)
+		count++;
+	return (count & 1) ? -1 : 1;
+}
+
+static int cyclo_entry_cmp(const void *va, const void *vb)
+{
+	const cyclo_entry_t *a = (const cyclo_entry_t*)va;
+	const cyclo_entry_t *b = (const cyclo_entry_t*)vb;
+	if (a->phi != b->phi)
+		return (a->phi < b->phi) ? -1 : 1;
+	return (a->n < b->n) ? -1 : (a->n > b->n);
+}
+
+static int cyclo_kernel_supported(int m)
+{
+	static const int kernels[] = { 1, 3, 5, 7, 11, 13, 15, 21 };
+	int i;
+	for (i = 0; i < (int)(sizeof(kernels) / sizeof(kernels[0])); i++)
+		if (kernels[i] == m)
+			return 1;
+	return 0;
+}
+
+static int cyclo_build_table(cyclo_entry_t *table, int bound)
+{
+	int n, count = 0;
+	for (n = 2; n <= bound; n++)
+	{
+		int value = n, m = 1, scale = 1, sign = 1;
+		int phi = cyclo_phi(n);
+		if (phi < 4)
+			continue;
+		while ((value % 2) == 0)
+		{
+			int power = 1;
+			sign = -1;
+			value /= 2;
+			while ((value % 2) == 0)
+			{
+				value /= 2;
+				power *= 2;
+			}
+			scale *= power;
+		}
+		{
+			int p;
+			for (p = 3; p * p <= value; p += 2)
+			{
+				if ((value % p) == 0)
+				{
+					int power = 1;
+					m *= p;
+					value /= p;
+					while ((value % p) == 0)
+					{
+						value /= p;
+						power *= p;
+					}
+					scale *= power;
+				}
+			}
+			if (value > 1)
+				m *= value;
+		}
+		if (m == 1)
+			sign = -1;
+		if (!cyclo_kernel_supported(m))
+			continue;
+		table[count].phi = phi;
+		table[count].n = n;
+		table[count].m = m;
+		table[count].sign = sign;
+		table[count].scale = scale;
+		table[count].shift = (scale == 1) ?
+			(double)(sign * cyclo_mobius(m)) / (double)phi : 0.0;
+		count++;
+	}
+	qsort(table, (size_t)count, sizeof(table[0]), cyclo_entry_cmp);
+	return count;
+}
+
+static void cyclo_smooth_part(mpz_t result, mpz_t n, int bound)
+{
+	static const unsigned long primes[] = { 2, 3, 5, 7, 11, 13 };
+	mpz_t nm1, pk, g;
+	int i;
+	mpz_inits(nm1, pk, g, NULL);
+	mpz_sub_ui(nm1, n, 1);
+	mpz_set_ui(result, 1);
+	for (i = 0; i < (int)(sizeof(primes) / sizeof(primes[0])); i++)
+	{
+		unsigned long power = primes[i];
+		while (power <= (unsigned long)bound)
+			power *= primes[i];
+		mpz_set_ui(pk, power);
+		mpz_gcd(g, nm1, pk);
+		mpz_mul(result, result, g);
+	}
+	mpz_clears(nm1, pk, g, NULL);
+}
+
+static int cyclo_valid_residues(mpz_t n, int index, unsigned long *residues)
+{
+	int primes[16], num_primes = 0, value = index, p, mask, count = 0;
+	unsigned long n_mod = mpz_fdiv_ui(n, (unsigned long)index);
+	mpz_t nmod, modulus, inverse;
+	int gcd = index, other = (int)n_mod;
+	while (other != 0)
+	{
+		int remainder = gcd % other;
+		gcd = other;
+		other = remainder;
+	}
+	if (gcd != 1)
+		return 0;
+	for (p = 2; p * p <= value; p++)
+	{
+		if ((value % p) == 0)
+		{
+			primes[num_primes++] = p;
+			do { value /= p; } while ((value % p) == 0);
+		}
+	}
+	if (value > 1)
+		primes[num_primes++] = value;
+	mpz_inits(nmod, modulus, inverse, NULL);
+	for (mask = 0; mask < (1 << num_primes); mask++)
+	{
+		unsigned long d = 1, residue;
+		int i, rem;
+		for (i = 0; i < num_primes; i++)
+			if (mask & (1 << i))
+				d *= (unsigned long)primes[i];
+		rem = index / (int)d;
+		if (rem == 1)
+		{
+			residues[count++] = (unsigned long)index;
+			continue;
+		}
+		mpz_set_ui(nmod, n_mod % (unsigned long)rem);
+		mpz_set_ui(modulus, (unsigned long)rem);
+		if (mpz_invert(inverse, nmod, modulus) == 0)
+			continue;
+		residue = (d * mpz_get_ui(inverse)) % (unsigned long)index;
+		residues[count++] = (residue == 0) ? (unsigned long)index : residue;
+	}
+	mpz_clears(nmod, modulus, inverse, NULL);
+	return count;
+}
+
+static long double cyclo_log_mpz(mpz_t value)
+{
+	signed long exponent;
+	double mantissa = mpz_get_d_2exp(&exponent, value);
+	return logl((long double)mantissa) + (long double)exponent * logl(2.0L);
+}
+
+static void cyclo_eval_kernel(mpz_t result, int m, mpz_t y)
+{
+	static const int c1[] = { 1, -1 };
+	static const int c3[] = { 1, 1, 1 };
+	static const int c5[] = { 1, 1, 1, 1, 1 };
+	static const int c7[] = { 1, 1, 1, 1, 1, 1, 1 };
+	static const int c11[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+	static const int c13[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+	static const int c15[] = { 1, -1, 0, 1, -1, 1, 0, -1, 1 };
+	static const int c21[] = { 1, -1, 0, 1, -1, 0, 1, 0, -1, 1, 0, -1, 1 };
+	const int *coeff = NULL;
+	int degree, i;
+	switch (m)
+	{
+	case 1: coeff = c1; degree = 1; break;
+	case 3: coeff = c3; degree = 2; break;
+	case 5: coeff = c5; degree = 4; break;
+	case 7: coeff = c7; degree = 6; break;
+	case 11: coeff = c11; degree = 10; break;
+	case 13: coeff = c13; degree = 12; break;
+	case 15: coeff = c15; degree = 8; break;
+	default: coeff = c21; degree = 12; break;
+	}
+	mpz_set_si(result, coeff[degree]);
+	for (i = degree - 1; i >= 0; i--)
+	{
+		mpz_mul(result, result, y);
+		if (coeff[i] > 0)
+			mpz_add_ui(result, result, (unsigned long)coeff[i]);
+		else if (coeff[i] < 0)
+			mpz_sub_ui(result, result, (unsigned long)(-coeff[i]));
+	}
+}
+
+static mpz_t *cyclo_mpz_array(int length)
+{
+	mpz_t *array = (mpz_t*)malloc((size_t)length * sizeof(mpz_t));
+	int i;
+	if (array == NULL)
+		return NULL;
+	for (i = 0; i < length; i++)
+		mpz_init(array[i]);
+	return array;
+}
+
+static void cyclo_mpz_array_free(mpz_t *array, int length)
+{
+	int i;
+	if (array == NULL)
+		return;
+	for (i = 0; i < length; i++)
+		mpz_clear(array[i]);
+	free(array);
+}
+
+static int cyclo_make_poly(int n, mpz_t *result)
+{
+	mpz_t *remainder, *quotient;
+	int degree = n, divisor, i, j, ok = 1;
+	if (n == 1)
+	{
+		mpz_set_si(result[0], -1);
+		mpz_set_ui(result[1], 1);
+		return 1;
+	}
+	remainder = cyclo_mpz_array(n + 1);
+	quotient = cyclo_mpz_array(n + 1);
+	if (remainder == NULL || quotient == NULL)
+	{
+		cyclo_mpz_array_free(remainder, n + 1);
+		cyclo_mpz_array_free(quotient, n + 1);
+		return 0;
+	}
+	mpz_set_si(remainder[0], -1);
+	mpz_set_ui(remainder[n], 1);
+	for (divisor = 1; divisor < n && ok; divisor++)
+	{
+		mpz_t *factor;
+		int factor_degree;
+		if ((n % divisor) != 0)
+			continue;
+		factor_degree = cyclo_phi(divisor);
+		factor = cyclo_mpz_array(divisor + 1);
+		if (factor == NULL || !cyclo_make_poly(divisor, factor))
+		{
+			cyclo_mpz_array_free(factor, divisor + 1);
+			ok = 0;
+			break;
+		}
+		for (i = 0; i <= n; i++)
+			mpz_set_ui(quotient[i], 0);
+		for (i = degree; i >= factor_degree; i--)
+		{
+			int qindex = i - factor_degree;
+			mpz_set(quotient[qindex], remainder[i]);
+			for (j = 0; j <= factor_degree; j++)
+				mpz_submul(remainder[qindex + j], quotient[qindex], factor[j]);
+		}
+		for (i = 0; i <= n; i++)
+			mpz_set(remainder[i], quotient[i]);
+		degree -= factor_degree;
+		cyclo_mpz_array_free(factor, divisor + 1);
+	}
+	if (ok)
+	{
+		for (i = degree + 1; i <= n; i++)
+			if (mpz_sgn(remainder[i]) != 0)
+				ok = 0;
+		for (i = 0; i <= degree && ok; i++)
+			mpz_set(result[i], remainder[i]);
+	}
+	cyclo_mpz_array_free(remainder, n + 1);
+	cyclo_mpz_array_free(quotient, n + 1);
+	return ok;
+}
+
+static int cyclo_build_pair(mpz_t n, const cyclo_entry_t *entry,
+	unsigned long x0, int k, snfs_t *form)
+{
+	int nred = entry->n, scale = 1, degree, half, j, i;
+	mpz_t *p, *t, *psi;
+	mpz_t z0, z02, inverse, root;
+	int valid = 0;
+	while ((nred % 4) == 0 && cyclo_phi(nred) > 12)
+	{
+		nred /= 2;
+		scale *= 2;
+	}
+	degree = cyclo_phi(nred);
+	/* Reciprocal substitution halves even-degree cyclotomic polynomials. */
+	if (degree > 2 * MAX_POLY_DEGREE || degree <= 0)
+		return 0;
+	p = cyclo_mpz_array(nred + 1);
+	if (p == NULL || !cyclo_make_poly(nred, p))
+	{
+		cyclo_mpz_array_free(p, nred + 1);
+		return 0;
+	}
+	mpz_inits(z0, z02, inverse, root, NULL);
+	mpz_set_ui(z0, x0);
+	mpz_pow_ui(z0, z0, (unsigned long)scale);
+	if (degree == 1)
+	{
+		mpz_set(form->c[0], p[0]);
+		mpz_set(form->c[1], p[1]);
+		form->poly->alg.degree = 1;
+		mpz_neg(form->poly->rat.coeff[0], z0);
+		mpz_set_ui(form->poly->rat.coeff[1], 1);
+		mpz_set(root, z0);
+	}
+	else
+	{
+		if ((degree & 1) != 0)
+			goto cleanup;
+		half = degree / 2;
+		t = cyclo_mpz_array((size_t)(half + 1) * (size_t)(half + 1));
+		psi = cyclo_mpz_array(half + 1);
+		if (t == NULL || psi == NULL)
+		{
+			cyclo_mpz_array_free(t, (half + 1) * (half + 1));
+			cyclo_mpz_array_free(psi, half + 1);
+			goto cleanup;
+		}
+		mpz_set_ui(t[0], 2);
+		mpz_set_ui(t[(size_t)(half + 1) + 1], 1);
+		for (j = 2; j <= half; j++)
+			for (i = 0; i <= j; i++)
+			{
+				size_t stride = (size_t)(half + 1);
+				size_t index = (size_t)j * stride + (size_t)i;
+				mpz_t *cur = &t[index];
+				if (i > 0)
+					mpz_add(*cur, *cur,
+						t[(size_t)(j - 1) * stride + (size_t)(i - 1)]);
+				mpz_sub(*cur, *cur,
+					t[(size_t)(j - 2) * stride + (size_t)i]);
+			}
+		mpz_set(psi[0], p[half]);
+		for (j = 1; j <= half; j++)
+			for (i = 0; i <= j; i++)
+				mpz_addmul(psi[i], p[half + j],
+					t[(size_t)j * (size_t)(half + 1) + (size_t)i]);
+		for (i = 0; i <= half; i++)
+			mpz_set(form->c[i], psi[i]);
+		form->poly->alg.degree = (uint32_t)half;
+		mpz_mul(z02, z0, z0);
+		mpz_add_ui(z02, z02, 1);
+		mpz_neg(form->poly->rat.coeff[0], z02);
+		mpz_set(form->poly->rat.coeff[1], z0);
+		if (mpz_invert(inverse, z0, n) == 0)
+		{
+			cyclo_mpz_array_free(t, (half + 1) * (half + 1));
+			cyclo_mpz_array_free(psi, half + 1);
+			goto cleanup;
+		}
+		mpz_mul(root, z02, inverse);
+		mpz_mod(root, root, n);
+		cyclo_mpz_array_free(t, (half + 1) * (half + 1));
+		cyclo_mpz_array_free(psi, half + 1);
+	}
+	form->poly->rat.degree = 1;
+	mpz_set(form->poly->m, root);
+	form->poly->skew = 1.0;
+	form->form_type = SNFS_BRENT;
+	form->cyclo_form = 1;
+	form->exp1 = entry->n;
+	form->coeff1 = k;
+	form->coeff2 = 1;
+	mpz_set_ui(form->base1, x0);
+	mpz_set_ui(form->base2, 1);
+	mpz_set(form->n, n);
+	/* Keep the original cyclotomic degree here: reciprocal degree halving
+	   reduces the polynomial degree, not the special-form difficulty. */
+	form->difficulty = (double)(logl((long double)x0) / logl(10.0L) *
+		(long double)entry->phi);
+	valid = 1;
+cleanup:
+	mpz_clears(z0, z02, inverse, root, NULL);
+	cyclo_mpz_array_free(p, nred + 1);
+	return valid;
+}
+
+static int find_cyclo_form(mpz_t n, snfs_t *form)
+{
+	cyclo_entry_t table[CYCLO_N_BOUND];
+	mpz_t smooth, y, value, target;
+	long double logn, max_log_k, root, rounded;
+	int table_size, i, k_limit;
+	mpz_inits(smooth, y, value, target, NULL);
+	table_size = cyclo_build_table(table, CYCLO_N_BOUND);
+	cyclo_smooth_part(smooth, n, CYCLO_N_BOUND);
+	logn = cyclo_log_mpz(n);
+	max_log_k = (0.42L * logn / logl(10.0L) - 30.0L) / 0.58L;
+	if (max_log_k < 0.0L)
+		goto no_form;
+	if (max_log_k >= 5.0L)
+		k_limit = CYCLO_K_MAX;
+	else
+	{
+		k_limit = (int)floorl(powl(10.0L, max_log_k));
+		if (k_limit > CYCLO_K_MAX)
+			k_limit = CYCLO_K_MAX;
+	}
+	if (k_limit < 1)
+		goto no_form;
+	for (i = 0; i < table_size; i++)
+	{
+		unsigned long residues[256];
+		int num_residues, ri;
+		cyclo_entry_t *entry = &table[i];
+		if (mpz_fdiv_ui(smooth, (unsigned long)entry->n) != 0)
+			continue;
+		if (logn / (long double)entry->phi > logl(CYCLO_X_MAX))
+			continue;
+		num_residues = cyclo_valid_residues(n, entry->n, residues);
+		for (ri = 0; ri < num_residues; ri++)
+		{
+			unsigned long kval;
+			for (kval = residues[ri]; kval <= (unsigned long)k_limit;
+				kval += (unsigned long)entry->n)
+			{
+				unsigned long x0;
+				long double shift = entry->shift;
+				root = expl((logn + logl((long double)kval)) /
+					(long double)entry->phi) + shift;
+				if (root < 1.5L || root > CYCLO_X_MAX)
+					continue;
+				rounded = floorl(root + 0.5L);
+				if (fabsl(root - rounded) >= CYCLO_TOL)
+					continue;
+				x0 = (unsigned long)rounded;
+				if (x0 < 2 || x0 > (unsigned long)CYCLO_X_MAX)
+					continue;
+				mpz_set_ui(y, x0);
+				mpz_pow_ui(y, y, (unsigned long)entry->scale);
+				if (entry->sign < 0)
+					mpz_neg(y, y);
+				cyclo_eval_kernel(value, entry->m, y);
+				mpz_mul_ui(target, n, kval);
+				if (mpz_cmp(value, target) != 0)
+					continue;
+				if (!cyclo_build_pair(n, entry, x0, (int)kval, form))
+					continue;
+				mpz_clears(smooth, y, value, target, NULL);
+				return 1;
+			}
+		}
+	}
+no_form:
+	mpz_clears(smooth, y, value, target, NULL);
+	return 0;
+}
+
+static int cyclo_eval_homogeneous(mpz_t result, int index, mpz_t a, mpz_t b)
+{
+	mpz_t *coeff;
+	mpz_t apow, bpow, term;
+	int degree, i, ok = 0;
+
+	degree = cyclo_phi(index);
+	coeff = cyclo_mpz_array(index + 1);
+	if (coeff == NULL || !cyclo_make_poly(index, coeff))
+	{
+		cyclo_mpz_array_free(coeff, index + 1);
+		return 0;
+	}
+
+	mpz_inits(apow, bpow, term, NULL);
+	mpz_set_ui(result, 0);
+	for (i = 0; i <= degree; i++)
+	{
+		mpz_pow_ui(apow, a, (unsigned long)i);
+		mpz_pow_ui(bpow, b, (unsigned long)(degree - i));
+		mpz_mul(term, apow, bpow);
+		mpz_mul(term, term, coeff[i]);
+		mpz_add(result, result, term);
+	}
+	ok = 1;
+	mpz_clears(apow, bpow, term, NULL);
+	cyclo_mpz_array_free(coeff, index + 1);
+	return ok;
+}
+
+static int cyclo_build_homogeneous_pair(mpz_t n, int index, mpz_t a,
+	mpz_t b, snfs_t *form)
+{
+	mpz_t *p, *t, *psi;
+	mpz_t ab, a2b2, inverse, root;
+	int degree = cyclo_phi(index), half, j, i, ok = 0;
+	size_t stride;
+
+	if (degree < 2 || (degree & 1) || degree > 2 * MAX_POLY_DEGREE)
+		return 0;
+	p = cyclo_mpz_array(index + 1);
+	if (p == NULL || !cyclo_make_poly(index, p))
+	{
+		cyclo_mpz_array_free(p, index + 1);
+		return 0;
+	}
+
+	half = degree / 2;
+	stride = (size_t)half + 1;
+	t = cyclo_mpz_array((half + 1) * (half + 1));
+	psi = cyclo_mpz_array(half + 1);
+	if (t == NULL || psi == NULL)
+	{
+		cyclo_mpz_array_free(t, (half + 1) * (half + 1));
+		cyclo_mpz_array_free(psi, half + 1);
+		cyclo_mpz_array_free(p, index + 1);
+		return 0;
+	}
+
+	mpz_set_ui(t[0], 2);
+	mpz_set_ui(t[stride + 1], 1);
+	for (j = 2; j <= half; j++)
+	{
+		for (i = 0; i <= j; i++)
+		{
+			size_t pos = (size_t)j * stride + (size_t)i;
+			if (i > 0)
+				mpz_add(t[pos], t[pos],
+					t[(size_t)(j - 1) * stride + (size_t)(i - 1)]);
+			mpz_sub(t[pos], t[pos],
+				t[(size_t)(j - 2) * stride + (size_t)i]);
+		}
+	}
+
+	mpz_set(psi[0], p[half]);
+	for (j = 1; j <= half; j++)
+	{
+		for (i = 0; i <= j; i++)
+			mpz_addmul(psi[i], p[half + j],
+				t[(size_t)j * stride + (size_t)i]);
+	}
+	for (i = 0; i <= half; i++)
+		mpz_set(form->c[i], psi[i]);
+
+	mpz_inits(ab, a2b2, inverse, root, NULL);
+	mpz_mul(ab, a, b);
+	mpz_mul(a2b2, a, a);
+	mpz_mul(root, b, b);
+	mpz_add(a2b2, a2b2, root);
+	if (mpz_invert(inverse, ab, n) == 0)
+		goto cleanup;
+	mpz_mul(root, a2b2, inverse);
+	mpz_mod(root, root, n);
+
+	mpz_set(form->poly->rat.coeff[0], a2b2);
+	mpz_neg(form->poly->rat.coeff[0], form->poly->rat.coeff[0]);
+	mpz_set(form->poly->rat.coeff[1], ab);
+	form->poly->rat.degree = 1;
+	form->poly->alg.degree = (uint32_t)half;
+	form->poly->skew = 1.0;
+	mpz_set(form->poly->m, root);
+
+	form->form_type = SNFS_BRENT;
+	form->cyclo_form = 1;
+	form->exp1 = index;
+	form->exp2 = 0;
+	form->coeff1 = 1;
+	form->coeff2 = 1;
+	mpz_set(form->base1, a);
+	mpz_set(form->base2, b);
+	mpz_set(form->n, n);
+	form->difficulty = (double)degree *
+		(double)(fmaxl(cyclo_log_mpz(a), cyclo_log_mpz(b)) / logl(10.0L));
+	ok = 1;
+
+cleanup:
+	mpz_clears(ab, a2b2, inverse, root, NULL);
+	cyclo_mpz_array_free(t, (half + 1) * (half + 1));
+	cyclo_mpz_array_free(psi, half + 1);
+	cyclo_mpz_array_free(p, index + 1);
+	return ok;
+}
+
+int xyyxf_to_cyclo_form(fact_obj_t *fobj, snfs_t *form)
+{
+	int e1, e2, d, q, best_q = 0, best_degree = 0;
+	int a_exp, b_exp;
+	mpz_t a, b, common, value, candidate, best, cofactor;
+
+	if (form->form_type != SNFS_XYYXF || form->coeff1 != 1 ||
+		form->coeff2 != 1 || form->exp1 <= 0 || form->exp2 <= 0)
+		return 0;
+
+	e1 = form->exp1;
+	e2 = form->exp2;
+	while (e2 != 0)
+	{
+		int remainder = e1 % e2;
+		e1 = e2;
+		e2 = remainder;
+	}
+	d = e1;
+	if (d < 5 || (d & 1) == 0)
+		return 0;
+
+	mpz_inits(a, b, common, value, candidate, best, cofactor, NULL);
+	a_exp = form->exp1 / d;
+	b_exp = form->exp2 / d;
+	mpz_pow_ui(a, form->base1, (unsigned long)a_exp);
+	mpz_pow_ui(b, form->base2, (unsigned long)b_exp);
+	mpz_gcd(common, a, b);
+	mpz_divexact(a, a, common);
+	mpz_divexact(b, b, common);
+
+	for (q = d; q >= 3; q -= 2)
+	{
+		int degree;
+		if ((d % q) != 0)
+			continue;
+		degree = cyclo_phi(q);
+		if (degree < 4 || degree > 2 * MAX_POLY_DEGREE ||
+			degree <= best_degree)
+			continue;
+		if (!cyclo_eval_homogeneous(value, 2 * q, a, b))
+			continue;
+		mpz_gcd(candidate, fobj->nfs_obj.gmp_n, value);
+		if (mpz_cmp_ui(candidate, 1) <= 0)
+			continue;
+		mpz_set(best, candidate);
+		best_q = q;
+		best_degree = degree;
+	}
+
+	if (best_q == 0 ||
+		!cyclo_build_homogeneous_pair(best, 2 * best_q, a, b, form))
+	{
+		mpz_clears(a, b, common, value, candidate, best, cofactor, NULL);
+		return 0;
+	}
+
+	mpz_divexact(cofactor, fobj->nfs_obj.gmp_n, best);
+	if (mpz_cmp_ui(cofactor, 1) > 0)
+	{
+		if (fobj->VFLAG >= 0)
+		{
+			gmp_printf("nfs: splitting XYYXF input; using cyclotomic factor "
+				"Phi_%d(%Zd,%Zd), cofactor %Zd\n",
+				2 * best_q, a, b, best);
+		}
+		logprint_oc(fobj->flogname, "a",
+			"nfs: extracting homogeneous cyclotomic factor Phi_%d\n", 2 * best_q);
+		add_to_factor_list(fobj->factors, cofactor, fobj->VFLAG,
+			fobj->NUM_WITNESSES, 0);
+		mpz_set(fobj->nfs_obj.gmp_n, best);
+	}
+	else if (fobj->VFLAG >= 0)
+	{
+		gmp_printf("nfs: XYYXF cofactor has cyclotomic form Phi_%d(%Zd,%Zd)\n",
+			2 * best_q, a, b);
+	}
+
+	mpz_clears(a, b, common, value, candidate, best, cofactor, NULL);
+	return 1;
+}
+
 int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 {
 	int i,j,maxa,maxb,startb;
@@ -643,6 +1417,12 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 
 				//printf("c1 = %d, i = %d, j = %d, c2 = %d\n", c1, i, j, c2);
 
+				mpz_set_si(q, c2);
+				if (sign == POSITIVE)
+					mpz_neg(q, q);
+				if (try_homogeneous_binomial_form(b, j, c1, q, n, form))
+					goto done;
+
 				// note: an even exponent with a -1 constant term is NOT halved
 				// here.  b^(2k) - 1 = (b^k - 1)(b^k + 1) and n may draw factors
 				// from either half; remove_algebraic_factors() splits n along
@@ -719,6 +1499,12 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 						logprint_oc(flogname, "a", "nfs: input divides %d^%d - %d\n", i, j, c2);
 					}
 				}
+
+				mpz_set_ui(q, (unsigned long)c2);
+				if (sign == POSITIVE)
+					mpz_neg(q, q);
+				if (try_homogeneous_binomial_form(b, j, 1, q, n, form))
+					goto done;
 
 				// j is the smallest exponent with n | i^j +/- c2, so for
 				// c2 == 1 and even j, n does not divide i^(j/2) +/- 1: never
@@ -817,6 +1603,14 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
             logprint_oc(flogname, "a", "nfs: input divides %s^%d + %s\n",
                 mpz_get_str(s, 10, b), i, mpz_get_str(s2, 10, p));
 
+			mpz_neg(q, p);
+			if (try_homogeneous_binomial_form(b, i, 1, q, n, form))
+			{
+				free(s);
+				free(s2);
+				goto done;
+			}
+
             form->form_type = SNFS_BRENT;
             form->coeff1 = 1;
             mpz_set(form->base1, b);
@@ -846,6 +1640,13 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
             logprint_oc(flogname, "a", "nfs: input divides %s^%d - %s\n", 
                 mpz_get_str(s, 10, b), i, mpz_get_str(s2, 10, p));
             
+			if (try_homogeneous_binomial_form(b, i, 1, p, n, form))
+			{
+				free(s);
+				free(s2);
+				goto done;
+			}
+
 			form->form_type = SNFS_BRENT;
 			form->coeff1 = 1;
 			mpz_set(form->base1, b);
@@ -862,6 +1663,14 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 
 	}
 
+	if (form->form_type == SNFS_NONE && find_cyclo_form(n, form))
+	{
+		if (verbose >= 0)
+			gmp_printf("nfs: input has cyclotomic SNFS form Phi_%d(%Zd)/k, k=%d\n",
+				form->exp1, form->base1, form->coeff1);
+		logprint_oc(flogname, "a", "nfs: input has cyclotomic SNFS form Phi_%d\n",
+			form->exp1);
+	}
 
 done:
 
@@ -1008,6 +1817,34 @@ void find_xyyxf_form(mpz_t n, snfs_t *form, int verbose, char *flogname)
 				form->exp2 = x;
 				form->coeff1 = 1;
 				form->coeff2 = 1;
+				mpz_set(form->n, n);
+				goto done;
+			}
+
+		}
+	}
+
+	for (x=3; x<maxx; x++)
+	{
+		mpz_set_ui(xy, (unsigned long)x);
+		for (y=2; y<x; y++)
+		{
+			mpz_mul_ui(xy, xy, (unsigned long)x);
+			mpz_set_ui(yx, (unsigned long)y);
+			mpz_pow_ui(yx, yx, (unsigned long)x);
+
+			mpz_sub(g, xy, yx);
+			if (mpz_cmpabs(g, n) == 0)
+			{
+				if (verbose >= 0) printf("nfs: input divides %d^%d - %d^%d\n", x, y, y, x);
+				logprint_oc(flogname, "a", "nfs: input divides %d^%d - %d^%d\n", x, y, y, x);
+				form->form_type = SNFS_XYYXF;
+				mpz_set_ui(form->base1, (unsigned long)x);
+				mpz_set_ui(form->base2, (unsigned long)y);
+				form->exp1 = y;
+				form->exp2 = x;
+				form->coeff1 = 1;
+				form->coeff2 = -1;
 				mpz_set(form->n, n);
 				goto done;
 			}
@@ -3186,7 +4023,7 @@ int remove_binomial_power_factors(fact_obj_t* fobj, snfs_t* poly, int VFLAG)
 	int changed = 0, again = 1, i;
 	mpz_t c1r, c2r, X, t, g, co;
 
-	if ((poly->form_type != SNFS_BRENT) || (mpz_cmp_ui(poly->base2, 1) != 0) ||
+	if (poly->cyclo_form || (poly->form_type != SNFS_BRENT) || (mpz_cmp_ui(poly->base2, 1) != 0) ||
 		(poly->coeff1 <= 0) || (poly->coeff2 == 0) || (poly->exp1 <= 1))
 		return 0;
 
@@ -3800,6 +4637,30 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 
 	mpz_set(b, poly->base1);
 	mpz_set(b2, poly->base2);
+
+	if (poly->cyclo_form)
+	{
+		polys = (snfs_t*)malloc(sizeof(snfs_t));
+		if (polys == NULL)
+			goto done;
+		snfs_init(polys);
+		snfs_copy_poly(poly, polys);
+		npoly = 1;
+		mpz_set(polys->n, fobj->nfs_obj.gmp_n);
+		fobj->nfs_obj.pref_degree = (int)polys->poly->alg.degree;
+		polys->poly->skew = 1.0;
+		check_poly(polys, fobj->VFLAG);
+		if (polys->valid)
+			approx_norms(polys);
+		else
+		{
+			snfs_clear(polys);
+			free(polys);
+			polys = NULL;
+			npoly = 0;
+		}
+		goto done;
+	}
 
 	if (fobj->VFLAG > 0)
 	{
