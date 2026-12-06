@@ -1460,7 +1460,7 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 	if (form->form_type == SNFS_NONE && find_cyclo_form(n, form))
 	{
 		if (verbose >= 0)
-			gmp_printf("nfs: input has cyclotomic SNFS form k*Phi_%d(%Zd), k=%d\n",
+			gmp_printf("nfs: input has cyclotomic SNFS form Phi_%d(%Zd)/k, k=%d\n",
 				form->exp1, form->base1, form->coeff1);
 		logprint_oc(flogname, "a", "nfs: input has cyclotomic SNFS form Phi_%d\n",
 			form->exp1);
