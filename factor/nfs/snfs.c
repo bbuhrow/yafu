@@ -925,7 +925,8 @@ static int cyclo_build_pair(mpz_t n, const cyclo_entry_t *entry,
 		scale *= 2;
 	}
 	degree = cyclo_phi(nred);
-	if (degree > MAX_POLY_DEGREE || degree <= 0)
+	/* Reciprocal substitution halves even-degree cyclotomic polynomials. */
+	if (degree > 2 * MAX_POLY_DEGREE || degree <= 0)
 		return 0;
 	p = cyclo_mpz_array(nred + 1);
 	if (p == NULL || !cyclo_make_poly(nred, p))
