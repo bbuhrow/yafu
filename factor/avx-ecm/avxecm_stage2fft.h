@@ -43,4 +43,37 @@ int avxecm_s2fft_plan(uint32_t nbits, uint64_t B1, uint64_t B2, int threads,
     uint64_t *B2out, int *bsout, double *pairs);
 void avxecm_s2fft_free(avxecm_s2fft_t *s);
 
+// ---- curve-agnostic parameter choice, shared with the P+1/P-1 FFT stage 2
+// (avxppm1_stage2fft.c) ----
+// The plain (no Brent-Suyama) stage-2 parameters for a modulus of n words:
+// D, dF = 2^t, the baby set S1, the giant-step base j0 and block count, the
+// covered B2 and the tree/memory configuration.  These depend on the curve
+// only through the cost model (which this wrapper does not expose); the
+// geometry is identical for ECM, P+1 and P-1.
+typedef struct
+{
+    int n;                  // words per coefficient (vp_ctx n)
+    int t, kstride, lean;   // dF = 2^t; tree levels kept every kstride; lean
+    uint32_t D, dF, nbaby, chunk;
+    uint32_t *baby;         // nbaby entries, the k in S1 (malloc; caller frees)
+    uint64_t j0, B1, B2;    // giant steps j0 .. j0 + blocks*dF - 1; covered B2
+    uint32_t blocks;
+    double mem, ctxmem;     // predicted bytes per thread / shared
+} avxecm_s2fft_params_t;
+
+// Choose the plain stage-2 parameters (bs = 0).  auto_b2: pick B2 for the
+// memory limit (else cover the requested B2).  Returns 1 on success (and
+// fills *out, with out->baby allocated), 0 if unavailable (no kernels,
+// B2 <= B1, B1 too small, or nothing fits the memory limit).
+int avxecm_s2fft_choose(mpz_t N, uint64_t B1, uint64_t B2, int threads,
+    double mem_mb, int auto_b2, avxecm_s2fft_params_t *out);
+void avxecm_s2fft_params_free(avxecm_s2fft_params_t *out);
+
+// the automatic-B2 model, shared with the EDS continuation: predicted
+// stage 1 template mulmods per unit of B1, the factor size B1 is usually
+// chosen for, and P(B1, B2) without Brent-Suyama for a factor of that size
+double avxecm_s2_c1(int edw_stage1);
+double avxecm_s2_target_digits(double B1);
+double avxecm_s2_prob(double digits, double B1, double B2);
+
 #endif

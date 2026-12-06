@@ -161,7 +161,6 @@
     <ClCompile Include="..\..\factor\avx-ecm\avxecm_rns.c" />
     <ClCompile Include="..\..\factor\avx-ecm\vecarith52_avx2.c" />
     <ClCompile Include="..\..\factor\avx-ecm\vecarith52_special.c" />
-    <ClCompile Include="..\..\arith\vecmont\vecarith52_tmpl.c" />
     <ClCompile Include="..\..\arith\rns\rns_ref.c" />
     <ClCompile Include="..\..\arith\rns\rns_avx512.c" />
     <ClCompile Include="..\..\arith\rns\rns_yao_ref.c" />
@@ -172,6 +171,7 @@
     <ClCompile Include="..\..\arith\vecpoly\vp_kern.c" />
     <ClCompile Include="..\..\arith\vecpoly\vp_poly.c" />
     <ClCompile Include="..\..\factor\avx-ecm\avxecm_stage2fft.c" />
+    <ClCompile Include="..\..\factor\avx-ecm\avxecm_stage2eds.c" />
     <ClCompile Include="..\..\factor\avx-ecm\avxecm_edwards.c" />
     <ClCompile Include="..\..\factor\avx-ecm\vec_common.c" />
     <ClCompile Include="..\..\factor\gmp-ecm\ecm.c" />
@@ -187,6 +187,7 @@
     <ClInclude Include="..\..\arith\rns\rns_vec52.h" />
     <ClInclude Include="..\..\arith\vecpoly\vecpoly.h" />
     <ClInclude Include="..\..\factor\avx-ecm\avxecm_stage2fft.h" />
+    <ClInclude Include="..\..\factor\avx-ecm\avxecm_stage2eds.h" />
     <ClInclude Include="..\..\include\ecm_prob.h" />
     <ClInclude Include="..\..\arith\rns\rns_yaob_kern.h" />
     <ClInclude Include="..\..\include\common.h" />

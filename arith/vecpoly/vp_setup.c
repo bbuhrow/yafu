@@ -435,8 +435,16 @@ void vp_ctx_free(vp_ctx_t *ctx)
 // scratch and the Montgomery one
 vp_work_t *vp_work_init(vp_ctx_t *ctx)
 {
+    return vp_work_init2(ctx, 0);
+}
+
+// flags VP_WORK_NTT_ONLY: no second-operand buffer and no coefficient
+// scratch (w->grp, w->tmp[] NULL): enough for the kernels, vp_cmul /
+// vp_csqr and products through w->ntt done by the caller
+vp_work_t *vp_work_init2(vp_ctx_t *ctx, int flags)
+{
     vp_work_t *w = (vp_work_t *)calloc(1, sizeof(vp_work_t));
-    int n = ctx->n, i, k;
+    int n = ctx->n, i, k, full = !(flags & VP_WORK_NTT_ONLY);
     size_t nttbytes = (size_t)ctx->K * ctx->Lmax * 8 * sizeof(uint64_t);
     size_t grpbytes = (size_t)VP_GRP * ctx->Lmax * 8 * sizeof(uint64_t);
     mpz_t t;
@@ -469,10 +477,14 @@ vp_work_t *vp_work_init(vp_ctx_t *ctx)
     w->vs.size = 2 * n + 4;
     w->vs.WORDS_ALLOC = (uint32_t)(2 * n + 4);
 
-    w->ntt = (uint64_t *)vp_aligned_alloc(nttbytes);
-    w->grp = (uint64_t *)vp_aligned_alloc(grpbytes);
-    w->tmp[0] = vp_alloc(ctx->Lmax / 2, n);
-    w->tmp[1] = vp_alloc(ctx->Lmax / 4 > 1 ? ctx->Lmax / 4 : 1, n);
+    if (!(flags & VP_WORK_NO_NTT))
+        w->ntt = (uint64_t *)vp_aligned_alloc(nttbytes);
+    if (full)
+    {
+        w->grp = (uint64_t *)vp_aligned_alloc(grpbytes);
+        w->tmp[0] = vp_alloc(ctx->Lmax / 2, n);
+        w->tmp[1] = vp_alloc(ctx->Lmax / 4 > 1 ? ctx->Lmax / 4 : 1, n);
+    }
     w->sm = vp_alloc(4 * VP_SCHOOL_CAP, n);
 
     // Montgomery one = R mod N
@@ -496,8 +508,8 @@ void vp_work_free(vp_work_t *w)
     vp_aligned_free(w->vs.data);
     vp_aligned_free(w->ntt);
     vp_aligned_free(w->grp);
-    vp_free(w->tmp[0]);
-    vp_free(w->tmp[1]);
+    if (w->tmp[0] != NULL) vp_free(w->tmp[0]);
+    if (w->tmp[1] != NULL) vp_free(w->tmp[1]);
     vp_free(w->sm);
     vp_free(w->one);
     free(w);
@@ -518,6 +530,15 @@ size_t vp_ctx_bytes(int n, int K, int logLmax)
         + 2 * (size_t)K * (2 * M - 1) * 2 * sizeof(uint64_t)        // tws, itws
         + ((size_t)(2 * K + 1) * (size_t)n * 2 + (size_t)(logLmax + 1) * (size_t)K * 2
             + (size_t)K * 3) * sizeof(uint64_t);
+}
+
+size_t vp_work_bytes2(int n, int K, int logLmax, int flags)
+{
+    size_t Lmax = (size_t)1 << logLmax, cb = (size_t)64 * (size_t)n;
+    if (!(flags & VP_WORK_NTT_ONLY))
+        return vp_work_bytes(n, K, logLmax);
+    return ((flags & VP_WORK_NO_NTT) ? 0 : (size_t)K * Lmax * 64)
+        + (4 * VP_SCHOOL_CAP + 1) * cb + (size_t)(6 * n + 16) * 64;
 }
 
 size_t vp_work_bytes(int n, int K, int logLmax)

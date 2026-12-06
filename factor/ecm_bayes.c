@@ -166,6 +166,7 @@ void ecmbayes_option_init(ecmbayes_option_t *opt, const ecm_curve_param_t *cp,
     opt->cp = *cp;
     opt->sec_per_curve = sec_per_curve;
     opt->min_curves = min_curves;
+    opt->max_curves = 0.0;
     memset(opt->w1, 0, sizeof(opt->w1));
     ecmprob_work_add(opt->w1, cp, 1.0);
 }
@@ -198,6 +199,8 @@ int ecmbayes_decide(const double *lambda, const double *W, double digits,
         n = quantum / opts[j].sec_per_curve;
         if (n < opts[j].min_curves)
             n = opts[j].min_curves;
+        if ((opts[j].max_curves > 0.0) && (n > opts[j].max_curves))
+            n = opts[j].max_curves;
         n = ceil(n);
         cost = n * opts[j].sec_per_curve;
 

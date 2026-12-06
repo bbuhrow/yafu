@@ -122,6 +122,84 @@ than Suyama's at the same B1 and B2 (t30 at 250k with GMP-ECM's stage 2:
 (their stage 1 is cheaper, so stage 2 is balanced against less time) and
 need about as many curves per t-level as Suyama's, each one cheaper.
 
+### a = 1 Edwards families with larger torsion (not used)
+
+`fam_delta.py` also measures the a = 1 families of Bernstein, Birkner,
+Lange, Peters ("ECM using Edwards curves"; `arith/edwards/curves_z12.json`,
+`curves_z2x8.json`), with a random parameter u mod p:
+
+* Z/12: d = (u^2+1)^3 (u^2-4u+1) / ((u-1)^6 (u+1)^2)
+* Z/2 x Z/8: x8 = (u^2-2u+2)/(u^2-2), d = (2 x8^2 - 1) / x8^4
+
+Both reproduce the d of the json curves (u = -3: 1375/1024; x8 = 17/7:
+25921/83521), and 12 | #E, 16 | #E held on 300 random primes.  A second
+run of all five families (40000 samples each, the same primes for every
+family):
+
+| family | E[v2] | E[v3] | delta - Suyama, 32-bit (seed 1) | 40-bit (seed 2) | mean |
+|---|---|---|---|---|---|
+| Suyama | 3.33 | 1.68 | | | 0 |
+| (iv), a = -1, Z/2 x Z/4 | 5.33 | 0.68 | +0.266 | +0.262 | +0.264 |
+| Z/2 x Z/8, a = 1 | 5.32 | 0.69 | +0.262 | +0.320 | +0.291 |
+| Z/12, a = 1 | 3.67 | 1.69 | +0.238 | +0.185 | +0.212 |
+| j1, a = -1, generic Z/2 x Z/4 | 4.66 | 0.68 | -0.192 | -0.170 | -0.181 |
+
+(+- 0.028 per run, +- 0.02 for the means.)  Z/2 x Z/8 has the same 2-adic
+and 3-adic statistics as (iv) (E[v2] = 16/3): (iv) gets by its Galois
+properties what Z/2 x Z/8 gets by rational torsion, on the a = -1 model.
+The +0.03 +- 0.03 between them is noise from l >= 5.  Z/12 is Suyama-like
+with a little more 2: from v2 and v3 alone it is 0.04 below (iv), consistent
+with GKL's ~1.4% lower yield for their Z/12 curve.
+
+The cost of a = 1: the cached extended addition is 8M instead of 7M, the
+doubling is the same 3M + 4S.  With w = 10 windows (one addition per ~11
+doublings) and the IFMA costs of `arith/edwards/ops_ifma.txt`, that is
++0.9% (208 bits) to +1.2% (2080 bits) stage-1 time; stage 2 runs on the
+Montgomery image and does not change.  At about 0.2 in ln(curves per
+t-level) per unit of delta (407 vs 430 above):
+
+| family | curves per t-level vs (iv) | stage-1 time vs (iv) | net |
+|---|---|---|---|
+| Z/2 x Z/8, a = 1 | ~0 (+- 0.5%) | +1% | ~1% worse |
+| Z/12, a = 1 | +1% | +1% | ~2% worse |
+
+So family (iv) stays the default.
+
+### Hessian / JKL curves (not used)
+
+Heer, McGuire, Robinson, "JKL-ECM: an implementation of ECM using Hessian
+curves" (2016; `jkl-ecm-...pdf` in the repo root) use the Jeon-Kim-Lee
+twisted Hessian families.  Two reasons they do not fit AVX-ECM, each
+decisive on its own:
+
+* **Torsion needs special-form N.**  A Hessian curve has only Z/3 over Q;
+  the large torsion (Z/6 x Z/6, Z/4 x Z/8) lives over a quartic number
+  field and only helps for primes p where it injects.  The Z/6 x Z/6
+  family needs sqrt(-3) in F_p (p = 1 mod 3) for 18 | #E(F_p), and a second
+  QR condition for 36 | #E(F_p).  18 or 36 beats the Edwards ceiling of 12
+  or 16, but you can only prescribe it by factoring N = x^2 + 3 y^2 (their
+  57-digit record was on such an N); for general N only ~half the prime
+  factors (those = 1 mod 3) get even the 18, and you cannot tell which.
+* **The fast arithmetic needs small lane constants.**  Twisted Hessian is
+  7M + 1S doubling and 12M addition (vs a = -1 Edwards 3M + 4S and 7M).  It
+  is competitive only through the small-parameter trick, which turns 6 of
+  the addition's multiplies into multiplications by small constants
+  (6M + 6m, the m's being O(n)).  That is the same trick A5 of
+  `avxecm_edwards_plan.md` rules out here: each lane is a different curve,
+  so a, d and the coordinates are full-size lane-varying residues, with no
+  small constant to multiply by cheaply.  Stripped of it, Hessian doubling
+  alone is already > 2x the Edwards doubling that dominates stage 1.
+
+In JKL-ECM's own favorable setting (small parameters active) twisted
+Hessian beat their twisted Edwards by only ~6% in stage 1, and both were
+~2.8x slower than GMP-ECM (no assembly/SIMD; Tables A.1-A.3).  So the
+Hessian arithmetic edge is small and conditional, the torsion edge applies
+only to special-form inputs, and neither survives the one-curve-per-lane
+design.  Opposite trade from the a = 1 Edwards families above: there the
+torsion was fine and the cost a fixed ~1%; here the torsion can be better
+but only conditionally, and the SIMD arithmetic penalty is large and
+unconditional.
+
 End-to-end check against exact simulation (`edw_ref.py yield`: point
 orders of random curves mod random primes, success = order B1-smooth but
 for one prime <= B2), model averaged over the same prime range:

@@ -86,6 +86,9 @@ typedef struct
     ecm_curve_param_t cp;   // curve parameters at this B1 (ecm_plan_curve_params)
     double sec_per_curve;   // wall-clock seconds per curve with all threads
     double min_curves;      // smallest sensible step (e.g. one vector batch)
+    double max_curves;      // largest step (0: no limit); 1 for a one-shot
+                            //   run such as a P-1 / P+1 level, whose w1 is
+                            //   its work and sec_per_curve its time
     double w1[ECMPROB_NDIG];// work of one curve (ecmbayes_option_init)
 } ecmbayes_option_t;
 

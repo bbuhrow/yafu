@@ -131,6 +131,19 @@ typedef struct
     int vecnum;
     char resume_file[256];
 
+    // pollard_loop on AVX512: the vectorized P+/-1 (8 P+1 bases, about
+    // half of them P-1 tests for any factor) in place of GMP-ECM's P-1
+    int use_vecppm1;
+    // the last pollard_loop run, for the work model (ecmprob_ppm1_work):
+    // bounds covered, sides tested (1 P-1, 2 P+/-1), stage 1 / stage 2
+    // coverage of a side; last_valid = 0 if nothing ran (trivial or prp input)
+    double last_B1, last_B2, last_c1, last_c2;
+    int last_sides, last_valid;
+    int vec_stg2_lanes;         // lanes that run GMP-ECM P+1 stage 2
+    int vec_stg2_fft;           // vectorized FFT stage 2 (all 8 lanes):
+                                // 0 off (GMP-ECM per lane), 1 FFT, 2 FFT
+                                // with B2 from the memory limit
+
 	// fit parameters to compute time_per_curve as a function of B1
 	double pm1_exponent;
 	double pm1_multiplier;
@@ -202,6 +215,7 @@ typedef struct
     int avx_stg2_fft;       // AVX-ECM stage 2: 1 FFT continuation, 0 pairing
     double avx_stg2_mem;    // AVX-ECM FFT stage 2: MB per thread
     int avx_stg2_bs;        // AVX-ECM FFT stage 2 Brent-Suyama: 0 off, S > 1 x^S, S < -1 Dickson D_|S|
+    int avx_stg2_eds;       // AVX-ECM stage 2 continuation (avx_stg2_fft > 0): 1 EDS (default), 0 FFT
     int avx_curve;          // AVX-ECM curves: 0 Suyama, 1/2 Edwards family (iv), x-only / Edwards stage 1
 	char ecm_path[1024];
 	int use_external;
@@ -234,6 +248,11 @@ typedef struct
     // d-digit factor was missed is exp(-twork[d - ECMPROB_DMIN])
     double twork[ECMPROB_NDIG];
 
+    // the same for the P-1 / P+1 runs (ecmprob_ppm1_work, the elementwise
+    // maximum over the runs: one run at B1 contains every smaller one).  Kept
+    // apart from twork so the t-level stays ECM's; -plan bayesian adds the two.
+    double pm1work[ECMPROB_NDIG];
+
     // the same at the standard t-levels 15, 20, .. 70 (ecm_levels[])
     double tlevels[NUM_ECM_LEVELS];
 
@@ -265,6 +284,10 @@ typedef struct
 	uint32_t *polynomials;
 	uint32_t curr_poly;			//current polynomial in the list of polynomials
 	double ttime;
+
+	// brent_loop on AVX2 / AVX-512 builds: run 8 polynomials at once, one
+	// per vector lane (factor/vecrho.c), in place of the serial mbrent loop
+	int use_vecrho;
 
 } rho_obj_t;
 
@@ -685,6 +708,13 @@ void bayes_sim(fact_obj_t* fobj);
 // whole-job sieve time (wall s, fobj->THREADS threads) by SIQS (method 0) or
 // GNFS (method 1) from the siqs/nfs lines of bayes_tune.txt; -1 if absent
 double bayes_sieve_sec(fact_obj_t* fobj, int method, double digits);
+// one P-1 / P+1 run at B1 (the "ppm1" lines of bayes_tune.txt): wall seconds
+// and the B2 covered, sides tested, stage 1 / 2 coverage; 0 if absent
+int bayes_ppm1_cost(fact_obj_t* fobj, double digits, double B1, double* sec,
+    double* B2, int* sides, double* c1, double* c2);
+// once per process: warn if the stage-2 memory limit or P-1 / P+1 options
+// differ from those bayes_tune.txt was measured with
+void bayes_tune_check_options(fact_obj_t* fobj);
 
 // bayestune() NFS test sieving (factor/nfs/nfs.c)
 typedef struct

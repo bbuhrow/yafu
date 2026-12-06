@@ -28,8 +28,44 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import edw_ref as er                         # noqa: E402
 
 bo = er.bo
-FAMS = ('suyama', 'iv', 'j1')
+FAMS = ('suyama', 'iv', 'j1', 'z12', 'z2x8')
 SMALL = [q for q in range(2, 200) if bo.is_prime(q)]
+
+
+# a = 1 Edwards families of Bernstein, Birkner, Lange, Peters, "ECM using
+# Edwards curves" (curves_z12.json, curves_z2x8.json): d from a parameter u,
+# x^2 + y^2 = 1 + d x^2 y^2.  A random u mod p stands for a random member.
+def d_z12(u, p):
+    """Z/12: d = (u^2+1)^3 (u^2-4u+1) / ((u-1)^6 (u+1)^2)  (u = -3: 1375/1024)"""
+    u %= p
+    return ((u * u + 1) ** 3 * (u * u - 4 * u + 1)
+            * er.inv(pow(u - 1, 6, p) * (u + 1) ** 2, p)) % p
+
+
+def d_z2x8(u, p):
+    """Z/2 x Z/8: (x8, x8) of order 8 gives d = (2 x8^2 - 1) / x8^4, and
+    2 x8^2 - 1 a square (the full 2-torsion) is the conic 2x^2 - w^2 = 1,
+    x8 = (u^2 - 2u + 2) / (u^2 - 2)  (x8 = 17/7: 25921/83521)"""
+    u %= p
+    x = (u * u - 2 * u + 2) * er.inv(u * u - 2, p) % p
+    x2 = x * x % p
+    return (2 * x2 - 1) * er.inv(x2 * x2, p) % p
+
+
+A1_FAMS = {'z12': d_z12, 'z2x8': d_z2x8}
+
+
+def a1_curve(fam, m, p):
+    """(A, B) of the Montgomery image B v^2 = u^3 + A u^2 + u of the a = 1
+    Edwards curve: A = 2(1 + d)/(1 - d), B = 4/(1 - d)"""
+    d = A1_FAMS[fam](m, p)
+    if d == 0 or d == 1:
+        raise er.Find()
+    A = 2 * (1 + d) * er.inv(1 - d, p) % p
+    B = 4 * er.inv(1 - d, p) % p
+    if (A * A - 4) % p == 0:
+        raise er.Find()
+    return A, B, None
 
 
 def _one(args):
@@ -37,7 +73,10 @@ def _one(args):
     out = {}
     for fam, m in ms.items():
         try:
-            A, g, P = er.curve_point(fam, m, p)
+            if fam in A1_FAMS:
+                A, g, P = a1_curve(fam, m, p)
+            else:
+                A, g, P = er.curve_point(fam, m, p)
         except er.Find:
             out[fam] = None
             continue
@@ -60,7 +99,8 @@ def main():
         while not bo.is_prime(p):
             p += 2
         ms = {'suyama': rng.randrange(6, 1 << 31), 'iv': rng.randrange(1, 1 << 31),
-              'j1': rng.randrange(5, 1 << 31)}
+              'j1': rng.randrange(5, 1 << 31), 'z12': rng.randrange(2, 1 << 31),
+              'z2x8': rng.randrange(3, 1 << 31)}
         jobs.append((p, ms))
     with mp.Pool() as pool:
         res = pool.map(_one, jobs, chunksize=64)

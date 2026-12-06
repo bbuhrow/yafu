@@ -1769,6 +1769,16 @@ void options_to_factobj(fact_obj_t* fobj, options_t* options)
     if (options->avxecm_stg2mem > 0)
         fobj->ecm_obj.avx_stg2_mem = options->avxecm_stg2mem;
     fobj->ecm_obj.avx_stg2_bs = options->avxecm_bs;
+    if (options->avxecm_eds >= 0)
+        fobj->ecm_obj.avx_stg2_eds = options->avxecm_eds;
+    if (options->novecrho)
+        fobj->rho_obj.use_vecrho = 0;
+    if (options->novecppm1)
+        fobj->pm1_obj.use_vecppm1 = 0;
+    if (options->vecppm1_stg2 >= 0)
+        fobj->pm1_obj.vec_stg2_lanes = options->vecppm1_stg2;
+    if (options->vecppm1_fft >= 0)
+        fobj->pm1_obj.vec_stg2_fft = options->vecppm1_fft;
     if (options->avxecm_curve >= 0)
         fobj->ecm_obj.avx_curve = options->avxecm_curve;
     fobj->ecm_obj.ecm_ext_xover = options->ext_ecm_xover;

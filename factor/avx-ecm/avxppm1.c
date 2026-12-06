@@ -52,6 +52,7 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 #include <stdio.h>
 #include "yafu_ecm.h"
 #include "avx_ecm.h"
+#include "avxppm1_stage2fft.h"
 #include "soe.h"
 #include "arith.h"
 #include "factor.h"
@@ -978,7 +979,7 @@ void vecPP1(fact_obj_t* fobj)
             insert_mpz_to_vec(montyconst->one, r, i);
         }
 
-        montyconst->vrho[i] = mpz_get_ui(montyconst->nhat) & VEC_MAXDIGIT;
+        montyconst->vrho[i] = mpz_get_64(montyconst->nhat) & VEC_MAXDIGIT;
     }
 
     if (verbose > 1)
@@ -1687,7 +1688,7 @@ void vecPM1(fact_obj_t* fobj)
             insert_mpz_to_vec(montyconst->one, r, i);
         }
 
-        montyconst->vrho[i] = mpz_get_ui(montyconst->nhat) & VEC_MAXDIGIT;
+        montyconst->vrho[i] = mpz_get_64(montyconst->nhat) & VEC_MAXDIGIT;
     }
 
     if (verbose > 1)
@@ -2080,18 +2081,38 @@ void vecPM1(fact_obj_t* fobj)
     return;
 }
 
-void vecPPM1_1N(fact_obj_t *fobj)
+// record a factor g of the input found by the vectorized P+/-1 in the
+// factor list and the log.  where: "stage 1" / "stage 2".
+static void ppm1_report(fact_obj_t* fobj, mpz_t g, const char* where, int lane)
 {
-    // run William's P+1 factoring method with 8 random bases.
-    // It is hoped that at least one of these will give a P+1 test
-    // and the rest will give a P-1 test.  So we cover twice
-    // the factor-space at the cost of duplicating several P-1/P+1 tests
-    // and running slower than either P-1 or P+1 would take individually
-    // using GMP-ECM.  Is this worth it?  Shrug.  Probably not.  But
-    // the routines already existed; porting to vec arithmetic wasn't too
-    // much work.
-    int i, stg1i;
-    vec_bignum_t *vecV;
+    char* s = mpz_get_str(NULL, 10, g);
+    int prp = is_mpz_prp(g, fobj->NUM_WITNESSES);
+
+    add_to_factor_list(fobj->factors, g, fobj->VFLAG, fobj->NUM_WITNESSES, 0);
+
+    if (fobj->VFLAG >= 0)
+        gmp_printf("pm1: found %s%d factor = %Zd in vec P+/-1 %s, lane %d\n",
+            prp ? "prp" : "c", gmp_base10(g), g, where, lane);
+
+    logprint_oc(fobj->flogname, "a", "%s%d = %s\n", prp ? "prp" : "c",
+        gmp_base10(g), s);
+    free(s);
+    return;
+}
+
+int vecPPM1_1N_core(fact_obj_t* fobj, mpz_t n, uint64_t B1, uint64_t B2,
+    int stg2_is_default, int stg2_lanes, uint64_t* lcg_state)
+{
+    // run William's P+1 factoring method with VECLEN random bases on one
+    // input n.  For a prime p | n each base is a P-1 test (the discriminant
+    // base^2-4 is a QR mod p) or a P+1 test with probability 1/2, so with
+    // 8 bases stage 1 covers both P-1 and P+1 with probability 1-2^-8.
+    // Stage 2 (GMP-ECM's P+1 stage 2 from the lane's residue) runs on the
+    // first stg2_lanes lanes, each again a P-1 or P+1 stage 2 for p
+    // independently.  Factors found are added to the factor list and
+    // divided out of n.  Returns the number of factors found.
+    int i, nfound = 0;
+    vec_bignum_t* vecV;
     mpz_t N, r, g;
     int verbose = fobj->VFLAG;
     uint32_t maxbits, nwords, nblocks;
@@ -2101,40 +2122,40 @@ void vecPPM1_1N(fact_obj_t *fobj)
     uint64_t rangemax;
     uint64_t* ppm1_primes;
     uint64_t ppm1_nump;
-    uint64_t ppm1_minp;
-    uint64_t ppm1_maxp;
-    uint64_t STAGE1_MAX = fobj->pp1_obj.B1;
-    uint64_t STAGE2_MAX = 100 * fobj->pp1_obj.B1;
+    uint64_t STAGE1_MAX = B1;
     uint64_t PRIME_RANGE = 100000000;
     uint32_t size_n;
-    int isMersenne = 0, forceNoMersenne = 0;
+    // the special Mersenne arithmetic is off, as in vec_ecm_main (it
+    // corrupts memory at some sizes); all inputs use REDC.
+    int isMersenne = 0, forceNoMersenne = 1;
     uint64_t vecbase[VECLEN];
+
+    if (stg2_lanes < 0)
+        stg2_lanes = 0;
+    if (stg2_lanes > VECLEN)
+        stg2_lanes = VECLEN;
 
     rangemin = 0;
     rangemax = MIN(STAGE1_MAX + 1000, (uint64_t)PRIME_RANGE);
 
     soe_staticdata_t* sdata = soe_init(0, 1, 32768);
     ppm1_primes = soe_wrapper(sdata, rangemin, rangemax, 0, &ppm1_nump, 0, 0);
-    ppm1_minp = ppm1_primes[0];
-    ppm1_maxp = ppm1_primes[ppm1_nump - 1];
-
-    
 
     if (verbose > 1)
     {
-        printf("pp1: found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", ppm1_nump, rangemin, rangemax);
+        printf("pm1: found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", ppm1_nump, rangemin, rangemax);
     }
 
     mpz_init(N);
     mpz_init(r);
     mpz_init(g);
 
-    mpz_set(N, fobj->pp1_obj.gmp_n);
+    mpz_set(N, n);
 
     // check for Mersenne inputs
     size_n = mpz_sizeinbase(N, 2);
 
-    for (i = size_n; i < 2048; i++)
+    for (i = size_n; (i < 2048) && !forceNoMersenne; i++)
     {
         mpz_set_ui(r, 1);
         mpz_mul_2exp(r, r, i);
@@ -2171,7 +2192,7 @@ void vecPPM1_1N(fact_obj_t *fobj)
     }
 
     // if the input is Mersenne and still contains algebraic factors, remove them.
-    if (abs(isMersenne) == 1)
+    if ((abs(isMersenne) == 1) && !forceNoMersenne)
     {
 #ifdef USE_NFS
         snfs_t poly;
@@ -2182,7 +2203,6 @@ void vecPPM1_1N(fact_obj_t *fobj)
         poly.coeff1 = 1;
         poly.coeff2 = -isMersenne;
         poly.exp1 = size_n;
-        //find_primitive_factor(fobj, &poly, fobj->primes, fobj->num_p, verbose);
         remove_algebraic_factors(fobj, &poly, fobj->primes, fobj->num_p, verbose);
 
         // exact split: g = the part of the input outside the primitive factor
@@ -2195,36 +2215,29 @@ void vecPPM1_1N(fact_obj_t *fobj)
         else
             mpz_set_ui(g, 1);
 
-        if (mpz_cmp_ui(g, 1) > 0)
+        if ((mpz_cmp_ui(g, 1) > 0) && (mpz_cmp_ui(N, 1) > 0))
         {
             add_to_factor_list(fobj->factors, g,
                 fobj->VFLAG, fobj->NUM_WITNESSES, 0);
-
-            int fid = fobj->factors->num_factors - 1;
-
-            fobj->factors->factors[fid].tid = 0;
-            fobj->factors->factors[fid].curve_num = 0;
-            fobj->factors->factors[fid].sigma = 0;
-            fobj->factors->factors[fid].vid = 0;
-            fobj->factors->factors[fid].method = 0;
+            mpz_set(n, N);
+        }
+        else
+        {
+            mpz_set(N, n);
         }
 
         snfs_clear(&poly);
 #endif
     }
 
-    // force no Mersenne Mod, either specified by user or if the actual
-    // input is smaller than the base Mersenne such that the arithmetic
-    // becomes faster using fewer-digit Montgomery mod.
-    // rough data for DIGITBITS 52 (Gold 6248 CPU @ 2.5 GHz)
-    // NBLOCKS 6 MERSENNEMOD is faster than NBLOCKS 5 REDC ratio 0.83
-    // NBLOCKS 5 MERSENNEMOD is faster than NBLOCKS 4 REDC ratio 0.8
-    // NBLOCKS 4 MERSENNEMOD is faster than NBLOCKS 3 REDC ratio 0.75
-    // NBLOCKS 3 MERSENNEMOD is slower than NBLOCKS 2 REDC ratio 0.66 (barely slower)
+    // the input whose factors we report; N becomes the modulus of the
+    // arithmetic (the Mersenne number itself under Mersenne mod)
+    mpz_t Nin;
+    mpz_init_set(Nin, N);
 
-    // compute NBLOCKS if using the actual size of the input (non-Mersenne)
-    // exact word count with the constant-S template cores, else a
-    // multiple of 4 words; >= 3 spare bits either way.
+    // force no Mersenne Mod if the actual input is smaller than the base
+    // Mersenne such that the arithmetic becomes faster using fewer-digit
+    // Montgomery mod.  (see the rough crossover data in vecPP1)
     nwords = avxecm_redc_nwords((uint32_t)mpz_sizeinbase(N, 2));
     nblocks = nwords / BLOCKWORDS;
 
@@ -2244,11 +2257,6 @@ void vecPPM1_1N(fact_obj_t *fobj)
         {
             maxbits += 128;
         }
-    }
-
-    if (verbose > 1)
-    {
-        gmp_printf("commencing parallel P+/-1 on %Zd\n", N);
     }
 
     if (isMersenne == 0)
@@ -2280,10 +2288,10 @@ void vecPPM1_1N(fact_obj_t *fobj)
 
     montyconst = vec_monty_alloc(nwords);
 
-    // random base
+    // random bases
     for (i = 0; i < VECLEN; i++)
     {
-        vecbase[i] = lcg_rand_32_range(3, 0xffffffff, &fobj->pp1_obj.lcg_state);
+        vecbase[i] = lcg_rand_32_range(3, 0xffffffff, lcg_state);
     }
 
     if (isMersenne != 0)
@@ -2312,8 +2320,7 @@ void vecPPM1_1N(fact_obj_t *fobj)
         montyconst->isMersenne = 0;
         montyconst->nbits = mpz_sizeinbase(N, 2);
         mpz_set_ui(r, 1);
-        mpz_mul_2exp(r, r, DIGITBITS* nwords);
-        //gmp_printf("r = (1 << %d) = %Zd\n", DIGITBITS * NWORDS, r);
+        mpz_mul_2exp(r, r, DIGITBITS * nwords);
         mpz_invert(montyconst->nhat, N, r);
         mpz_sub(montyconst->nhat, r, montyconst->nhat);
         mpz_invert(montyconst->rhat, r, N);
@@ -2331,7 +2338,7 @@ void vecPPM1_1N(fact_obj_t *fobj)
 
     for (i = 0; i < VECLEN; i++)
     {
-        montyconst->vrho[i] = mpz_get_ui(montyconst->nhat) & VEC_MAXDIGIT;
+        montyconst->vrho[i] = mpz_get_64(montyconst->nhat) & VEC_MAXDIGIT;
     }
 
     if (verbose > 1)
@@ -2345,7 +2352,7 @@ void vecPPM1_1N(fact_obj_t *fobj)
 
     if (DIGITBITS == 52)
     {
-        if (montyconst->isMersenne > 1)
+        if (montyconst->isMersenne != 0)
         {
             vecmulmod_ptr = &vecmulmod52_mersenne;
             vecsqrmod_ptr = &vecsqrmod52_mersenne;
@@ -2354,38 +2361,17 @@ void vecPPM1_1N(fact_obj_t *fobj)
             vecaddsubmod_ptr = &vec_simul_addsub52_mersenne;
             if (verbose > 1)
             {
-                printf("Using special pseudo-Mersenne mod for factor of: 2^%d-%d\n",
-                    montyconst->nbits, montyconst->isMersenne);
-            }
-        }
-        else if (montyconst->isMersenne > 0)
-        {
-            vecmulmod_ptr = &vecmulmod52_mersenne;
-            vecsqrmod_ptr = &vecsqrmod52_mersenne;
-            vecaddmod_ptr = &vecaddmod52_mersenne;
-            vecsubmod_ptr = &vecsubmod52_mersenne;
-            vecaddsubmod_ptr = &vec_simul_addsub52_mersenne;
-            if (verbose > 1)
-            {
-                printf("Using special Mersenne mod for factor of: 2^%d-1\n", montyconst->nbits);
-            }
-        }
-        else if (montyconst->isMersenne < 0)
-        {
-            vecmulmod_ptr = &vecmulmod52_mersenne;
-            vecsqrmod_ptr = &vecsqrmod52_mersenne;
-            vecaddmod_ptr = &vecaddmod52_mersenne;
-            vecsubmod_ptr = &vecsubmod52_mersenne;
-            vecaddsubmod_ptr = &vec_simul_addsub52_mersenne;
-            if (verbose > 1)
-            {
-                printf("Using special Mersenne mod for factor of: 2^%d+1\n", montyconst->nbits);
+                if (montyconst->isMersenne > 1)
+                    printf("Using special pseudo-Mersenne mod for factor of: 2^%d-%d\n",
+                        montyconst->nbits, montyconst->isMersenne);
+                else
+                    printf("Using special Mersenne mod for factor of: 2^%d%c1\n",
+                        montyconst->nbits, (montyconst->isMersenne > 0) ? '-' : '+');
             }
         }
         else
         {
             // template cores up to AVXECM_KARATSUBA_BITS, karatsuba above
-            // (the old fixed / BFIPS cores are no longer built)
             vecmulmod_ptr = &veckmul_redc;
             vecsqrmod_ptr = &vecksqr_redc;
 #ifdef AVXECM_TMPL_KERNELS
@@ -2406,10 +2392,6 @@ void vecPPM1_1N(fact_obj_t *fobj)
             vecaddmod_ptr = &vecaddmod_mersenne;
             vecsubmod_ptr = &vecsubmod_mersenne;
             vecaddsubmod_ptr = &vec_simul_addsub_mersenne;
-            if (verbose > 1)
-            {
-                printf("Using special Mersenne mod for factor of: 2^%d-1\n", montyconst->nbits);
-            }
         }
         else
         {
@@ -2421,10 +2403,9 @@ void vecPPM1_1N(fact_obj_t *fobj)
         }
     }
 
-
     // timing variables
-    struct timeval stopt;	// stop time of this job
-    struct timeval startt;	// start time of this job
+    struct timeval stopt;
+    struct timeval startt;
     double t_time;
 
     gettimeofday(&startt, NULL);
@@ -2438,34 +2419,22 @@ void vecPPM1_1N(fact_obj_t *fobj)
         {
             // into Monty rep
             mpz_mul_2exp(r, r, DIGITBITS * montyconst->NWORDS);
-            mpz_tdiv_r(r, r, N);
         }
-        else
-        {
-            mpz_tdiv_r(r, r, N);
-        }
-
+        mpz_tdiv_r(r, r, N);
         insert_mpz_to_vec(vecV, r, i);
     }
 
-    // stage 1
+    // stage 1: prime powers first (binary Lucas ladder), then the
+    // primes themselves with PRAC Lucas chains.
     i = 0;
     while (ppm1_primes[i] < STAGE1_MAX)
     {
-        //compute more primes if we need to.  it is more efficient to 
-        //get a large chunk, even if we won't use them all.
         if ((uint64_t)i >= ppm1_nump)
         {
             rangemin += PRIME_RANGE;
             rangemax = MIN(STAGE1_MAX + 1000, rangemin + PRIME_RANGE);
+            free(ppm1_primes);
             ppm1_primes = soe_wrapper(sdata, rangemin, rangemax, 0, &ppm1_nump, 0, 0);
-            ppm1_minp = ppm1_primes[0];
-            ppm1_maxp = ppm1_primes[ppm1_nump - 1];
-
-            if (verbose > 1)
-            {
-                printf("pp1: found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", ppm1_nump, rangemin, rangemax);
-            }
             i = 0;
         }
 
@@ -2489,19 +2458,16 @@ void vecPPM1_1N(fact_obj_t *fobj)
 
     while (ppm1_primes[i] < STAGE1_MAX)
     {
-        //compute more primes if we need to.  it is more efficient to 
-        //get a large chunk, even if we won't use them all.
         if ((uint64_t)i >= ppm1_nump)
         {
             rangemin += PRIME_RANGE;
             rangemax = MIN(STAGE1_MAX + 1000, rangemin + PRIME_RANGE);
+            free(ppm1_primes);
             ppm1_primes = soe_wrapper(sdata, rangemin, rangemax, 0, &ppm1_nump, 0, 0);
-            ppm1_minp = ppm1_primes[0];
-            ppm1_maxp = ppm1_primes[ppm1_nump - 1];
 
             if (verbose > 1)
             {
-                printf("pp1: found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", ppm1_nump, rangemin, rangemax);
+                printf("pm1: found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", ppm1_nump, rangemin, rangemax);
             }
             i = 0;
         }
@@ -2512,12 +2478,13 @@ void vecPPM1_1N(fact_obj_t *fobj)
         pp1_prac(vecV, q, vecB, vecC, vecT1, vecT2, montyconst);
         i++;
 
-        if ((fobj->VFLAG > 0) && ((i & 1048575) == 0))
+        if ((verbose > 0) && ((i & 1048575) == 0))
         {
-            printf("pp1: @ p = %"PRIu64"\r", q);
+            printf("pm1: @ p = %"PRIu64"\r", q);
+            fflush(stdout);
         }
     }
-    if ((fobj->VFLAG > 0) && (i > 1048575))
+    if ((verbose > 0) && (i > 1048575))
     {
         printf("\n");
     }
@@ -2527,57 +2494,20 @@ void vecPPM1_1N(fact_obj_t *fobj)
     vecFree(vecT1);
     vecFree(vecT2);
 
-    // extract and check for factors
+    // extract and check for factors: gcd(V - 2, n) in each lane
     vecCopy(vecV, montyconst->mtmp1);
     vecsubmod_ptr(montyconst->mtmp1, montyconst->one, montyconst->mtmp1, montyconst);
     vecsubmod_ptr(montyconst->mtmp1, montyconst->one, montyconst->mtmp1, montyconst);
-    int found = 0;
     for (i = 0; i < VECLEN; i++)
     {
-        if ((STAGE1_MAX > PRIME_RANGE) && (fobj->VFLAG > 0))
-        {
-            printf("pp1: gmp-ecm stage2 @ lane %d\n", i);
-        }
-
         extract_bignum_from_vec_to_mpz(r, montyconst->mtmp1, i, nwords);
-        mpz_gcd(g, r, fobj->pp1_obj.gmp_n);
+        mpz_gcd(g, r, n);
 
-        if ((mpz_cmp_ui(g, 1) > 0) && (mpz_cmp(g, N) < 0))
+        if ((mpz_cmp_ui(g, 1) > 0) && (mpz_cmp(g, n) < 0))
         {
-            mpz_set(fobj->pp1_obj.gmp_f, g);
-
-            //check if the factor is prime
-            if (is_mpz_prp(fobj->pp1_obj.gmp_f, fobj->NUM_WITNESSES))
-            {
-                add_to_factor_list(fobj->factors, fobj->pp1_obj.gmp_f,
-                    fobj->VFLAG, fobj->NUM_WITNESSES, 0);
-
-                if (fobj->VFLAG > 0)
-                    gmp_printf("pp1: found prp%d factor = %Zd in p+/-1 stage 1, lane %d\n",
-                        gmp_base10(fobj->pp1_obj.gmp_f), fobj->pp1_obj.gmp_f, i);
-
-                char* s = mpz_get_str(NULL, 10, fobj->pp1_obj.gmp_f);
-                logprint_oc(fobj->flogname, "a", "prp%d = %s\n",
-                    gmp_base10(fobj->pp1_obj.gmp_f), s);
-                free(s);
-            }
-            else
-            {
-                add_to_factor_list(fobj->factors, fobj->pp1_obj.gmp_f,
-                    fobj->VFLAG, fobj->NUM_WITNESSES, 0);
-
-                if (fobj->VFLAG > 0)
-                    gmp_printf("pp1: found c%d factor = %Zd in p+/-1 stage 1, lane %d\n",
-                        gmp_base10(fobj->pp1_obj.gmp_f), fobj->pp1_obj.gmp_f, i);
-
-                char* s = mpz_get_str(NULL, 10, fobj->pp1_obj.gmp_f);
-                logprint_oc(fobj->flogname, "a", "c%d = %s\n",
-                    gmp_base10(fobj->pp1_obj.gmp_f), s);
-                free(s);
-            }
-
-            found = 1;
-            mpz_tdiv_q(fobj->pp1_obj.gmp_n, fobj->pp1_obj.gmp_n, fobj->pp1_obj.gmp_f);
+            ppm1_report(fobj, g, "stage 1", i);
+            mpz_divexact(n, n, g);
+            nfound++;
         }
     }
 
@@ -2585,120 +2515,171 @@ void vecPPM1_1N(fact_obj_t *fobj)
     t_time = ytools_difftime(&startt, &stopt);
     if (verbose > 0)
     {
-        printf("pp1: Stage1 took %1.4f seconds.\n", t_time);
+        printf("pm1: vec P+/-1 stage 1 took %1.4f seconds.\n", t_time);
     }
 
-    if (found)
+    // what this run covers, for the work model (ecmprob_ppm1_work): both
+    // sides, each in stage 1 unless all VECLEN bases fall on the other side;
+    // stage 2 below
+    fobj->pm1_obj.last_B1 = (double)STAGE1_MAX;
+    fobj->pm1_obj.last_B2 = (double)STAGE1_MAX;
+    fobj->pm1_obj.last_sides = 2;
+    fobj->pm1_obj.last_c1 = 1.0 - pow(2.0, -(double)VECLEN);
+    fobj->pm1_obj.last_c2 = 0.0;
+    fobj->pm1_obj.last_valid = 1;
+
+    int fft_done = 0;
+    if ((nfound == 0) && fobj->pm1_obj.vec_stg2_fft)
     {
-        
-        vecFree(vecV);
-        vec_monty_free(montyconst);
-        mpz_clear(N);
-        mpz_clear(r);
-        mpz_clear(g);
-        soe_finalize(sdata);
-        free(ppm1_primes);
-        return;
-    }
+        // Vectorized FFT stage 2 over all 8 lanes at once (plan:
+        // docs/avxppm1_stage2_fft_plan.md).  A single Lucas V-based root set
+        // covers both the P-1 and P+1 side of every lane.
+        uint64_t fftB2 = B2;
+        int auto_b2 = 0;
+        avxppm1_s2fft_t* s2;
 
-    // use gmp-ecm internal stage 2.
-    // P+/-1 is not like ecm where we can just run more curves
-    // to increase the probability of success.  So a vastly inferior
-    // stage 2 (standard prime pairing continuation) doesn't make
-    // much sense when we have gmp-ecm's stage 2 available.  The
-    // greatly increased B2 makes up for not running vectorized.
-    int status;
-    ecm_params params;
-    ecm_init(params);
-    params->method = ECM_PP1;
-
-    for (i = 0; i < VECLEN; i++)
-    {
-        params->B1done = STAGE1_MAX;
-        if (fobj->VFLAG >= 3)
-            params->verbose = fobj->VFLAG - 2;
-
-        // grab this lane and take out of Montgomery rep.
-        extract_bignum_from_vec_to_mpz(params->x, vecV, i, nwords);
-        mpz_mul(r, params->x, montyconst->nhat);
-        mpz_tdiv_r_2exp(r, r, maxbits);
-        mpz_mul(r, r, N);
-        mpz_add(r, r, params->x);
-        mpz_tdiv_q_2exp(r, r, maxbits);
-        if (mpz_cmp(r, N) > 0)
+        if (stg2_is_default)
         {
-            mpz_sub(r, r, N);
-        }
-        mpz_set(params->x, r);
-
-        if (fobj->pp1_obj.stg2_is_default == 0)
-        {
-            //not default, tell gmp-ecm to use the requested B2
-            //printf("using requested B2 value\n");
-            uint64_2gmp(fobj->pp1_obj.B2, params->B2);
-        }
-
-        status = ecm_factor(g, N, STAGE1_MAX, params);
-
-        if ((mpz_cmp_ui(g, 1) > 0) && (mpz_cmp(g, N) < 0))
-        {
-            //gmp_printf("found nontrivial factor %Zd in p+/-1 stage 2, lane %d\n", g, i);
-            mpz_set(fobj->pp1_obj.gmp_f, g);
-
-            //check if the factor is prime
-            if (is_mpz_prp(fobj->pp1_obj.gmp_f, fobj->NUM_WITNESSES))
-            {
-                add_to_factor_list(fobj->factors, fobj->pp1_obj.gmp_f,
-                    fobj->VFLAG, fobj->NUM_WITNESSES, 0);
-
-                if (fobj->VFLAG > 0)
-                    gmp_printf("pp1: found prp%d factor = %Zd in p+/-1 stage 2, lane %d\n",
-                        gmp_base10(fobj->pp1_obj.gmp_f), fobj->pp1_obj.gmp_f, i);
-
-                char* s = mpz_get_str(NULL, 10, fobj->pp1_obj.gmp_f);
-                logprint_oc(fobj->flogname, "a", "prp%d = %s\n",
-                    gmp_base10(fobj->pp1_obj.gmp_f), s);
-                free(s);
-            }
+            if (fobj->pm1_obj.vec_stg2_fft == 2)
+                auto_b2 = 1;        // B2 from the memory limit
             else
+                fftB2 = (uint64_t)pow((11.0 / 6.0) * (double)STAGE1_MAX, 1.43);
+        }
+
+        s2 = avxppm1_s2fft_setup(N, STAGE1_MAX, fftB2, 1,
+            (double)fobj->ecm_obj.avx_stg2_mem, auto_b2, verbose);
+
+        if (s2 != NULL)
+        {
+            mpz_t res[VECLEN];
+            for (i = 0; i < VECLEN; i++)
+                mpz_init(res[i]);
+
+            avxppm1_s2fft_run(s2, 0, montyconst, vecV, res, verbose);
+
+            for (i = 0; i < VECLEN; i++)
             {
-                add_to_factor_list(fobj->factors, fobj->pp1_obj.gmp_f,
-                    fobj->VFLAG, fobj->NUM_WITNESSES, 0);
-
-                if (fobj->VFLAG > 0)
-                    gmp_printf("pp1: found c%d factor = %Zd in p+/-1 stage 2, lane %d\n",
-                        gmp_base10(fobj->pp1_obj.gmp_f), fobj->pp1_obj.gmp_f, i);
-
-                char* s = mpz_get_str(NULL, 10, fobj->pp1_obj.gmp_f);
-                logprint_oc(fobj->flogname, "a", "c%d = %s\n",
-                    gmp_base10(fobj->pp1_obj.gmp_f), s);
-                free(s);
+                mpz_gcd(g, res[i], n);
+                if ((mpz_cmp_ui(g, 1) > 0) && (mpz_cmp(g, n) < 0))
+                {
+                    ppm1_report(fobj, g, "stage 2", i);
+                    mpz_divexact(n, n, g);
+                    nfound++;
+                    break;
+                }
             }
 
-            mpz_tdiv_q(fobj->pp1_obj.gmp_n, fobj->pp1_obj.gmp_n, fobj->pp1_obj.gmp_f);
-            break;
+            for (i = 0; i < VECLEN; i++)
+                mpz_clear(res[i]);
+            // all VECLEN lanes ran stage 2
+            fobj->pm1_obj.last_B2 = (double)avxppm1_s2fft_B2(s2);
+            fobj->pm1_obj.last_c2 = fobj->pm1_obj.last_c1;
+            avxppm1_s2fft_free(s2);
+            fft_done = 1;
+
+            gettimeofday(&stopt, NULL);
+            t_time = ytools_difftime(&startt, &stopt);
+            if (verbose > 0)
+                printf("pm1: vec P+/-1 took %1.4f seconds.\n", t_time);
+        }
+        else if (verbose > 0)
+        {
+            printf("pm1: FFT stage 2 unavailable for these parameters, "
+                "using GMP-ECM stage 2\n");
         }
     }
-    ecm_clear(params);
 
-    gettimeofday(&stopt, NULL);
-    t_time = ytools_difftime(&startt, &stopt);
-
-    if (verbose > 0)
+    if ((nfound == 0) && !fft_done && (stg2_lanes > 0))
     {
-        printf("pp1: Process took %1.4f seconds.\n", t_time);
+        // GMP-ECM's P+1 stage 2 from the lane's stage 1 residue.  Each
+        // lane is, for a given p, a P-1 or P+1 stage 2 with probability
+        // 1/2, independently.  P+/-1 is not like ecm where more curves
+        // raise the probability, so a far larger B2 from GMP-ECM's stage 2
+        // beats a vectorized prime-pairing continuation.
+        ecm_params params;
+        ecm_init(params);
+        params->method = ECM_PP1;
+
+        for (i = 0; i < stg2_lanes; i++)
+        {
+            params->B1done = STAGE1_MAX;
+            if (verbose >= 3)
+                params->verbose = verbose - 2;
+
+            // grab this lane and take it out of Montgomery rep.
+            extract_bignum_from_vec_to_mpz(params->x, vecV, i, nwords);
+            if (!isMersenne)
+            {
+                mpz_mul(r, params->x, montyconst->nhat);
+                mpz_tdiv_r_2exp(r, r, maxbits);
+                mpz_mul(r, r, N);
+                mpz_add(r, r, params->x);
+                mpz_tdiv_q_2exp(r, r, maxbits);
+                if (mpz_cmp(r, N) >= 0)
+                {
+                    mpz_sub(r, r, N);
+                }
+                mpz_set(params->x, r);
+            }
+
+            // stage 2 modulo the input itself (n | N under Mersenne mod)
+            mpz_mod(params->x, params->x, n);
+
+            if (stg2_is_default == 0)
+            {
+                uint64_2gmp(B2, params->B2);
+            }
+
+            mpz_set(r, n);
+            ecm_factor(g, r, STAGE1_MAX, params);
+
+            // the B2 GMP-ECM covered (it writes its default back); a side is
+            // covered in stage 2 unless every lane run so far fell on the
+            // other side
+            if (mpz_sgn(params->B2) > 0)
+                fobj->pm1_obj.last_B2 = mpz_get_d(params->B2);
+            else
+                fobj->pm1_obj.last_B2 = 2.76e9 * pow((double)STAGE1_MAX / 1e6, 1.7);
+            fobj->pm1_obj.last_c2 = 1.0 - pow(2.0, -(double)(i + 1));
+
+            if ((mpz_cmp_ui(g, 1) > 0) && (mpz_cmp(g, n) < 0))
+            {
+                ppm1_report(fobj, g, "stage 2", i);
+                mpz_divexact(n, n, g);
+                nfound++;
+                break;
+            }
+
+            // gmp-ecm sets B2 on output when it chose the default: reset
+            // so each lane picks its own default again
+            mpz_set_si(params->B2, ECM_DEFAULT_B2);
+        }
+        ecm_clear(params);
+
+        gettimeofday(&stopt, NULL);
+        t_time = ytools_difftime(&startt, &stopt);
+
+        if (verbose > 0)
+        {
+            printf("pm1: vec P+/-1 took %1.4f seconds.\n", t_time);
+        }
     }
 
     soe_finalize(sdata);
+    vecFree(vecV);
     vec_monty_free(montyconst);
+    mpz_clear(Nin);
     mpz_clear(N);
     mpz_clear(r);
     mpz_clear(g);
     free(ppm1_primes);
-    return;
+    return nfound;
 }
 
-
-
-
-
+void vecPPM1_1N(fact_obj_t* fobj)
+{
+    vecPPM1_1N_core(fobj, fobj->pp1_obj.gmp_n, fobj->pp1_obj.B1,
+        fobj->pp1_obj.B2, fobj->pp1_obj.stg2_is_default, VECLEN,
+        &fobj->pp1_obj.lcg_state);
+    return;
+}

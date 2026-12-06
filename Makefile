@@ -905,6 +905,8 @@ COMMON_SRCS = \
     factor/ecm_bayes.c \
     factor/factor_common.c \
     factor/rho.c \
+    factor/vecrho.c \
+    arith/vecmont/vecarith52_tmpl.c \
     factor/squfof.c \
     factor/trialdiv.c \
     arith/arith.c \
@@ -961,6 +963,7 @@ ECM_SRCS = \
     factor/gmp-ecm/pp1.c \
     factor/gmp-ecm/pm1.c \
     factor/avx-ecm/avxecm.c \
+    factor/avx-ecm/avxppm1.c \
     factor/avx-ecm/avx_ecm_main.c \
     factor/avx-ecm/vec_common.c \
     factor/avx-ecm/vecarith.c \
@@ -969,7 +972,6 @@ ECM_SRCS = \
     factor/avx-ecm/vecarith52_common.c \
     factor/avx-ecm/avxecm_rns.c \
     factor/avx-ecm/vecarith52_avx2.c \
-    arith/vecmont/vecarith52_tmpl.c \
     arith/rns/rns_ref.c \
     arith/rns/rns_avx512.c \
     arith/rns/rns_yao_ref.c \
@@ -980,6 +982,8 @@ ECM_SRCS = \
     arith/vecpoly/vp_kern.c \
     arith/vecpoly/vp_poly.c \
     factor/avx-ecm/avxecm_stage2fft.c \
+    factor/avx-ecm/avxppm1_stage2fft.c \
+    factor/avx-ecm/avxecm_stage2eds.c \
     factor/avx-ecm/avxecm_edwards.c
 
 # FP-emulated vector kernels: the AVX2 versions switch MXCSR to round toward
@@ -1410,7 +1414,8 @@ test-clean:
 .PHONY: test-full test-full-run
 
 TEST_L3_SRCS  := $(TEST_DIR)/layer3/test_siqs.c \
-                 $(TEST_DIR)/layer3/test_snfs.c
+                 $(TEST_DIR)/layer3/test_snfs.c \
+                 $(TEST_DIR)/layer2/test_vecfact.c
 TEST_FULL_BIN := yafu_test_full$(EXE_EXT)
 TEST_ARCHIVES := libysiqs.a libyecm.a libynfs.a libmsieve.a
 

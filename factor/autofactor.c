@@ -760,6 +760,19 @@ void do_work(enum factorization_state method, factor_work_t *fwork,
 		mpz_set(fobj->pm1_obj.gmp_n,b);
 		pollard_loop(fobj);
 		mpz_set(b,fobj->pm1_obj.gmp_n);
+
+		// what the run covered, as evidence for -plan bayesian: the
+		// maximum over the runs (a larger B1 contains a smaller one)
+		if (fobj->pm1_obj.last_valid)
+		{
+			double w[ECMPROB_NDIG];
+			int k;
+			ecmprob_ppm1_work(w, fobj->pm1_obj.last_B1, fobj->pm1_obj.last_B2,
+				fobj->pm1_obj.last_sides, fobj->pm1_obj.last_c1, fobj->pm1_obj.last_c2);
+			for (k = 0; k < ECMPROB_NDIG; k++)
+				if (w[k] > fobj->ecm_obj.pm1work[k])
+					fobj->ecm_obj.pm1work[k] = w[k];
+		}
 		fobj->pm1_obj.B1 = tmp1;
 		fobj->pm1_obj.B2 = tmp2;
 
@@ -1474,7 +1487,11 @@ static int bayes_data_ok(fact_obj_t *fobj, int numdigits)
 		return 1;
 	if (check_tune_params(fobj) &&
 		(bayes_ecm_sec_per_curve(fobj, (double)numdigits, 1e6) >= 0))
+	{
+		// the measured times assume the options the tune ran with
+		bayes_tune_check_options(fobj);
 		return 1;
+	}
 	if (!warned && (fobj->VFLAG >= 0))
 		printf("fac: -plan bayesian needs tune() and bayestune() data; "
 			"following the normal plan\n");
@@ -1482,9 +1499,68 @@ static int bayes_data_ok(fact_obj_t *fobj, int numdigits)
 	return 0;
 }
 
+// The P-1 / P+1 level 'lvl' (0..2) as a one-shot step option, if it has not
+// run and bayes_tune.txt has a time for its B1: its work is what it adds to
+// the P-1 / P+1 runs made so far (pm1work, the maximum over the runs: a run
+// at a larger B1 contains a smaller one), with the B2, sides and coverage
+// the tune measured with this run's options.  Returns 0 if unavailable.
+static int bayes_pm1_option(factor_work_t *fwork, fact_obj_t *fobj, int numdigits,
+	int lvl, ecmbayes_option_t *opt, enum factorization_state *state)
+{
+	static const enum factorization_state st[3] = { state_pm1_lvl1,
+		state_pm1_lvl2, state_pm1_lvl3 };
+	uint32_t done, maxc;
+	factor_work_t tmp;
+	double sec, B2, c1, c2, w[ECMPROB_NDIG];
+	int sides, i;
+
+	if (bayes_cost_hook != NULL)
+		return 0;			// the bayessim() replay models P-1 itself
+	if (lvl == 0) { done = fwork->pm1_lvl1_curves; maxc = fwork->pm1_max_lvl1_curves; }
+	else if (lvl == 1) { done = fwork->pm1_lvl2_curves; maxc = fwork->pm1_max_lvl2_curves; }
+	else { done = fwork->pm1_lvl3_curves; maxc = fwork->pm1_max_lvl3_curves; }
+	if (done >= maxc)
+		return 0;
+
+	tmp = *fwork;
+	set_work_params(&tmp, st[lvl]);
+	if (!bayes_ppm1_cost(fobj, (double)numdigits, (double)tmp.B1, &sec, &B2, &sides,
+		&c1, &c2) || (sec <= 0))
+		return 0;
+
+	memset(opt, 0, sizeof(*opt));
+	opt->cp.B1 = (double)tmp.B1;
+	opt->cp.B2 = B2;
+	opt->cp.family = ECMPROB_FAM_PM1;
+	opt->sec_per_curve = sec;
+	opt->min_curves = 1.0;
+	opt->max_curves = 1.0;
+	ecmprob_ppm1_work(w, (double)tmp.B1, B2, sides, c1, c2);
+	for (i = 0; i < ECMPROB_NDIG; i++)
+	{
+		double d = w[i] - fobj->ecm_obj.pm1work[i];
+		opt->w1[i] = (d > 0.0) ? d : 0.0;
+	}
+	*state = st[lvl];
+	return 1;
+}
+
+// 1 if the Bayesian rule can decide P-1 / P+1 level 'state' (it has a time)
+static int bayes_pm1_decidable(factor_work_t *fwork, fact_obj_t *fobj, int numdigits,
+	enum factorization_state state)
+{
+	ecmbayes_option_t o;
+	enum factorization_state s;
+	int lvl = (state == state_pm1_lvl1) ? 0 : (state == state_pm1_lvl2) ? 1 :
+		(state == state_pm1_lvl3) ? 2 : -1;
+	return (lvl >= 0) && bayes_pm1_option(fwork, fobj, numdigits, lvl, &o, &s);
+}
+
 // Decide the next step.  Returns 0 if the data it needs are missing (the
 // caller then follows the normal plan); otherwise 1, with *state_out the ECM
-// level to run (*curves_out curves at its B1) or state_nfs to stop pretesting.
+// level to run (*curves_out curves at its B1), a P-1 / P+1 level (one run),
+// or state_nfs to stop pretesting.
+
 static int bayes_schedule(factor_work_t *fwork, fact_obj_t *fobj, int numdigits,
 	enum factorization_state first, enum factorization_state *state_out,
 	uint32_t *curves_out)
@@ -1501,9 +1577,12 @@ static int bayes_schedule(factor_work_t *fwork, fact_obj_t *fobj, int numdigits,
 	int ci = MIN(numdigits, BAYES_CACHE_MAXD);
 	int gen = (bayes_cost_hook != NULL) ? bayes_cost_hook->gen : 0;
 	ecmbayes_option_t *cache;
-	ecmbayes_option_t optv[NUM_ECM_LEVELS];
-	enum factorization_state ostate[NUM_ECM_LEVELS];
-	uint32_t oleft[NUM_ECM_LEVELS];
+	// the ECM levels, then up to three P-1 / P+1 levels
+	ecmbayes_option_t optv[NUM_ECM_LEVELS + 3];
+	enum factorization_state ostate[NUM_ECM_LEVELS + 3];
+	uint32_t oleft[NUM_ECM_LEVELS + 3];
+	double W[ECMPROB_NDIG];
+	int is_pm1;
 	double lambda[ECMBAYES_NLAM];
 	ecmbayes_decision_t dec;
 	bayes_ctx_t ctx;
@@ -1558,10 +1637,32 @@ static int bayes_schedule(factor_work_t *fwork, fact_obj_t *fobj, int numdigits,
 		if (done >= maxc)
 			continue;
 		optv[nopt] = cache[lvl];
+		// evaluate the step that would actually run: no more than the curves
+		// left at this level.  Without this, an input far beyond the tune
+		// data (sieve time extrapolated to ~1e14 s) has every level evaluated
+		// at T/1000 worth of curves (billions), where every small B1 is
+		// saturated, so the largest B1 always won; the step was then cut to
+		// the level's maximum, which is not the step the ratio described.
+		optv[nopt].max_curves = (double)(maxc - done);
 		ostate[nopt] = s;
 		oleft[nopt] = maxc - done;
 		nopt++;
 	}
+
+	// P-1 / P+1 levels not yet run compete with the ECM steps on saving per
+	// second (one run each)
+	for (lvl = 0; lvl < 3; lvl++)
+	{
+		if (bayes_pm1_option(fwork, fobj, numdigits, lvl, &optv[nopt], &ostate[nopt]))
+		{
+			oleft[nopt] = 1;
+			nopt++;
+		}
+	}
+
+	// the evidence: every ECM curve and P-1 / P+1 run that failed so far
+	for (lvl = 0; lvl < ECMPROB_NDIG; lvl++)
+		W[lvl] = fobj->ecm_obj.twork[lvl] + fobj->ecm_obj.pm1work[lvl];
 
 	ctx.fobj = fobj;
 	ctx.D = (double)numdigits;
@@ -1573,8 +1674,26 @@ static int bayes_schedule(factor_work_t *fwork, fact_obj_t *fobj, int numdigits,
 	// the size (ECM is then hardly ever worth running)
 	ecmbayes_prior(lambda, (fobj->autofact_obj.bayes_prior == 1) ?
 		ECMBAYES_PRIOR_HARD : ECMBAYES_PRIOR_RANDOM, (double)numdigits, 0.0, 5.0);
-	ecmbayes_decide(lambda, fobj->ecm_obj.twork, (double)numdigits,
+	ecmbayes_decide(lambda, W, (double)numdigits,
 		bayes_sieve_time, &ctx, optv, nopt, 0.0, &dec);
+	is_pm1 = (dec.best >= 0) && (optv[dec.best].cp.family == ECMPROB_FAM_PM1);
+
+	// the P-1 / P+1 options' own figures, to see how close they came
+	if (fobj->VFLAG >= 2)
+	{
+		for (lvl = 0; lvl < nopt; lvl++)
+		{
+			double pf, sv;
+			if (optv[lvl].cp.family != ECMPROB_FAM_PM1)
+				continue;
+			pf = ecmbayes_pfind(lambda, W, optv[lvl].w1);
+			sv = ecmbayes_saving(lambda, W, optv[lvl].w1, (double)numdigits,
+				bayes_sieve_time, &ctx);
+			printf("fac: bayes:   option P-1/P+1 at B1=%1.0f, B2=%1.3g: %1.4g s, "
+				"P(factor) %1.4g, saving/cost %1.3f\n", optv[lvl].cp.B1, optv[lvl].cp.B2,
+				optv[lvl].sec_per_curve, pf, pf * sv / optv[lvl].sec_per_curve);
+		}
+	}
 
 	if (dec.stop)
 	{
@@ -1593,19 +1712,28 @@ static int bayes_schedule(factor_work_t *fwork, fact_obj_t *fobj, int numdigits,
 	if (fobj->VFLAG >= 1)
 	{
 		if (dec.best >= 0)
-			printf("fac: bayes: sieve time %1.4g s; best step %1.0f curves at B1=%" PRIu64
-				" (%1.4g s), P(factor) %1.4g, saving/cost %1.3f -> %s\n",
-				dec.tsieve, dec.curves, (uint64_t)optv[dec.best].cp.B1, dec.cost,
-				dec.pfind, dec.ratio, dec.stop ? "stop ECM" : "run it");
+		{
+			if (is_pm1)
+				printf("fac: bayes: sieve time %1.4g s; best step P-1/P+1 at B1=%" PRIu64
+					", B2=%1.3g (%1.4g s), P(factor) %1.4g, saving/cost %1.3f -> %s\n",
+					dec.tsieve, (uint64_t)optv[dec.best].cp.B1, optv[dec.best].cp.B2,
+					dec.cost, dec.pfind, dec.ratio, dec.stop ? "stop ECM" : "run it");
+			else
+				printf("fac: bayes: sieve time %1.4g s; best step %1.0f curves at B1=%" PRIu64
+					" (%1.4g s), P(factor) %1.4g, saving/cost %1.3f -> %s\n",
+					dec.tsieve, dec.curves, (uint64_t)optv[dec.best].cp.B1, dec.cost,
+					dec.pfind, dec.ratio, dec.stop ? "stop ECM" : "run it");
+		}
 		else
 			printf("fac: bayes: no ECM step left -> stop ECM\n");
 	}
 	else if (fobj->VFLAG == 0)
 	{
 		if (dec.best >= 0)
-			printf("fac: bayes: best step %1.0f curves at B1=%" PRIu64
+			printf("fac: bayes: best step %1.0f %s at B1=%" PRIu64
 				", P(factor) %1.4g, saving/cost %1.3f -> %s\n",
-				dec.curves, (uint64_t)optv[dec.best].cp.B1, 
+				dec.curves, is_pm1 ? "P-1/P+1 run" : "curves",
+				(uint64_t)optv[dec.best].cp.B1,
 				dec.pfind, dec.ratio, dec.stop ? "stop ECM" : "run it");
 		else
 			printf("fac: bayes: no ECM step left -> stop ECM\n");
@@ -1615,9 +1743,10 @@ static int bayes_schedule(factor_work_t *fwork, fact_obj_t *fobj, int numdigits,
 		FILE *flog = fopen(fobj->flogname, "a");
 		if (flog != NULL)
 		{
-			logprint(flog, "bayes: t%1.2f, sieve %1.4g s, best %1.0f curves at B1=%"
+			logprint(flog, "bayes: t%1.2f, sieve %1.4g s, best %1.0f %s at B1=%"
 				PRIu64 " (%1.4g s) P(factor) %1.4g ratio %1.3f: %s\n",
 				fobj->ecm_obj.total_work, dec.tsieve, dec.curves,
+				is_pm1 ? "P-1/P+1 run" : "curves",
 				(uint64_t)optv[dec.best].cp.B1, dec.cost, dec.pfind, dec.ratio,
 				dec.stop ? "stop" : "run");
 			fclose(flog);
@@ -1789,6 +1918,24 @@ enum factorization_state schedule_work(factor_work_t *fwork, mpz_t b, fact_obj_t
 				next_state = state_nfs;
 			}
 
+			break;
+
+		case state_pm1_lvl1:
+		case state_pm1_lvl2:
+		case state_pm1_lvl3:
+			print_std_ecm_work_done(&fobj->ecm_obj, 0, NULL, fobj->VFLAG, fobj->LOGFLAG);
+			fobj->autofact_obj.ecm_total_work_performed = fobj->ecm_obj.total_work;
+
+			// -plan bayesian: a P-1 / P+1 level with a measured time is one of
+			// the rule's options (it may run another step first, or stop);
+			// without one it runs as in the normal plan
+			if (bayes_active && bayes_pm1_decidable(fwork, fobj, numdigits, next_state))
+			{
+				enum factorization_state bs;
+				if (bayes_schedule(fwork, fobj, numdigits, state_ecm_15digit, &bs,
+					&bayes_curves))
+					next_state = bs;
+			}
 			break;
 
 		default:
@@ -2195,6 +2342,7 @@ typedef struct
 	mpz_t n;
 	factor_work_t fwork;
 	double twork[ECMPROB_NDIG];
+	double pm1work[ECMPROB_NDIG];
 	double tlevels[NUM_ECM_LEVELS];
 	double total_work;
 } work_snap_t;
@@ -2259,6 +2407,7 @@ static void work_snaps_switch(work_snap_list_t* L, fact_obj_t* fobj,
 		mpz_init_set(w->n, flist->factors[i].factor);
 		w->fwork = *fwork;
 		memcpy(w->twork, fobj->ecm_obj.twork, sizeof(w->twork));
+		memcpy(w->pm1work, fobj->ecm_obj.pm1work, sizeof(w->pm1work));
 		memcpy(w->tlevels, fobj->ecm_obj.tlevels, sizeof(w->tlevels));
 		w->total_work = fobj->ecm_obj.total_work;
 	}
@@ -2269,6 +2418,7 @@ static void work_snaps_switch(work_snap_list_t* L, fact_obj_t* fobj,
 	{
 		*fwork = L->s[id].fwork;
 		memcpy(fobj->ecm_obj.twork, L->s[id].twork, sizeof(L->s[id].twork));
+		memcpy(fobj->ecm_obj.pm1work, L->s[id].pm1work, sizeof(L->s[id].pm1work));
 		memcpy(fobj->ecm_obj.tlevels, L->s[id].tlevels, sizeof(L->s[id].tlevels));
 		fobj->ecm_obj.total_work = L->s[id].total_work;
 		fobj->autofact_obj.ecm_total_work_performed = L->s[id].total_work;

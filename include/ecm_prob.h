@@ -28,7 +28,7 @@ either expressed or implied, of the FreeBSD Project.
 */
 
 /*
- * ========== Note: createed by Claude with prompting by bbuhrow ==========
+ * ========== Note: created by Claude with prompting by bbuhrow ==========
  * ECM success probabilities and t-level accounting (factor/gmp-ecm/ecm_prob.c,
  * docs/ecm_prob.md).
  *
@@ -58,7 +58,9 @@ extern "C" {
 #define ECMPROB_FAM_P3      3   // GMP-ECM param 3 (A = 4d - 2, d 32 bits; GPU)
 #define ECMPROB_FAM_EDW_IV  4   // twisted Edwards a = -1, Gelin-Kleinjung-Lenstra
                                 // family (iv): -avxecm_curve 1 and 2
-#define ECMPROB_NFAM        5
+#define ECMPROB_FAM_PM1     5   // P-1 / P+1: the group order is p - 1 or p + 1
+                                // (not a curve; ecmprob_ppm1_work)
+#define ECMPROB_NFAM        6
 
 // Brent-Suyama catch model
 #define ECMPROB_BS_GMPECM   0   // GMP-ECM's root classes (rho.c)
@@ -125,6 +127,18 @@ double ecmprob_work_at(const double *w, double digits);
 // UINT32_MAX if it can't be reached)
 uint32_t ecmprob_work_curves_to(const double *w, const ecm_curve_param_t *c,
     double target);
+
+// work of one P-1 / P+1 run at (B1, B2] (B2 <= B1: stage 1 only) on the
+// grid w[ECMPROB_NDIG]: w[d] = -ln(1 - q(d)), q = the probability a d-digit
+// factor is found.  sides: 1 for P-1 (or one P+1 base), 2 when both p-1 and
+// p+1 are tested (the vectorized P+/-1: 8 Lucas bases, each a P-1 or P+1
+// test for a given p).  c1, c2: the probability that a side is covered in
+// stage 1 / stage 2 (1 for GMP-ECM P-1; 1 - 2^-8 for 8 bases; 1 - 2^-m for
+// a stage 2 on m of them).  w is overwritten, not added to: repeating a
+// run, or running a smaller B1 after a larger one, finds nothing new, so
+// callers keep the elementwise maximum over the runs made.
+void ecmprob_ppm1_work(double *w, double B1, double B2, int sides,
+    double c1, double c2);
 
 // short description of a family / curve kind ("Edwards (iv)", ...)
 const char *ecmprob_family_name(int family);

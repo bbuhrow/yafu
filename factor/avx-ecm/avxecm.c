@@ -274,8 +274,12 @@ void vec_ecm_stage2_fft_work_fcn(void *vptr)
     uint32_t tid = (uint32_t)tpdata->tindex;
     int verbose = (tid == 0) ? udata[tid].verbose : 0;
 
-    avxecm_s2fft_run(udata[tid].s2fft, (int)tid, udata[tid].mdata, udata[tid].work,
-        udata[tid].P, verbose);
+    if (udata[tid].s2eds != NULL)
+        avxecm_s2eds_run(udata[tid].s2eds, (int)tid, udata[tid].mdata, udata[tid].work,
+            udata[tid].P, verbose);
+    else
+        avxecm_s2fft_run(udata[tid].s2fft, (int)tid, udata[tid].mdata, udata[tid].work,
+            udata[tid].P, verbose);
 
     return;
 }
@@ -2403,6 +2407,52 @@ static void vec_ecm_save_curve(FILE *f, thread_data_t *t, int lane, mpz_t n, mpz
     }
 }
 
+// replace *primes with the primes in [lo, hi]
+static void vec_ecm_get_primes(uint64_t **primes, uint64_t *nump, uint64_t *minp,
+    uint64_t *maxp, uint64_t lo, uint64_t hi, int verbose)
+{
+    soe_staticdata_t* sdata_in = soe_init(0, 1, 32768);
+    if (*primes != NULL)
+        free(*primes);
+    sdata_in->VFLAG = verbose;
+    *primes = soe_wrapper(sdata_in, lo, hi, 0, nump, 0, 0);
+    *minp = (*primes)[0];
+    *maxp = (*primes)[*nump - 1];
+    soe_finalize(sdata_in);
+
+    if (verbose > 1)
+    {
+        printf("found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", *nump, lo, hi);
+    }
+}
+
+// record factor f found by lane `lane` of thread t in stage stg, unless this
+// curve already reported it (stage 1 is checked after every prime batch)
+static void vec_ecm_record_factor(thread_data_t *t, int lane, int stg, int curve_id, mpz_t f)
+{
+    int k;
+    for (k = 0; k < t->numfactors; k++)
+    {
+        if ((t->factors[k].curve_id == curve_id) && (mpz_cmp(t->factors[k].factor, f) == 0))
+            return;
+    }
+
+    if (t->numfactors == 0)
+        t->factors = (avx_ecm_factor_t*)malloc(1 * sizeof(avx_ecm_factor_t));
+    else
+        t->factors = (avx_ecm_factor_t*)realloc(t->factors,
+            (size_t)(t->numfactors + 1) * sizeof(avx_ecm_factor_t));
+
+    t->factors[t->numfactors].thread_id = (int)t->tid;
+    t->factors[t->numfactors].stg_id = stg;
+    t->factors[t->numfactors].sigma = t->sigma[lane];
+    t->factors[t->numfactors].vec_id = lane;
+    t->factors[t->numfactors].curve_id = curve_id;
+    mpz_init(t->factors[t->numfactors].factor);
+    mpz_set(t->factors[t->numfactors].factor, f);
+    t->numfactors++;
+}
+
 void vececm(thread_data_t* tdata)
 {
     // attempt to factor n with the elliptic curve method
@@ -2463,21 +2513,21 @@ void vececm(thread_data_t* tdata)
     vec_set_raw_ui(tdata[0].mdata, one, 1);    // raw 1: a product with it leaves Montgomery form
 
 
+    // Primes come in batches of at most PRIME_RANGE: stage 1 runs over
+    // [0, PRIME_RANGE], [PRIME_RANGE, 2 PRIME_RANGE], ... (both curve
+    // types carry their point from one batch to the next), and the pairing
+    // stage 2 over windows of PRIME_RANGE from B1.  A batch reaches up to
+    // primes_hi when it can, so with B2 (or, without a pairing stage 2, B1)
+    // below PRIME_RANGE one list serves every curve.  The batch boundaries
+    // are multiples of PRIME_RANGE (even), so no prime is in two batches.
+    int pair_stg2 = DO_STAGE2 && (tdata[0].s2fft == NULL) && (tdata[0].s2eds == NULL);
+    uint64_t primes_hi = (pair_stg2 ? STAGE2_MAX : STAGE1_MAX) + 1000;
+
+    ecm_primes = NULL;
     rangemin = 0;
-    //rangemax = MIN(STAGE2_MAX + 1000, (uint64_t)PRIME_RANGE);
-    rangemax = MIN(STAGE1_MAX + 1000, (uint64_t)PRIME_RANGE);
-
-    soe_staticdata_t* sdata = soe_init(0, 1, 32768);
-    ecm_primes = soe_wrapper(sdata, rangemin, rangemax, 0, &ecm_nump, 0, 0);
-    ecm_minp = ecm_primes[0];
-    ecm_maxp = ecm_primes[ecm_nump - 1];
-
-    soe_finalize(sdata);
-
-    if (verbose > 1)
-    {
-        printf("found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", ecm_nump, rangemin, rangemax);
-    }
+    rangemax = MIN(primes_hi, (uint64_t)PRIME_RANGE);
+    vec_ecm_get_primes(&ecm_primes, &ecm_nump, &ecm_minp, &ecm_maxp,
+        rangemin, rangemax, verbose);
 
     tpool_data = tpool_setup((int)tdata[0].total_threads, NULL, NULL, &vec_ecm_sync,
         &vec_ecm_dispatch, tdata);
@@ -2545,31 +2595,6 @@ void vececm(thread_data_t* tdata)
             fflush(stdout);
         }
 
-        // get a new batch of primes if:
-        // - the current range starts after B1
-        // - the current range ends after B1 AND the range isn't maximal length
-        if ((rangemin > STAGE1_MAX) ||
-            ((rangemax < STAGE1_MAX) && ((rangemax - rangemin) < PRIME_RANGE)))
-        {
-            rangemin = 0;
-            rangemax = MIN(STAGE2_MAX + 1000, (uint64_t)PRIME_RANGE);
-
-            soe_staticdata_t* sdata_in = soe_init(0, 1, 32768);
-            if (ecm_primes != NULL) {
-                free(ecm_primes);
-            }
-            sdata_in->VFLAG = verbose;
-            ecm_primes = soe_wrapper(sdata_in, rangemin, rangemax, 0, &ecm_nump, 0, 0);
-            ecm_minp = ecm_primes[0];
-            ecm_maxp = ecm_primes[ecm_nump - 1];
-            soe_finalize(sdata_in);
-
-            if (verbose > 1)
-            {
-                printf("Found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", ecm_nump, rangemin, rangemax);
-            }
-        }
-
         gettimeofday(&startt, NULL);
 
         // parallel curve building        
@@ -2615,7 +2640,7 @@ void vececm(thread_data_t* tdata)
         // parallel stage 1
         gettimeofday(&startt, NULL);
 
-        if (STAGE1_MAX > PRIME_RANGE)
+        if ((STAGE1_MAX > PRIME_RANGE) && tdata[0].save_b1)
         {
             // this is a large B1:
             // prepare to record intermediate results for this batch of primes
@@ -2624,26 +2649,16 @@ void vececm(thread_data_t* tdata)
 
         for (p = 0; p < STAGE1_MAX; p += PRIME_RANGE)
         {
-            // get a new batch of primes if the current range ends
-            // before this new one starts
-            if (p >= rangemax)
+            // this batch is [p, p + PRIME_RANGE]: get it unless the current
+            // list starts at p and covers it.  Each curve starts again at
+            // p = 0, while the previous curves left a later batch or a
+            // stage 2 window in the list.
+            if ((rangemin != p) || (rangemax < MIN(STAGE1_MAX, p + (uint64_t)PRIME_RANGE)))
             {
-                rangemin = rangemax;
-                rangemax = MIN(STAGE2_MAX + 1000, rangemin + (uint64_t)PRIME_RANGE);
-
-                soe_staticdata_t* sdata_in = soe_init(0, 1, 32768);
-                if (ecm_primes != NULL) {
-                    free(ecm_primes);
-                }
-                ecm_primes = soe_wrapper(sdata_in, rangemin, rangemax, 0, &ecm_nump, 0, 0);
-                ecm_minp = ecm_primes[0];
-                ecm_maxp = ecm_primes[ecm_nump - 1];
-                soe_finalize(sdata_in);
-
-                if (verbose > 1)
-                {
-                    printf("Found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", ecm_nump, rangemin, rangemax);
-                }
+                rangemin = p;
+                rangemax = MIN(primes_hi, p + (uint64_t)PRIME_RANGE);
+                vec_ecm_get_primes(&ecm_primes, &ecm_nump, &ecm_minp, &ecm_maxp,
+                    rangemin, rangemax, verbose);
             }
 
             for (i = 0; i < threads; i++)
@@ -2664,12 +2679,17 @@ void vececm(thread_data_t* tdata)
             tpool_go(tpool_data);
 
 #if 1
-            if (STAGE1_MAX > PRIME_RANGE)
+            if ((STAGE1_MAX > PRIME_RANGE) && ((p + (uint64_t)PRIME_RANGE) < STAGE1_MAX))
             {
-                // this is a large B1:
+                // this is a large B1 and not its last batch (stage 1 is
+                // checked when it completes, below): check for factors and
                 // record intermediate results for this batch of primes
-                sprintf(fname, "save_b1_intermediate.txt");
-                FILE *intsave = fopen(fname, "a");
+                FILE *intsave = NULL;
+                if (tdata[0].save_b1)
+                {
+                    sprintf(fname, "save_b1_intermediate.txt");
+                    intsave = fopen(fname, "a");
+                }
 
                 gettimeofday(&stopt, NULL);
                 t_time = ytools_difftime(&startt, &stopt);
@@ -2729,38 +2749,20 @@ void vececm(thread_data_t* tdata)
                             //fflush(stdout);
                             found = 1;
 
-                            if (tdata[j].numfactors == 0)
-                            {
-                                tdata[j].factors = (avx_ecm_factor_t*)malloc(1 * sizeof(avx_ecm_factor_t));
-                            }
-                            else
-                            {
-                                tdata[j].factors = (avx_ecm_factor_t*)realloc(tdata[j].factors,
-                                    (size_t)(tdata[j].numfactors + 1) * sizeof(avx_ecm_factor_t));
-                            }
-
-                            tdata[j].factors[tdata[j].numfactors].thread_id = (int)j;
-                            tdata[j].factors[tdata[j].numfactors].stg_id = 1;
-                            tdata[j].factors[tdata[j].numfactors].sigma = tdata[j].sigma[i];
-                            tdata[j].factors[tdata[j].numfactors].vec_id = (int)i;
-                            tdata[j].factors[tdata[j].numfactors].curve_id =
-                                (int)(((uint32_t)((uint32_t)curve * threads)) + (j * VECLEN) + i);
-                            mpz_init(tdata[j].factors[tdata[j].numfactors].factor);
-                            mpz_set(tdata[j].factors[tdata[j].numfactors++].factor, tmp_factor);
-
-                            //gmp_printf("thread %d now has %d factors in stg1: %Zd\n",
-                            //    j, tdata[j].numfactors, tmp_factor);
+                            vec_ecm_record_factor(&tdata[j], (int)i, 1,
+                                (int)(((uint32_t)((uint32_t)curve * threads)) + (j * VECLEN) + i),
+                                tmp_factor);
                         }
 
-                        if (tdata[0].save_b1)
+                        if (intsave != NULL)
                         {
                             mpz_t tmp1, tmp2;
                             mpz_init(tmp2);
                             mpz_init(tmp1);
 
+                            // stage 1 is complete through this whole batch
                             vec_ecm_save_curve(intsave, &tdata[j], (int)i, gmpn, tmp1);
-                            fprintf(intsave, "B1=%"PRIu64"; ",
-                                ecm_primes[tdata[j].work->last_pid - 1]);
+                            fprintf(intsave, "B1=%"PRIu64"; ", rangemax);
                             gmp_fprintf(intsave, "N=0x%Zx; ", gmpn);
 
                             vec_lane_get(tdata[j].mdata, tmp1, tdata[j].work->tt4, (int)i);
@@ -2779,7 +2781,8 @@ void vececm(thread_data_t* tdata)
 
                 }
 
-                fclose(intsave);
+                if (intsave != NULL)
+                    fclose(intsave);
 
             }
 #endif
@@ -2854,28 +2857,9 @@ void vececm(thread_data_t* tdata)
                     //fflush(stdout);
                     found = 1;
 
-                    if (tdata[j].numfactors == 0)
-                    {
-                        tdata[j].factors = (avx_ecm_factor_t*)malloc(1 * sizeof(avx_ecm_factor_t));
-                    }
-                    else
-                    {
-                        tdata[j].factors = (avx_ecm_factor_t*)realloc(tdata[j].factors,
-                            (size_t)(tdata[j].numfactors + 1) * sizeof(avx_ecm_factor_t));
-                    }
-
-                    tdata[j].factors[tdata[j].numfactors].thread_id = (int)j;
-                    tdata[j].factors[tdata[j].numfactors].stg_id = 1;
-                    tdata[j].factors[tdata[j].numfactors].sigma = tdata[j].sigma[i];
-                    tdata[j].factors[tdata[j].numfactors].vec_id = (int)i;
-                    tdata[j].factors[tdata[j].numfactors].curve_id =
-                        (int)(((uint32_t)((uint32_t)curve * threads)) + (j * VECLEN) + i);
-                    mpz_init(tdata[j].factors[tdata[j].numfactors].factor);
-                    mpz_set(tdata[j].factors[tdata[j].numfactors].factor, tmp_factor);
-
-                    tdata[j].numfactors++;
-                    //gmp_printf("thread %d now has %d factors in stg1: %Zd\n",
-                    //    j, tdata[j].numfactors, tmp_factor);
+                    vec_ecm_record_factor(&tdata[j], (int)i, 1,
+                        (int)(((uint32_t)((uint32_t)curve * threads)) + (j * VECLEN) + i),
+                        tmp_factor);
                 }
 
                 if (tdata[0].save_b1)
@@ -2911,9 +2895,10 @@ void vececm(thread_data_t* tdata)
 
         if (DO_STAGE2)
         {
-            if (tdata[0].s2fft != NULL)
+            if ((tdata[0].s2fft != NULL) || (tdata[0].s2eds != NULL))
             {
-                // FFT continuation (avxecm_stage2fft.c), one call per thread
+                // FFT or EDS continuation (avxecm_stage2fft.c / avxecm_stage2eds.c),
+                // one call per thread
                 gettimeofday(&startt, NULL);
                 for (i = 0; i < threads; i++)
                 {
@@ -2925,13 +2910,12 @@ void vececm(thread_data_t* tdata)
                 t_time = ytools_difftime(&startt, &stopt);
                 if (verbose > 1)
                 {
-                    printf("Stage 2 (FFT) took %1.4f seconds\n", t_time);
+                    printf("Stage 2 (%s) took %1.4f seconds\n",
+                        tdata[0].s2eds != NULL ? "EDS" : "FFT", t_time);
                 }
             }
             else
             {
-                UNUSED_VAR uint64_t last_p = ecm_primes[tdata[0].work->last_pid];
-
                 // parallel stage 2
                 gettimeofday(&startt, NULL);
 
@@ -2950,7 +2934,6 @@ void vececm(thread_data_t* tdata)
                         // found a factor while initializing stage 2
                         printf("received factor from stage 2 init\n");
                         //print_vechexbignum52(tdata[i].work->stg2acc, "stg2acc: ");
-                        last_p = STAGE2_MAX;
                     }
                 }
 
@@ -2972,34 +2955,22 @@ void vececm(thread_data_t* tdata)
                     // left off, without recomputing 2 * L Pa's and re-inverting.
                     // it is not a large, or even a medium expense on typical B1/B2's,
                     // but is still wasteful.
-                    if ((p >= rangemax) ||
+                    // (pair() takes the primes in [p, p + PRIME_RANGE) from
+                    // the list, so the list may start below p)
+                    if ((rangemin > p) || (p >= rangemax) ||
                         (rangemax < MIN(STAGE2_MAX, p + (uint64_t)PRIME_RANGE)))
                     {
                         rangemin = p;
                         rangemax = MIN(STAGE2_MAX + 1000, p + (uint64_t)PRIME_RANGE);
-
-                        soe_staticdata_t* sdata_in = soe_init(0, 1, 32768);
-                        if (ecm_primes != NULL) {
-                            free(ecm_primes);
-                        }
-                        sdata_in->VFLAG = verbose;
-                        ecm_primes = soe_wrapper(sdata_in, rangemin, rangemax, 0, &ecm_nump, 0, 0);
-                        ecm_minp = ecm_primes[0];
-                        ecm_maxp = ecm_primes[ecm_nump - 1];
-                        soe_finalize(sdata_in);
+                        vec_ecm_get_primes(&ecm_primes, &ecm_nump, &ecm_minp, &ecm_maxp,
+                            rangemin, rangemax, verbose);
 
                         for (i = 0; i < threads; i++)
                         {
-                            tdata[i].work->last_pid = 1;
                             tdata[i].primes = ecm_primes;
                             tdata[i].nump = ecm_nump;
                             tdata[i].minp = ecm_minp;
                             tdata[i].maxp = ecm_maxp;
-                        }
-
-                        if (verbose > 1)
-                        {
-                            printf("found %"PRIu64" primes in range [%"PRIu64" : %"PRIu64"]\n", ecm_nump, rangemin, rangemax);
                         }
                     }
 
@@ -3015,22 +2986,6 @@ void vececm(thread_data_t* tdata)
                         tdata[i].ecm_phase = 3;
                     }
                     tpool_go(tpool_data);
-
-                    //printf("\nlast amin: %u\n", tdata[0].work->amin);
-
-                    if (tdata[0].work->last_pid == ecm_nump)
-                    {
-                        // we ended at the last prime we cached.  Check if we
-                        // need to do more.  
-                        if (STAGE2_MAX == PRIME_RANGE)
-                            break;
-                        else
-                            last_p = ecm_maxp;
-                    }
-                    else
-                    {
-                        last_p = ecm_primes[tdata[0].work->last_pid];
-                    }
                 }
 
                 gettimeofday(&stopt, NULL);
@@ -3822,7 +3777,7 @@ void build_one_curve_param1(thread_data_t *tdata, mpz_t X, mpz_t Z,
 void vec_ecm_stage1(vec_monty_t *mdata, ecm_work *work, ecm_pt *P, 
     uint64_t b1, uint64_t*primes, uint64_t nump, int verbose)
 {
-	int i;
+	uint64_t i;
 	uint64_t q;
 
 #ifdef PARAM1
@@ -3868,22 +3823,29 @@ void vec_ecm_stage1(vec_monty_t *mdata, ecm_work *work, ecm_pt *P,
 
 #endif
 
-	// handle the only even case 
-    q = 2;
-	while (q < b1)
+	// stage 1 can come in batches of primes: P carries over from the
+	// previous batch, and only the first batch (from 2) has the even case
+	i = 0;
+	if (primes[0] == 2)
 	{
-		vecsubmod_ptr(P->X, P->Z, work->diff1, mdata);
-		vecaddmod_ptr(P->X, P->Z, work->sum1, mdata);
-		vec_duplicate(mdata, work, work->sum1, work->diff1, P);
+		// handle the only even case
+		q = 2;
+		while (q < b1)
+		{
+			vecsubmod_ptr(P->X, P->Z, work->diff1, mdata);
+			vecaddmod_ptr(P->X, P->Z, work->sum1, mdata);
+			vec_duplicate(mdata, work, work->sum1, work->diff1, P);
 
 #ifdef MPZ_VERIFY
-        mpz_elldup(mdata->gmp_t1, mdata->gmp_t2, gn, gnhat,
-            gsum, gdiff, gs, gtmp, gtmp2, mdata->NWORDS * 52);
+			mpz_elldup(mdata->gmp_t1, mdata->gmp_t2, gn, gnhat,
+				gsum, gdiff, gs, gtmp, gtmp2, mdata->NWORDS * 52);
 #endif
-		q *= 2;
+			q *= 2;
+		}
+		i = 1;
 	}
 
-	for (i = 1; (i < nump) && ((uint32_t)primes[i] < b1); i++)
+	for (; (i < nump) && (primes[i] < b1); i++)
 	{
 		uint64_t c = 1;
 	
@@ -3910,7 +3872,7 @@ void vec_ecm_stage1(vec_monty_t *mdata, ecm_work *work, ecm_pt *P,
     if (verbose > 1)
 	{
 		printf("\nStage 1 completed at prime %"PRIu64" with %u point-adds and %u point-doubles\n", 
-			primes[i-1], work->stg1Add, work->stg1Doub);
+			(i > 0) ? primes[i-1] : 0, work->stg1Add, work->stg1Doub);
 		fflush(stdout);
 	}
 

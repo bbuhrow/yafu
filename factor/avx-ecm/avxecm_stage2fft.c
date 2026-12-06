@@ -564,6 +564,31 @@ static int s2_auto_bs(int n, uint64_t B1, uint64_t B2, int threads, double cap, 
     return bbs;
 }
 
+// ---- shared with the EDS continuation (avxecm_stage2eds.c), which
+// chooses its automatic B2 by the same criterion ----
+
+// predicted stage 1 cost in template mulmods per unit of B1
+double avxecm_s2_c1(int edw_stage1)
+{
+    return edw_stage1 ? s2m.c1e : s2m.c1;
+}
+
+double avxecm_s2_target_digits(double B1)
+{
+    return s2_target_digits(B1);
+}
+
+// s2_prob without Brent-Suyama, for a factor of the given digits (the rho
+// table is built on the first call and kept; callers: the main thread)
+double avxecm_s2_prob(double digits, double B1, double B2)
+{
+    static double *r = NULL;
+    static int len = 0;
+    if (r == NULL)
+        r = s2_rho_table(&len);
+    return s2_prob(r, len, digits * log(10.0), B1, B2, 0, 0);
+}
+
 // The configuration avxecm_s2fft_setup builds, for a modulus of n words.
 // Order: resolve the polynomial option; automatic B2 (with the polynomial
 // when bs is AVXECM_BS_AUTO) or, for a fixed B2, the automatic polynomial;
@@ -827,6 +852,60 @@ avxecm_s2fft_t *avxecm_s2fft_setup(mpz_t N, uint64_t B1, uint64_t B2,
 uint64_t avxecm_s2fft_B2(avxecm_s2fft_t *s)
 {
     return s->B2;
+}
+
+// Curve-agnostic parameter choice for a plain (bs = 0) stage 2, shared with
+// the P+1/P-1 FFT stage 2 (avxppm1_stage2fft.c).  Mirrors the head of
+// avxecm_s2fft_setup, without building the vecpoly context or thread state.
+int avxecm_s2fft_choose(mpz_t N, uint64_t B1, uint64_t B2, int threads,
+    double mem_mb, int auto_b2, avxecm_s2fft_params_t *out)
+{
+    int n, bt = 0, bk = 1, bl = 0, bs = 0, ab2 = auto_b2;
+    uint32_t bsM = 0, j;
+    double bmem = 0, bctx = 0, aratio = 0, adig = 0;
+
+    if (out == NULL)
+        return 0;
+    memset(out, 0, sizeof(*out));
+    if (mpz_even_p(N))
+        return 0;
+    if (threads < 1) threads = 1;
+    n = (int)((mpz_sizeinbase(N, 2) + 3 + 51) / 52);
+    if (n < 2) n = 2;
+    if (!s2_choose(n, B1, &B2, threads, mem_mb, &ab2, &bs, 0,
+        &bsM, &bt, &bk, &bl, &bmem, &bctx, &aratio, &adig))
+        return 0;
+
+    out->n = n;
+    out->t = bt;
+    out->kstride = bk;
+    out->lean = bl;
+    out->D = s2_D[bt];
+    out->dF = 1u << bt;
+    out->chunk = out->dF < S2_CHUNK ? out->dF : S2_CHUNK;
+    out->B1 = B1;
+    out->mem = bmem;
+    out->ctxmem = bctx;
+
+    out->baby = (uint32_t *)malloc((size_t)out->dF * sizeof(uint32_t));
+    if (out->baby == NULL)
+        return 0;
+    out->nbaby = 0;
+    for (j = 1; j < out->D / 2; j++)
+        if (s2_gcd(j, out->D) == 1)
+            out->baby[out->nbaby++] = j;
+
+    out->blocks = s2_blocks(bt, B1, B2, &out->j0, &out->B2);
+    return 1;
+}
+
+void avxecm_s2fft_params_free(avxecm_s2fft_params_t *out)
+{
+    if (out != NULL && out->baby != NULL)
+    {
+        free(out->baby);
+        out->baby = NULL;
+    }
 }
 
 // frees one thread's work area, polynomials and tables
@@ -1749,6 +1828,9 @@ avxecm_s2fft_t *avxecm_s2fft_setup(mpz_t N, uint64_t B1, uint64_t B2,
 }
 uint64_t avxecm_s2fft_B2(avxecm_s2fft_t *s) { return 0; }
 void avxecm_s2fft_free(avxecm_s2fft_t *s) { }
+int avxecm_s2fft_choose(mpz_t N, uint64_t B1, uint64_t B2, int threads,
+    double mem_mb, int auto_b2, avxecm_s2fft_params_t *out) { return 0; }
+void avxecm_s2fft_params_free(avxecm_s2fft_params_t *out) { }
 int avxecm_s2fft_run(avxecm_s2fft_t *s, int tid, vec_monty_t *mdata, ecm_work *work,
     ecm_pt *P, int verbose)
 {

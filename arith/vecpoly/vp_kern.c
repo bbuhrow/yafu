@@ -684,6 +684,12 @@ void vpk_inv_r(const vp_ctx_t *ctx, uint64_t *v, uint32_t L, int i0, int i1)
 void vpk_from_ntt(const vp_ctx_t *ctx, uint64_t *a, const uint64_t *v,
     uint32_t L, uint32_t start, uint32_t count)
 {
+    vpk_from_ntt_s(ctx, a, v, L, L, start, count);
+}
+
+void vpk_from_ntt_s(const vp_ctx_t *ctx, uint64_t *a, const uint64_t *v,
+    uint32_t stride, uint32_t L, uint32_t start, uint32_t count)
+{
     int n = ctx->n, K = ctx->K, i, k, h, l = 0;
     uint32_t t;
     rns_vi col[VP_MAXW + 2];
@@ -711,12 +717,12 @@ void vpk_from_ntt(const vp_ctx_t *ctx, uint64_t *a, const uint64_t *v,
                 // y = x * scale in [0, p), an exact double (= its VP_OP form)
                 const double *ysd = (const double *)ys;
                 rns_vd pd = V_BCD((double)ctx->p[i]);
-                rns_vd y = D_ADDNEG(vpd_mulc(V_LDD(VP_RES(v, L, i, start + t) + o),
+                rns_vd y = D_ADDNEG(vpd_mulc(V_LDD(VP_RES(v, stride, i, start + t) + o),
                     V_BCD(ysd[2 * i]), V_BCD(ysd[2 * i + 1]), pd), pd);
                 sum = V_FMAD(y, V_BCD(ctx->pinvd[i]), sum);
                 yo = y;
 #else
-                rns_vi y = vp_shoup(V_LD(VP_RES(v, L, i, start + t) + o),
+                rns_vi y = vp_shoup(V_LD(VP_RES(v, stride, i, start + t) + o),
                     V_BC(ys[2 * i]), V_BC(ys[2 * i + 1]), V_BC(ctx->p[i]));
                 sum = V_FMAD(V_CVTD(y), V_BCD(ctx->pinvd[i]), sum);
                 yo = VP_OP(y);

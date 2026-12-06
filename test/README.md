@@ -30,6 +30,9 @@ test/
     test_ecm.c                microecm / tinyecm on known semiprimes
     test_ocl_ecm.c            OpenCL kernels gbl_ecm / gbl_ecm96 / gbl_pm196
                               (only built with WITH_OPENCL=1, see below)
+    test_vecfact.c            vecrho, vecppm1 and AVX-ECM stage 2 on constructed
+                              inputs, and their options via the yafu binary
+                              (needs the factoring archives: `make test-full`)
   layer3/                   (top-level `make test-full`, see below)
     test_siqs.c               SIQS on the 50/60/70-digit siqsbench composites
     test_snfs.c               SNFS form detection, algebraic/Aurifeuillian/power
@@ -105,6 +108,39 @@ make test-full
   depth. It also checks `-np` job files from factor() and snfs(), and an SNFS
   input where ECM with `-sigma 781956810 -threads 1` finds a factor and the
   job falls back to SIQS. Without a binary these tests print a note and pass.
+
+## Vectorized methods (layer2/test_vecfact.c, in test-full)
+
+```
+make test-full
+./yafu_test_full vecrho vecppm1 avxecm -v     # run from the yafu source root
+```
+
+Three modules, each input N = p * (10^40 + 121) with p built so the method
+must find it under some parameters and must not under others (how each p was
+constructed is in the file header):
+
+- **vecrho**: p where only x^2 + 5 finds p within 300 gcd blocks (at block 96).
+  The default lanes {3,2,1,4,5,6,7,8} must find it in lane 4 at block 96; lanes
+  without 5, and the serial rho (`use_vecrho = 0`, `-novecrho`), must not. A
+  scalar model of the Brent schedule also checks 40 random inputs lane by lane.
+- **vecppm1**: a p with p - 1 and p + 1 both 10^4-smooth (stage 1), and one that
+  needs stage 2 on both sides (486449 and 197599): checked with B2 = B1, GMP-ECM
+  stage 2 on 0/2/5 lanes, FFT stage 2 (`-vecppm1_fft 1`, `2`), `-avxecm_stg2mem`,
+  `-novecppm1`, and bad option values.
+- **avxecm**: p and sigma whose curve order is 10^4-smooth (stage 1) or needs
+  one prime in (10^4, 10^6] (stage 2), for the Edwards and Suyama families.
+  Checked: stage 1 (`-avxecm_curve 0/1/2`, the sigma to lane mapping), EDS,
+  FFT and pairing stage 2 (`-avxecm_eds`, `-avxecm_fft`, `-avxecm_stg2 0/1/2`),
+  `-avxecm_stg2mem` (B2 and memory with the automatic B2), `-avxecm_bs`, and
+  bad option values. The command-line tests read the found stage from the
+  `-v -v` output and the sigma, lane and B2 from factor.log.
+
+The in-process tests (tag `fast`) call vecrho_brent / brent_loop /
+pollard_loop / ecm_loop directly; the `cli` ones run the yafu binary as the
+SNFS tests do (`$YAFU_BIN`, else `./yafu(.exe)`), in `./yafu_test_vecfact.tmp/`.
+Tests the build or CPU cannot run (no AVX2/AVX-512; vecppm1 needs AVX-512)
+print a note and pass.
 
 ## OpenCL kernel tests
 
