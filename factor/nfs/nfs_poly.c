@@ -361,7 +361,7 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 	// if the user is calling factor() then we are in a better position to remove factors
 	// we find and continue down the best path.
 	// AVX-ECM also uses this to help determine if it is better to do special reductions when possible.
-	if (remove_binomial_power_factors(fobj, poly, fobj->VFLAG))
+	if (!poly->cyclo_form && remove_binomial_power_factors(fobj, poly, fobj->VFLAG))
 	{
 		// a sum/difference of powers split the input; check what is left
 		if (nfs_check_special_case(fobj) == 1)
@@ -373,7 +373,7 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		}
 	}
 
-	if ((poly->form_type != SNFS_DIRECT) && (poly->form_type != SNFS_XYYXF) &&
+	if (!poly->cyclo_form && (poly->form_type != SNFS_DIRECT) && (poly->form_type != SNFS_XYYXF) &&
 		(poly->coeff1 == 1) && (abs(poly->coeff2) == 1))
 	{
 		// see if there are algebraic factors we can remove from the input nfs_obj.gmp_n

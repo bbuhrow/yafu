@@ -86,7 +86,8 @@ make test-full
 
 `layer3/test_snfs.c` has two kinds of tests:
 
-- **In-process** (tag `fast`): one test per special form, mirroring what
+- **In-process** (tag `fast`): one test per special form, including targeted
+  cyclotomic Brent forms, mirroring what
   factor() does: `snfs_find_form()` on the full input, then
   `snfs_choose_poly()` on the input less primes < 10^5. Each checks the form
   type; that the factor list still multiplies to the input; the reduced input
