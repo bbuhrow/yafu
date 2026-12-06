@@ -353,6 +353,7 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		return 0;
 	}
 
+	xyyxf_to_cyclo_form(fobj, poly);
 	converted_xyyxf = xyyxf_to_hcunningham(poly);
 
 	// todo: move this and subsequent dealing with primitive factors out of here.  
