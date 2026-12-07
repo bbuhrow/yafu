@@ -63,7 +63,7 @@ SOFTWARE.
 #define CALC_VERBOSE 0
 
 // the number of functions defined
-#define NUM_FUNC 86
+#define NUM_FUNC 87
 
 // symbols in calc
 #define EOE 1
@@ -169,7 +169,7 @@ static char function_names[NUM_FUNC][11] = {
     "fermat", "nfs", "tune", "bpsw", "aprcl",
     "semiprimes", "fftmul", "tinyprp", "toom3", "special",
     "divisors", "expansion", "siqstune", "ecmtune", "bayestune",
-    "bayessim"};
+    "bayessim", "hsss"};
 
 // Declared arity per function.  This table is what the argument-collection
 // loop in calc() uses to place actual arguments:  with arity na and k
@@ -196,7 +196,7 @@ static int function_nargs[NUM_FUNC] = {
     3, 1, 0, 1, 1,
     2, 4, 0, 3, 1,
     1, 0, 0, 0, 1,
-    0};
+    0, 1};
 
 
 // =====================================================================
@@ -4281,6 +4281,20 @@ int feval(int funcnum, int nargs, meta_t *metadata)
 
         bayes_sim(fobj);
         mpz_set_ui(operands[0], 1);
+        break;
+
+    case 86:
+        // hsss - one argument: standalone Smooth Subsum Search (arXiv:2301.10529)
+        if (check_args(funcnum, nargs)) break;
+
+        // set up a new factorization of the provided input
+        new_factorization(fobj, operands[0]);
+
+        // customize for this method
+        mpz_set(fobj->qs_obj.gmp_n, operands[0]);
+        hittmeir_siqs(fobj);
+        mpz_set(operands[0], fobj->qs_obj.gmp_n);
+        print_factors(fobj);
         break;
 
 	default:

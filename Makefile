@@ -1026,6 +1026,7 @@ YAFU_SIQS_SRCS = \
     factor/qs/siqs_params.c \
     factor/qs/smallmpqs.c \
     factor/qs/SIQS.c \
+    factor/qs/hittmeir_siqs.c \
     factor/qs/med_sieve_32k.c \
     factor/qs/poly_roots_32k.c \
     factor/qs/cofactorize_siqs.c

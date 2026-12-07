@@ -27,6 +27,7 @@ code to the public domain.
 
 
 extern void SIQS(fact_obj_t* qsobj);
+extern void hittmeir_siqs(fact_obj_t* fobj);   /* standalone Smooth Subsum Search (arXiv:2301.10529) */
 extern void siqsbench(fact_obj_t* qsobj, info_t *comp_info, uint32_t digit_limit);
 
 // SIQS parameter tables: the competing parameter sets exported by
