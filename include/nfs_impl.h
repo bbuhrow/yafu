@@ -276,6 +276,13 @@ uint32_t mp_bits(mp_t* a);
 uint32_t factor_list_add(msieve_obj* obj, factor_list_t* list, mp_t* new_factor);
 
 //----------------------- SNFS FUNCTIONS -------------------------------------//
+int check_aurif(mpz_t N, mpz_t x, mpz_t y, int n, int sign, int verbose);
+int generate_aurif(mpz_t N, mpz_t x, mpz_t y, int n, int sign, int* degree,
+    mpz_t f[], mpz_t g[], double* difficulty, double* skewness, int* lm);
+int cyclo_phi(int n);
+int cyclo_eval_homogeneous(mpz_t result, int index, mpz_t a, mpz_t b);
+int cyclo_build_homogeneous_pair(mpz_t n, int index, mpz_t a,
+    mpz_t b, snfs_t* form);
 int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 int xyyxf_to_cyclo_form(fact_obj_t* fobj, snfs_t* form);
 void find_hcunn_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
@@ -307,6 +314,7 @@ void copy_mpz_polys_t(mpz_polys_t* src, mpz_polys_t* dest);
 void analyze_one_poly_xface(snfs_t* poly);
 int est_gnfs_size(nfs_job_t* job);
 int est_gnfs_size_via_poly(snfs_t* job);
+int tdiv_int(int x, int* factors, uint64_t* primes, uint64_t num_p);
 int tdiv_mpz(mpz_t x, int* factors, uint64_t *primes, uint64_t num_p);
 
 void mpz_polys_init(mpz_polys_t* poly);

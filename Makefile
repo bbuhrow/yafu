@@ -1081,6 +1081,11 @@ YAFU_NFS_SRCS = \
     factor/nfs/nfs_filemanip.c \
     factor/nfs/nfs_threading.c \
     factor/nfs/snfs.c \
+    factor/nfs/snfs_aurif.c \
+    factor/nfs/snfs_brent.c \
+    factor/nfs/snfs_xyyxf.c \
+    factor/nfs/snfs_fibluc.c \
+    factor/nfs/snfs_direct.c \
     factor/nfs/nfs.c
 
 ifdef BATCH_CUDA
