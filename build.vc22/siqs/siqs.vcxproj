@@ -157,6 +157,7 @@
     <ClCompile Include="..\..\factor\qs\new_poly.c" />
     <ClCompile Include="..\..\factor\qs\poly_roots_32k.c" />
     <ClCompile Include="..\..\factor\qs\SIQS.c" />
+    <ClCompile Include="..\..\factor\qs\hittmeir_siqs.c" />
     <ClCompile Include="..\..\factor\qs\siqs_aux.c" />
     <ClCompile Include="..\..\factor\qs\siqs_params.c" />
     <ClCompile Include="..\..\factor\qs\siqs_test.c" />
