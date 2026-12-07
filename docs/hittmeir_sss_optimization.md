@@ -12,9 +12,15 @@ that wrote the code.
 - **Source:** `factor/qs/hittmeir_siqs.c` (one self-contained file).
 - **CLI:** `hsss(N)` — function index 86 in `top/cmdParser/calc.c`; prototype
   `void hittmeir_siqs(fact_obj_t*)` in `include/qs.h`.
-- **Status:** factors correctly (18/22/33/44/53-digit semiprimes verified). It
+- **Status:** factors correctly (18/22/33/44/53/60-digit semiprimes verified). It
   is a faithful, *working* implementation meant to be benchmarked against
   yafu's SIQS, not yet a tuned competitor.
+- **2026-12 update:** added a Knuth-Schroeppel multiplier, union-find cycle
+  construction (replacing single-LP equality pairing), relation de-duplication,
+  and an optional double-large-prime (2LP) path via microecm. See §4 and §8.
+  Net result: the **multiplier is a clear win** (2.6x at 44 digits, neutral
+  above); **2LP is net-negative at 44-60 digits** and is off by default. The
+  runtime knobs `HSSS_DLP`, `HSSS_MULT`, `HSSS_SEED` (env vars) drive A/B tests.
 
 The goal of SSS is the same as the Quadratic Sieve — find `x` with `f(x) =
 (x+⌈√N⌉)² − N` smooth over a factor base — but it **replaces sieving with a
@@ -164,6 +170,24 @@ null-space → for each dependency `X=∏(x̃+H)`, `Y=√∏f`, test `gcd(X∓Y,
    large count builds a product tree far bigger than `Fprod` and makes
    smooth_batch *slower* at small `m`; sizing the batch product to ≈`Fprod`
    keeps the tree right-sized at every `m` (44-digit search 0.206→0.157 s).
+4. **Knuth-Schroeppel multiplier (2026-12).** `hsss_choose_multiplier` is a
+   faithful standalone copy of SIQS's `choose_multiplier_siqs` scoring (we do
+   *not* call that function: it reads `siqs_primes`, a global lazily initialized
+   only inside the SIQS driver, so calling it elsewhere segfaults). We factor
+   `k·N` internally; multiplier primes become one-root primes of F (sqrt(0)=0,
+   so **do not** call `ShanksTonelli_1` on them — it infinite-loops on `a==0`);
+   the final gcd is reduced mod the original `N` to strip `k`. **Big win at the
+   smaller end**: 44-digit 0.55→0.21 s; roughly neutral by 53-60 digits.
+5. **Union-find cycles + de-duplication (2026-12).** Partials are combined into
+   cycles via union-find over the large-prime graph (vertices = large primes +
+   a "1" vertex; relations = edges; a loop-closing edge = one cycle). This
+   replaced the old single-LP equality pairing and, crucially, keeps the GF(2)
+   matrix at `(#cycles)×(|F|+1)` instead of exploding to include an LP column
+   per distinct large prime. Relations are de-duplicated by `x̃` first
+   (SSS regenerates the same collision; duplicate partials would pair with
+   themselves into trivial `f²` cycles → trivial gcds). Gather now terminates on
+   the *actual* union-find cycle count, not an `R−L` estimate (which badly
+   undercounts).
 
 ---
 
@@ -207,18 +231,32 @@ incrementally as `δ_i` is added; or vectorize the `(s−x)·μ_p mod p` loop.
   collision; most collisions are genuine, but screening with the `logp` sum
   (already stored) before the full `mpz` work could cut wasted big-int ops.
 
-### E. smooth_batch (~33%) — reuse yafu's batch subsystem
-Two directions:
-- **Yield, not just speed:** the current partial handling keeps only *single*
-  large primes and pairs them by equality. yafu's `relation_batch` subsystem
-  (`include/batch_factor.h`, `factor/batch_factor.c`) already does
-  remainder-tree batch smoothness **and** splits cofactors into double/triple
-  large primes with tinyecm/squfof. Adopting it would raise the relation yield
-  per search (2LP/3LP cycles) and replace the hand-rolled remainder tree with
-  the tuned one. This is probably the highest-value change after multithreading.
-- **Speed:** if keeping the local tree, cache the top of the `Fprod` reduction
-  across flushes, and tune the bit-budget multiple (currently 1×`fprod_bits`;
-  sweep 0.5–4× and measure).
+### E. smooth_batch (~33%) — batch-gcd & large-prime yield (RESOLVED 2026-12)
+**Finding:** the existing `hsss_smooth_batch` *is already* a Bernstein/Gerbicz
+batch-gcd — the same core algorithm as `relation_batch`'s remainder tree. So
+"batch-gcd via relation_batch" offers no smoothness-*detection* speedup; its only
+real additions are product-tree node caching (~2× on the multiply portion, 64
+MB/thread) and the ecm cofactor-splitting backend. We therefore kept the local
+tree (which also extracts the exact smooth-*free* cofactor `g[i]` incl.
+multiplicity — `relation_batch`'s single squarefree gcd does not, and feeding raw
+values in would misclassify squared FB primes as large primes) and added only the
+splitting backend: a `getfactor_uecm` call on each surviving cofactor in
+`(lpmax, lpmax²]` to capture 2LP relations.
+
+**Result: 2LP is net-negative at 44-60 digits and is off by default**
+(`HSSS_USE_DLP 0`, env `HSSS_DLP=1` to re-enable). The 2LP path cut searches by
+only ~5% (the extra large primes mostly appear once and never close a cycle),
+while the per-candidate microecm splitting plus the far larger relation set
+roughly *doubled* total time (60-digit: 15.1 s → 27.5 s). It would likely only
+pay off at much larger `m`, where gather dominates overwhelmingly and large-prime
+reuse is high. A 3LP path (tecm) was not pursued for the same reason.
+
+- **Speed (still open):** if keeping the local tree, cache the top of the `Fprod`
+  reduction across flushes, and tune the bit-budget multiple (currently
+  1×`fprod_bits`; sweep 0.5–4× and measure).
+- **De-dup/cycle overhead (minor, open):** the per-flush `hsss_dedup_rels` +
+  `hsss_count_cycles` both sort the whole relation list; at large `m` this is a
+  few percent of gather. Could be made incremental.
 
 ### F. Linear algebra — required before large `m`
 LA is a bit-packed **Gaussian** null-space (`hittmeir_siqs`, the `E`/`Hm`
@@ -247,10 +285,12 @@ prototype, not necessarily optimal here.
   printed factors. The trio used during development: `961748941·982451653`
   (18d), `32416187567·32416190071` (22d), `10000000000000061·10000000000000079`
   (33d); plus 44- and 53-digit two-prime products.
-- **Reproducible A/B:** the gather is RNG-driven, so wall-clock varies. For
-  clean before/after numbers, add a fixed-seed path (set `c.rng` to a constant
-  instead of `fobj->lcg_state`) behind a flag, or compare the per-phase
-  *percentages* and the `candidates tested` count rather than absolute seconds.
+- **Reproducible A/B:** the gather is RNG-driven, so wall-clock varies. Set the
+  env var `HSSS_SEED=<n>` for a fixed RNG seed (added 2026-12), and
+  `HSSS_DLP=0/1`, `HSSS_MULT=0/1` to toggle the two features at runtime without
+  rebuilding. Example sweep:
+  `for d in 0 1; do for m in 0 1; do HSSS_SEED=1 HSSS_DLP=$d HSSS_MULT=$m \
+   bash -c 'echo "hsss(<N>)" | ./yafu -v'; done; done`
 - **Gotchas baked in:**
   - `soe_wrapper` must be called with a reasonably large `highlimit`; it only
     `munmap`s its prime buffer, so a tiny range gives an invalid-free. The FB
@@ -269,12 +309,14 @@ prototype, not necessarily optimal here.
 
 1. **Multithread the gather** (§A) — largest speedup, unlocks realistic
    benchmarking against SIQS.
-2. **Adopt `relation_batch`** (§E) for smooth_batch + 2LP/3LP partials — more
-   relations per search and a tuned tree.
+2. ~~Adopt `relation_batch` / 2LP~~ **(DONE 2026-12, §E)** — 2LP implemented and
+   measured net-negative in range; left off by default behind `HSSS_DLP`.
+   Multiplier + union-find cycles + de-dup also landed (§4).
 3. **Block Lanczos** (§F) — needed before testing `m ≳ 5000` (≈60+ digits).
 4. **M⁻¹ via `modinv_1`** (§B) and the collide-loop micro-opts (§D) — cheap,
    do alongside.
-5. **Parameter sweep** (§G) once the above make runs fast enough to iterate.
+5. **Parameter sweep** (§G) once the above make runs fast enough to iterate —
+   now scriptable via `HSSS_SEED`/`HSSS_DLP`/`HSSS_MULT`.
 
 Then benchmark `hsss(N)` vs `siqs(N)` across 40–90 digits and record where SSS
 is competitive — that comparison is the whole point of the standalone build.

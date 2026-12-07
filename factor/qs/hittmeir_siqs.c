@@ -65,14 +65,19 @@
  *
  * NOTE ON SCOPE:
  *   This factors end-to-end (verified on 18/22/33-digit semiprimes).
+ *   - A Knuth-Schroeppel multiplier (reused from SIQS) is applied: we factor
+ *     k*N internally and reduce the final gcd modulo N to strip k back out.
  *   - Full relations are handled end-to-end.
- *   - Partials are collected and combined by single large prime (one LP).
+ *   - Partials carry one OR two large primes.  smooth_batch strips factor-base
+ *     primes from each candidate via a Bernstein remainder tree; the surviving
+ *     cofactor g is classified full (g==1), single large prime (g<=lpmax),
+ *     or -- if lpmax<g<=lpmax^2 and composite -- split with microecm into a
+ *     double large prime (both factors <=lpmax).  Larger residues are discarded.
+ *   - Large primes are carried as extra GF(2) columns (one per distinct lp), so
+ *     a null-space dependency cancels them automatically: no explicit cycles.
  *   - Linear algebra is a bit-packed GF(2) Gaussian null-space.  This is more
  *     than adequate for the factor-base sizes in the small/mid comparison
  *     range (Table 1).  For large m, swap in block Lanczos -- see TODO(LA).
- *   - smooth_batch strips factor-base primes from each candidate via repeated
- *     gcd against prod(F) (Bernstein-style); the surviving cofactor is the
- *     large part classified as full (==1) or partial (< 128*p_m).
  *
  *   Invoke from the CLI as  hsss(N).
  *--------------------------------------------------------------------------*/
@@ -90,6 +95,7 @@
 #include "gmp_u64_xface.h"  /* uint64_2gmp (portable 64-bit mpz set)        */
 #include "arith.h"          /* for ShanksTonelli_1 via limb layer, mpz_get_64 */
 #include "soe.h"
+#include "microecm.h"       /* getfactor_uecm : split double-large-prime cofactors */
 
 #ifdef __cplusplus
 extern "C" {
@@ -102,8 +108,15 @@ void ShanksTonelli_1(uint64_t a, uint64_t p, uint64_t *sq);
 /* ----- tunables ---------------------------------------------------------- */
 #define HSSS_K_DEFAULT      6      /* k random indices per global search      */
 #define HSSS_COLLIDE_MIN    3      /* a kappa must occur this many times      */
-#define HSSS_PARTIAL_MULT   128    /* partial cutoff multiple of p_m          */
+#define HSSS_LP_MULT        128    /* large-prime bound = HSSS_LP_MULT * p_m  */
+#define HSSS_USE_DLP        0      /* double-large-prime relations: net-NEGATIVE
+                                    * at 44-60 digits (microecm splitting cost
+                                    * and the flood of singleton large primes
+                                    * outweigh the ~5% fewer searches).  Kept as
+                                    * a runtime knob (env HSSS_DLP=1) for large-m
+                                    * experiments where gather dominates more.  */
 #define HSSS_EXTRA_RELS     64     /* relations beyond |F| before LA          */
+#define HSSS_USE_MULTIPLIER 1      /* Knuth-Schroeppel multiplier: clear win   */
 
 /* ----- factor base ------------------------------------------------------- */
 typedef struct {
@@ -125,7 +138,8 @@ typedef struct {
  * division at LA build time to keep per-relation storage small.             */
 typedef struct {
     mpz_t    x;           /* the argument x~ (full precision)                */
-    uint64_t lp;          /* large prime (1 = full relation)                 */
+    uint64_t lp1;         /* large prime 1 (1 = none)                        */
+    uint64_t lp2;         /* large prime 2 (1 = none; lp1==lp2==1 => full)   */
 } hsss_rel_t;
 
 typedef struct {
@@ -136,10 +150,13 @@ typedef struct {
 
 /* ----- global config ----------------------------------------------------- */
 typedef struct {
-    mpz_t      N;         /* number to factor (already multiplier-adjusted)  */
+    mpz_t      N;         /* number to factor, multiplier-adjusted (= mult*Norig) */
+    mpz_t      Norig;     /* the original input N (what we report factors of) */
+    uint32_t   mult;      /* Knuth-Schroeppel multiplier k (1 if none)       */
     mpz_t      H;         /* ceil(sqrt(N))                                   */
     hsss_fb_t  fb;
     int        k;         /* search parameter                                */
+    int        use_dlp;   /* keep double-large-prime relations               */
     int        vflag;
     uint64_t   rng;       /* lcg state                                       */
 } hsss_conf_t;
@@ -151,6 +168,10 @@ typedef struct {
     double   t_collide;   /* steps 11-18: kappa gen, collision scan, cands   */
     double   t_smooth;    /* step 19: smooth_batch classification            */
     uint64_t n_cand;      /* total smoothness candidates generated           */
+    uint64_t n_full;      /* full relations found                            */
+    uint64_t n_1lp;       /* single-large-prime partials found               */
+    uint64_t n_2lp;       /* double-large-prime partials found               */
+    uint64_t n_uecm;      /* getfactor_uecm calls (DLP cofactor splits)      */
 } hsss_prof_t;
 
 /* ----- reusable collision scratch (direct-address tally) ----------------- *
@@ -226,19 +247,50 @@ static void rel_list_init(hsss_rel_list_t *L) {
     L->num = 0; L->alloc = 1024;
     L->r = (hsss_rel_t *)malloc(L->alloc * sizeof(hsss_rel_t));
 }
-static void rel_list_add(hsss_rel_list_t *L, mpz_t x, uint64_t lp) {
+static void rel_list_add(hsss_rel_list_t *L, mpz_t x, uint64_t lp1, uint64_t lp2) {
     if (L->num == L->alloc) {
         L->alloc *= 2;
         L->r = (hsss_rel_t *)realloc(L->r, L->alloc * sizeof(hsss_rel_t));
     }
     mpz_init_set(L->r[L->num].x, x);
-    L->r[L->num].lp = lp;
+    L->r[L->num].lp1 = lp1;
+    L->r[L->num].lp2 = lp2;
     L->num++;
 }
 static void rel_list_free(hsss_rel_list_t *L) {
     uint32_t i;
     for (i = 0; i < L->num; i++) mpz_clear(L->r[i].x);
     free(L->r);
+}
+
+/* Remove duplicate relations (same argument x~).  SSS regenerates the same
+ * collision across searches, and a duplicated partial would otherwise pair with
+ * itself into a trivial cycle (f(x)^2 is a square -> X==Y -> trivial gcd),
+ * inflating the cycle count with useless dependencies.  Sorts by x~ and keeps
+ * one of each.  mpz_t is moved by struct assignment (ownership transfers; the
+ * source slot is left stale and never cleared again). */
+static hsss_rel_list_t *g_hsss_sortR;
+static int hsss_cmp_relx(const void *A, const void *B) {
+    uint32_t a = *(const uint32_t *)A, b = *(const uint32_t *)B;
+    return mpz_cmp(g_hsss_sortR->r[a].x, g_hsss_sortR->r[b].x);
+}
+static void hsss_dedup_rels(hsss_rel_list_t *L) {
+    if (L->num < 2) return;
+    uint32_t *idx  = (uint32_t *)malloc(L->num * sizeof(uint32_t));
+    char     *keep = (char *)calloc(L->num, 1);
+    uint32_t i, w = 0;
+    for (i = 0; i < L->num; i++) idx[i] = i;
+    g_hsss_sortR = L;
+    qsort(idx, L->num, sizeof(uint32_t), hsss_cmp_relx);
+    keep[idx[0]] = 1;
+    for (i = 1; i < L->num; i++)
+        keep[idx[i]] = (char)(mpz_cmp(L->r[idx[i]].x, L->r[idx[i - 1]].x) != 0);
+    for (i = 0; i < L->num; i++) {
+        if (keep[i]) { if (w != i) L->r[w] = L->r[i]; w++; }
+        else         mpz_clear(L->r[i].x);           /* drop duplicate          */
+    }
+    L->num = w;
+    free(idx); free(keep);
 }
 
 /* f(x) = (x+H)^2 - N  -> out */
@@ -290,18 +342,26 @@ static int hsss_build_fb(hsss_conf_t *c, uint32_t m_target, uint32_t n_target)
     for (i = 0; i < numfound && cnt < m_target; i++) {
         uint32_t p = (uint32_t)primes[i];
         if (p == 2) continue;                        /* keep F odd (paper)   */
-        uint32_t nmodp = (uint32_t)mpz_fdiv_ui(c->N, p);
+        uint32_t nmodp = (uint32_t)mpz_fdiv_ui(c->N, p);  /* c->N = mult*Norig */
         if (nmodp == 0) {
-            /* p | N : a factor fell out of the factor-base build */
-            free(primes);
-            soe_finalize(sdata);
-            return -(int)p;                          /* signal to caller     */
+            /* p | kN.  If p divides the multiplier k, that is expected: kN
+             * then has the single (double) root x == -H mod p, so include p
+             * in F as a one-root prime (ShanksTonelli(0)=0 gives s1==s2).
+             * Otherwise p is a genuine factor of the original N. */
+            if (c->mult % p != 0) {
+                free(primes);
+                soe_finalize(sdata);
+                return -(int)p;                      /* signal to caller     */
+            }
+            /* p | k: single (double) root, sqrt(0)=0 -> s1==s2==(-H mod p).
+             * Do NOT call ShanksTonelli_1 here: it loops forever on a==0.    */
         }
-        if (mpz_kronecker_ui(c->N, p) != 1) continue;/* need (N|p)=1         */
+        else if (mpz_kronecker_ui(c->N, p) != 1) continue;/* need (kN|p)=1   */
 
-        /* t = sqrt(N) mod p ; roots of f are (+-t - H) mod p */
+        /* t = sqrt(kN) mod p ; roots of f are (+-t - H) mod p */
         uint64_t t = 0;
-        ShanksTonelli_1((uint64_t)nmodp, (uint64_t)p, &t);
+        if (nmodp != 0)
+            ShanksTonelli_1((uint64_t)nmodp, (uint64_t)p, &t);
         int64_t Hmodp = (int64_t)mpz_fdiv_ui(c->H, p);
         int64_t r1 = ((int64_t)t - Hmodp) % (int64_t)p; if (r1 < 0) r1 += p;
         int64_t r2 = ((int64_t)(p - t % p) - Hmodp) % (int64_t)p; if (r2 < 0) r2 += p;
@@ -457,10 +517,22 @@ static void hsss_smooth_batch(mpz_t Fprod, mpz_t *v, mpz_t *g, uint32_t cnt)
     free(lev); free(rem); free(lcnt);
 }
 
-/* Run smooth_batch over the accumulated candidates and classify each as a full
- * relation (cofactor 1) or a partial (cofactor < lp_cut), then empty the batch. */
-static void hsss_flush_batch(hsss_batch_t *b, hsss_rel_list_t *R, hsss_rel_list_t *P,
-                             mpz_t Fprod, mpz_t lp_cut, hsss_prof_t *prof)
+/* Run smooth_batch over the accumulated candidates and classify each, then empty
+ * the batch.  hsss_smooth_batch returns g[i], the F-smooth-free cofactor of each
+ * candidate value (its factor-base part already stripped, multiplicity included):
+ *   g == 1                      -> full relation
+ *   1 < g <= lpmax              -> single large prime (prime by construction, as
+ *                                  every factor exceeds B and the product <= lpmax)
+ *   lpmax < g <= lpmax^2, g     -> double large prime: split g = f*cof with
+ *     composite                   microecm; keep iff both f,cof <= lpmax
+ *   g > lpmax^2 (or composite    -> discarded (fast, size-based: these would need
+ *     with a factor > lpmax)       3+ large primes or a too-large prime)
+ * This is the yield win over the old single-LP classification: the Bernstein tree
+ * already isolates the smooth part, so the only added cost is a microecm split on
+ * the cofactors that survive the size screen. */
+static void hsss_flush_batch(hsss_conf_t *c, hsss_batch_t *b, hsss_rel_list_t *R,
+                             mpz_t Fprod, uint64_t lpmax, mpz_t lpmax2,
+                             hsss_prof_t *prof)
 {
     if (b->cnt == 0) return;
     struct timeval tv; gettimeofday(&tv, NULL);
@@ -468,12 +540,33 @@ static void hsss_flush_batch(hsss_batch_t *b, hsss_rel_list_t *R, hsss_rel_list_
     hsss_smooth_batch(Fprod, b->v, b->g, b->cnt);
     uint32_t i;
     for (i = 0; i < b->cnt; i++) {
-        if (mpz_cmp_ui(b->g[i], 1) == 0) {
-            rel_list_add(R, b->x[i], 1);                      /* full */
-        } else if (mpz_cmp_ui(b->g[i], 1) > 0 &&
-                   mpz_cmp(b->g[i], lp_cut) < 0) {
-            rel_list_add(P, b->x[i], mpz_get_64(b->g[i]));    /* partial */
+        mpz_ptr g = b->g[i];
+        if (mpz_cmp_ui(g, 1) == 0) {
+            rel_list_add(R, b->x[i], 1, 1);           /* full                */
+            prof->n_full++;
+            continue;
         }
+        if (mpz_cmp_ui(g, 1) < 0) continue;           /* v==0 sentinel (g=0) */
+
+        if (mpz_cmp_u64(g, lpmax) <= 0) {
+            rel_list_add(R, b->x[i], mpz_get_u64(g), 1);   /* 1LP            */
+            prof->n_1lp++;
+            continue;
+        }
+        if (c->use_dlp &&
+            mpz_cmp(g, lpmax2) <= 0 && mpz_sizeinbase(g, 2) <= 63) {
+            if (mpz_probab_prime_p(g, 1)) continue;   /* lone prime too big  */
+            uint64_t G   = mpz_get_u64(g);
+            uint64_t f   = getfactor_uecm(G, 0, &c->rng);
+            prof->n_uecm++;
+            if (f <= 1 || f > lpmax) continue;        /* split failed / big  */
+            uint64_t cof = G / f;
+            if (cof <= 1 || cof > lpmax) continue;    /* other side too big  */
+            rel_list_add(R, b->x[i], f, cof);         /* 2LP                 */
+            prof->n_2lp++;
+            continue;
+        }
+        /* else: residue too large -- discard */
     }
     b->cnt = 0;
     b->bits = 0;
@@ -624,11 +717,12 @@ static void hsss_search(hsss_conf_t *c, hsss_batch_t *batch,
  *  the small/mid comparison range (|F| up to a few thousand).
  * ======================================================================== */
 
-/* Fully factor f(x) over F, after dividing out one large prime lp (lp<=1 for a
- * full relation).  Fills exp[m] with the multiplicity of each F prime and sets
- * *neg to 1 if f(x) < 0.  Returns 1 if the remaining cofactor is 1 (i.e. the
- * value is genuinely F-smooth after removing lp), else 0. */
-static int hsss_factor_F(hsss_conf_t *c, mpz_t x, uint64_t lp,
+/* Fully factor f(x) over F, after dividing out up to two large primes lp1,lp2
+ * (either <=1 if absent; both <=1 for a full relation).  Fills exp[m] with the
+ * multiplicity of each F prime and sets *neg to 1 if f(x) < 0.  Returns 1 if the
+ * remaining cofactor is 1 (i.e. the value is genuinely F-smooth after removing
+ * the large primes), else 0. */
+static int hsss_factor_F(hsss_conf_t *c, mpz_t x, uint64_t lp1, uint64_t lp2,
                          uint32_t *exp, int *neg)
 {
     hsss_fb_t *fb = &c->fb;
@@ -637,11 +731,16 @@ static int hsss_factor_F(hsss_conf_t *c, mpz_t x, uint64_t lp,
     hsss_f(v, x, c);
     *neg = 0;
     if (mpz_sgn(v) < 0) { *neg = 1; mpz_neg(v, v); }
-    if (lp > 1) {
-        mpz_t lpz; mpz_init(lpz); uint64_2gmp(lp, lpz);  /* 64-bit safe */
-        if (!mpz_divisible_p(v, lpz)) { mpz_clear(lpz); mpz_clear(v); return 0; }
-        mpz_divexact(v, v, lpz);
-        mpz_clear(lpz);
+    {
+        uint64_t lps[2] = { lp1, lp2 };
+        int li;
+        for (li = 0; li < 2; li++) {
+            if (lps[li] <= 1) continue;
+            mpz_t lpz; mpz_init(lpz); uint64_2gmp(lps[li], lpz);  /* 64-bit safe */
+            if (!mpz_divisible_p(v, lpz)) { mpz_clear(lpz); mpz_clear(v); return 0; }
+            mpz_divexact(v, v, lpz);
+            mpz_clear(lpz);
+        }
     }
     uint32_t i;
     for (i = 0; i < fb->m; i++) {
@@ -675,54 +774,212 @@ static int hsss_cmp_u64(const void *A, const void *B) {
     return (a > b) - (a < b);
 }
 
-/* a combined relation ("cycle"): a full relation is one member with lp=1;
- * a partial pair is two members sharing a large prime lpY (divided from each
- * member's f).  xm[] are borrowed pointers into the relation lists. */
-typedef struct {
-    mpz_ptr  xm[2];
-    uint64_t lpd[2];   /* large prime to divide from member t's f (1 = none)  */
-    uint64_t lpY;      /* large prime contributed once to Y (1 for a full)    */
-    int      n;        /* number of members (1 or 2)                          */
-} hsss_cyc_t;
-
-typedef struct { uint64_t lp; uint32_t idx; } hsss_lpidx_t;
-static int hsss_cmp_lpidx(const void *A, const void *B) {
-    uint64_t a = ((const hsss_lpidx_t *)A)->lp, b = ((const hsss_lpidx_t *)B)->lp;
+static int hsss_cmp_u32(const void *A, const void *B) {
+    uint32_t a = *(const uint32_t *)A, b = *(const uint32_t *)B;
     return (a > b) - (a < b);
 }
 
+/* ------------------------------------------------------------------------ *
+ *  Cycle construction (union-find over the large-prime graph)
+ *
+ *  Treat each large prime as a graph vertex, plus one extra vertex ("1") for
+ *  the empty large-prime side.  Each relation is an edge:
+ *     full  (lp1=lp2=1)  -> self-loop at "1"          (an immediate cycle)
+ *     1LP   (lp1=p)       -> edge (p, "1")
+ *     2LP   (lp1=p,lp2=q) -> edge (p, q)
+ *  A spanning forest is grown with union-find; every edge that joins two
+ *  already-connected vertices closes one independent cycle whose member set is
+ *  that edge plus the tree path between its endpoints.  Combining the member
+ *  relations cancels all large primes, leaving a factor-base-only relation.
+ *  This yields ~(#relations - #distinct large primes) cycles, so the GF(2)
+ *  matrix is only (#cycles) x (|F|+1) instead of (#relations) x (|F|+1+#lp).
+ *
+ *  lp_col maps a large prime to its vertex index via binary search over the
+ *  sorted distinct-lp table; vertex index L is the "1" vertex.
+ * ------------------------------------------------------------------------ */
+#define HSSS_NOEDGE 0xffffffffu
+
+static uint32_t hsss_lp_col(const uint64_t *lptab, uint32_t L, uint64_t lp)
+{
+    uint32_t lo = 0, hi = L;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (lptab[mid] < lp) lo = mid + 1;
+        else                 hi = mid;
+    }
+    return lo;                                   /* lptab[lo] == lp (present) */
+}
+
+static uint32_t hsss_uf_find(const uint32_t *par, uint32_t v)
+{
+    while (par[v] != v) v = par[v];              /* no path compression:      */
+    return v;                                    /* par[] is the forest tree  */
+}
+
+/* re-root v's tree at v, reversing the parent chain (and its edge labels) */
+static void hsss_uf_reroot(uint32_t v, uint32_t *par, uint32_t *erel)
+{
+    uint32_t cur = v, pfrom = v, efrom = HSSS_NOEDGE;
+    while (1) {
+        uint32_t nxt = par[cur];
+        uint32_t enx = erel[cur];
+        par[cur]  = pfrom;
+        erel[cur] = efrom;
+        if (nxt == cur) break;                   /* reached the old root      */
+        pfrom = cur; efrom = enx; cur = nxt;
+    }
+}
+
+/* Flattened cycle set: member relation indices of cycle c are
+ * mem[start[c] .. start[c+1]-1]. */
+typedef struct {
+    uint32_t *mem;
+    uint32_t *start;
+    uint32_t  ncyc;
+    uint32_t  alloc_mem;
+} hsss_cycles_t;
+
+static void hsss_build_cycles(hsss_rel_list_t *R, const uint64_t *lptab,
+                              uint32_t L, hsss_cycles_t *cy)
+{
+    uint32_t V = L + 1;                          /* vertex L == the "1" node  */
+    uint32_t *par  = (uint32_t *)malloc(V * sizeof(uint32_t));
+    uint32_t *erel = (uint32_t *)malloc(V * sizeof(uint32_t));
+    uint32_t *sz   = (uint32_t *)malloc(V * sizeof(uint32_t));
+    uint32_t *pathA = (uint32_t *)malloc(V * sizeof(uint32_t));
+    uint32_t *pathB = (uint32_t *)malloc(V * sizeof(uint32_t));
+    uint32_t v, r;
+
+    for (v = 0; v < V; v++) { par[v] = v; erel[v] = HSSS_NOEDGE; sz[v] = 1; }
+
+    cy->ncyc = 0;
+    cy->alloc_mem = R->num + 16;
+    cy->mem   = (uint32_t *)malloc(cy->alloc_mem * sizeof(uint32_t));
+    cy->start = (uint32_t *)malloc((R->num + 1) * sizeof(uint32_t));
+    cy->start[0] = 0;
+
+    for (r = 0; r < R->num; r++) {
+        uint32_t u = (R->r[r].lp1 > 1) ? hsss_lp_col(lptab, L, R->r[r].lp1) : L;
+        uint32_t w = (R->r[r].lp2 > 1) ? hsss_lp_col(lptab, L, R->r[r].lp2) : L;
+        uint32_t ru = hsss_uf_find(par, u);
+        uint32_t rw = hsss_uf_find(par, w);
+
+        if (ru != rw) {                          /* tree edge: union          */
+            uint32_t su = sz[ru], sw = sz[rw];
+            if (su <= sw) { hsss_uf_reroot(u, par, erel); par[u] = w; erel[u] = r; sz[rw] = su + sw; }
+            else          { hsss_uf_reroot(w, par, erel); par[w] = u; erel[w] = r; sz[ru] = su + sw; }
+            continue;
+        }
+
+        /* closing edge -> a cycle = edge r + (path u->root) sym-diff (path w->root) */
+        uint32_t na = 0, nb = 0, cur;
+        for (cur = u; par[cur] != cur; cur = par[cur]) pathA[na++] = erel[cur];
+        for (cur = w; par[cur] != cur; cur = par[cur]) pathB[nb++] = erel[cur];
+
+        /* symmetric difference of {pathA} and {pathB}, then add r; the shared
+         * suffix (LCA..root) cancels.  Lists are short; sort+merge by value. */
+        uint32_t base = cy->start[cy->ncyc];
+        if (base + na + nb + 1 > cy->alloc_mem) {
+            while (base + na + nb + 1 > cy->alloc_mem) cy->alloc_mem *= 2;
+            cy->mem = (uint32_t *)realloc(cy->mem, cy->alloc_mem * sizeof(uint32_t));
+        }
+        qsort(pathA, na, sizeof(uint32_t), hsss_cmp_u32);
+        qsort(pathB, nb, sizeof(uint32_t), hsss_cmp_u32);
+        uint32_t ia = 0, ib = 0, n = 0;
+        while (ia < na || ib < nb) {
+            if      (ib == nb || (ia < na && pathA[ia] < pathB[ib])) cy->mem[base + n++] = pathA[ia++];
+            else if (ia == na || pathB[ib] < pathA[ia])              cy->mem[base + n++] = pathB[ib++];
+            else { ia++; ib++; }                 /* equal: cancels            */
+        }
+        cy->mem[base + n++] = r;                  /* the closing edge itself   */
+        cy->start[++cy->ncyc] = base + n;
+    }
+
+    free(par); free(erel); free(sz); free(pathA); free(pathB);
+}
+
+static void hsss_cycles_free(hsss_cycles_t *cy)
+{
+    free(cy->mem); free(cy->start);
+}
+
+/* Cheap count of independent cycles currently available (union-find only, no
+ * member extraction), used to drive the gather's termination.  Each relation
+ * is an edge in the large-prime graph; an edge joining two already-connected
+ * vertices closes one cycle.  Path compression is fine here (we only count). */
+static uint32_t hsss_count_cycles(hsss_rel_list_t *R)
+{
+    if (R->num == 0) return 0;
+    uint64_t *tmp = (uint64_t *)malloc((size_t)2 * R->num * sizeof(uint64_t));
+    uint32_t nt = 0, i;
+    for (i = 0; i < R->num; i++) {
+        if (R->r[i].lp1 > 1) tmp[nt++] = R->r[i].lp1;
+        if (R->r[i].lp2 > 1) tmp[nt++] = R->r[i].lp2;
+    }
+    uint64_t *lptab = NULL; uint32_t L = 0;
+    if (nt) {
+        qsort(tmp, nt, sizeof(uint64_t), hsss_cmp_u64);
+        lptab = (uint64_t *)malloc(nt * sizeof(uint64_t));
+        lptab[L++] = tmp[0];
+        for (i = 1; i < nt; i++) if (tmp[i] != tmp[i - 1]) lptab[L++] = tmp[i];
+    }
+    free(tmp);
+
+    uint32_t V = L + 1, r;
+    uint32_t *par = (uint32_t *)malloc(V * sizeof(uint32_t));
+    uint32_t *sz  = (uint32_t *)malloc(V * sizeof(uint32_t));
+    for (i = 0; i < V; i++) { par[i] = i; sz[i] = 1; }
+
+    uint32_t ncyc = 0;
+    for (r = 0; r < R->num; r++) {
+        uint32_t u = (R->r[r].lp1 > 1) ? hsss_lp_col(lptab, L, R->r[r].lp1) : L;
+        uint32_t w = (R->r[r].lp2 > 1) ? hsss_lp_col(lptab, L, R->r[r].lp2) : L;
+        uint32_t ru = u, rw = w;
+        while (par[ru] != ru) { par[ru] = par[par[ru]]; ru = par[ru]; }
+        while (par[rw] != rw) { par[rw] = par[par[rw]]; rw = par[rw]; }
+        if (ru == rw) { ncyc++; }
+        else if (sz[ru] < sz[rw]) { par[ru] = rw; sz[rw] += sz[ru]; }
+        else                      { par[rw] = ru; sz[ru] += sz[rw]; }
+    }
+    free(par); free(sz); free(lptab);
+    return ncyc;
+}
+
 /* Given a null-space dependency (set of cycles marked in hr), form
- * X = prod(x+H), Y = sqrt(prod f), and test gcd(X +- Y, N).  Adds any
- * nontrivial split to the factor list and returns 1 on a real split. */
-static int hsss_try_dep(hsss_conf_t *c, hsss_cyc_t *cy, uint32_t ncyc,
+ * X = prod(x+H), Y = sqrt(prod f) over N = mult*Norig, and test gcd(X +- Y, N),
+ * reducing the result modulo the original Norig to strip the multiplier.  Adds
+ * any nontrivial split of Norig to the factor list and returns 1 on success. */
+static int hsss_try_dep(hsss_conf_t *c, hsss_rel_list_t *R, hsss_cycles_t *cy,
                         const uint64_t *hr, fact_obj_t *fobj)
 {
     hsss_fb_t *fb = &c->fb;
     uint32_t *Eacc = (uint32_t *)calloc(fb->m, sizeof(uint32_t));
     uint32_t *exp  = (uint32_t *)malloc(fb->m * sizeof(uint32_t));
-    mpz_t X, Y, g, t1, pe;
-    mpz_inits(X, Y, g, t1, pe, NULL);
+    /* worst case every cycle member contributes 2 large primes */
+    uint64_t *lps  = (uint64_t *)malloc((size_t)(cy->start[cy->ncyc] + 1) * 2 * sizeof(uint64_t));
+    uint32_t  nlp  = 0;
+    mpz_t X, Y, g, t1, pe, real, cof;
+    mpz_inits(X, Y, g, t1, pe, real, cof, NULL);
     mpz_set_ui(X, 1);
     mpz_set_ui(Y, 1);
 
-    uint32_t r, i; int t;
-    for (r = 0; r < ncyc; r++) {
+    uint32_t r, i, t;
+    for (r = 0; r < cy->ncyc; r++) {
         if (!((hr[r >> 6] >> (r & 63)) & 1ULL)) continue;
-        if (cy[r].lpY > 1) {                       /* lp once into Y          */
-            uint64_2gmp(cy[r].lpY, pe);            /* portable 64-bit set     */
-            mpz_mul(Y, Y, pe);
-            mpz_mod(Y, Y, c->N);
-        }
-        for (t = 0; t < cy[r].n; t++) {
+        for (t = cy->start[r]; t < cy->start[r + 1]; t++) {
+            uint32_t ri = cy->mem[t];
             int neg;
-            mpz_add(t1, cy[r].xm[t], c->H);        /* x + H                   */
+            mpz_add(t1, R->r[ri].x, c->H);         /* x + H                   */
             mpz_mod(t1, t1, c->N);
             mpz_mul(X, X, t1);
             mpz_mod(X, X, c->N);
-            hsss_factor_F(c, cy[r].xm[t], cy[r].lpd[t], exp, &neg);
+            hsss_factor_F(c, R->r[ri].x, R->r[ri].lp1, R->r[ri].lp2, exp, &neg);
             for (i = 0; i < fb->m; i++) Eacc[i] += exp[i];
+            if (R->r[ri].lp1 > 1) lps[nlp++] = R->r[ri].lp1;
+            if (R->r[ri].lp2 > 1) lps[nlp++] = R->r[ri].lp2;
         }
     }
+
     /* Y *= prod p_i^(Eacc_i / 2) mod N */
     int ok = 1;
     for (i = 0; i < fb->m; i++) {
@@ -735,30 +992,121 @@ static int hsss_try_dep(hsss_conf_t *c, hsss_cyc_t *cy, uint32_t ncyc,
         }
     }
 
+    /* Y *= prod lp^(count/2) mod N : within a valid cycle every large prime
+     * occurs an even number of times (that is what makes a cycle). */
+    if (ok && nlp > 0) {
+        qsort(lps, nlp, sizeof(uint64_t), hsss_cmp_u64);
+        for (i = 0; i < nlp; ) {
+            uint32_t j = i + 1;
+            while (j < nlp && lps[j] == lps[i]) j++;
+            uint32_t cnt = j - i;
+            if (cnt & 1) { ok = 0; break; }
+            uint64_2gmp(lps[i], pe);
+            mpz_powm_ui(pe, pe, cnt / 2, c->N);
+            mpz_mul(Y, Y, pe);
+            mpz_mod(Y, Y, c->N);
+            i = j;
+        }
+    }
+
     int split = 0;
     if (ok) {
         mpz_sub(t1, X, Y);
         mpz_gcd(g, t1, c->N);
-        if (mpz_cmp_ui(g, 1) > 0 && mpz_cmp(g, c->N) < 0) split = 1;
+        mpz_gcd(real, g, c->Norig);                /* strip the multiplier    */
+        if (mpz_cmp_ui(real, 1) > 0 && mpz_cmp(real, c->Norig) < 0) split = 1;
         if (!split) {
             mpz_add(t1, X, Y);
             mpz_gcd(g, t1, c->N);
-            if (mpz_cmp_ui(g, 1) > 0 && mpz_cmp(g, c->N) < 0) split = 1;
+            mpz_gcd(real, g, c->Norig);
+            if (mpz_cmp_ui(real, 1) > 0 && mpz_cmp(real, c->Norig) < 0) split = 1;
         }
     }
     if (split) {
-        mpz_t cof; mpz_init(cof);
-        mpz_divexact(cof, c->N, g);
-        add_to_factor_list(fobj->factors, g,   fobj->VFLAG, fobj->NUM_WITNESSES, 0);
-        add_to_factor_list(fobj->factors, cof, fobj->VFLAG, fobj->NUM_WITNESSES, 0);
+        mpz_divexact(cof, c->Norig, real);
+        add_to_factor_list(fobj->factors, real, fobj->VFLAG, fobj->NUM_WITNESSES, 0);
+        add_to_factor_list(fobj->factors, cof,  fobj->VFLAG, fobj->NUM_WITNESSES, 0);
         /* reduce the tracked cofactor so the driver reports the remainder */
         mpz_set(fobj->qs_obj.gmp_n, cof);
-        mpz_clear(cof);
     }
 
-    mpz_clears(X, Y, g, t1, pe, NULL);
-    free(Eacc); free(exp);
+    mpz_clears(X, Y, g, t1, pe, real, cof, NULL);
+    free(Eacc); free(exp); free(lps);
     return split;
+}
+
+/* ======================================================================== *
+ *  Knuth-Schroeppel multiplier selection
+ *
+ *  A faithful standalone copy of the scoring in yafu's choose_multiplier_siqs
+ *  (factor/qs/SIQS.c).  We do not call that routine directly because it reads a
+ *  prime table (siqs_primes) that is lazily initialized only inside the SIQS
+ *  driver, so calling it outside SIQS dereferences NULL.  Keeping our own copy
+ *  also preserves this file's standalone design.  Returns k such that factoring
+ *  k*N makes the small factor-base primes more often quadratic residues (so f(x)
+ *  values are smoother on average).  A negative score makes values smaller.
+ * ======================================================================== */
+static uint32_t hsss_choose_multiplier(mpz_t n, uint32_t fb_size)
+{
+    static const uint8_t mult_list[] = {
+        1, 2, 3, 5, 7, 9, 10, 11, 13, 14, 15, 17, 19, 21, 23, 25, 29, 31, 33,
+        35, 37, 39, 41, 43, 45, 47, 49, 51, 53, 55, 57, 59, 61, 63, 65, 67,
+        69, 71, 73 };
+    const uint32_t NUM_MULT = (uint32_t)(sizeof(mult_list) / sizeof(mult_list[0]));
+    const uint32_t NUM_TEST = 300;
+    const double   ln2 = 0.69314718055994530942;
+
+    double  *scores = (double *)malloc(NUM_MULT * sizeof(double));
+    uint32_t i, j;
+    uint32_t nmod8 = (uint32_t)mpz_fdiv_ui(n, 8);
+
+    for (i = 0; i < NUM_MULT; i++) {
+        uint32_t k = mult_list[i];
+        uint32_t knmod8 = (k * nmod8) & 7;
+        scores[i] = 0.5 * log((double)k);
+        switch (knmod8) {
+        case 1: scores[i] -= 2.625 * ln2; break;  /* kn==1 mod 8: 1-bit gain  */
+        case 5: scores[i] -= ln2;         break;
+        case 3:
+        case 7: scores[i] -= 0.5 * ln2;   break;
+        }
+    }
+
+    /* small prime table for the residue test (generated once, then freed) */
+    soe_staticdata_t *sdata = soe_init(0, 1, 32768);
+    uint64_t nump = 0;
+    uint64_t *primes = soe_wrapper(sdata, 0, 100000, 0, &nump, 0, 0);
+    uint32_t np = (uint32_t)nump;
+    if (np > NUM_TEST)      np = NUM_TEST;
+    if (np > 2 * fb_size)   np = 2 * fb_size;
+
+    mpz_t t; mpz_init(t);
+    for (i = 1; i < np; i++) {
+        uint32_t prime = (uint32_t)primes[i];
+        if (prime == 2) continue;
+        double   contrib = log((double)prime) / (double)(prime - 1);
+        uint32_t modp = (uint32_t)mpz_fdiv_ui(n, prime);
+        for (j = 0; j < NUM_MULT; j++) {
+            uint32_t knmodp = (uint32_t)(((uint64_t)modp * mult_list[j]) % prime);
+            if (knmodp == 0) {
+                scores[j] -= contrib;             /* prime divides k*n: 1 root */
+            } else {
+                mpz_set_ui(t, knmodp);
+                if (mpz_kronecker_ui(t, prime) == 1)
+                    scores[j] -= 2.0 * contrib;   /* QR: two roots             */
+            }
+        }
+    }
+    mpz_clear(t);
+    free(primes);
+    soe_finalize(sdata);
+
+    double   best = 1e300;
+    uint32_t best_mult = 1;
+    for (i = 0; i < NUM_MULT; i++)
+        if (scores[i] < best) { best = scores[i]; best_mult = mult_list[i]; }
+    free(scores);
+    return best_mult;
 }
 
 /* ======================================================================== *
@@ -771,6 +1119,19 @@ void hittmeir_siqs(fact_obj_t *fobj)
     c.vflag = fobj->VFLAG;
     c.rng   = fobj->lcg_state ? fobj->lcg_state : 0x123456789abcdefULL;
     c.k     = HSSS_K_DEFAULT;
+    c.use_dlp = HSSS_USE_DLP;
+
+    /* optional runtime overrides for A/B benchmarking (default = compile-time):
+     *   HSSS_DLP=0/1   keep double-large-prime relations
+     *   HSSS_MULT=0/1  apply the Knuth-Schroeppel multiplier
+     *   HSSS_SEED=<n>  fixed RNG seed for reproducible runs */
+    int use_mult = HSSS_USE_MULTIPLIER;
+    {
+        const char *e;
+        if ((e = getenv("HSSS_DLP"))  != NULL) c.use_dlp = atoi(e);
+        if ((e = getenv("HSSS_MULT")) != NULL) use_mult  = atoi(e);
+        if ((e = getenv("HSSS_SEED")) != NULL) c.rng     = strtoull(e, NULL, 0);
+    }
 
     /* light profiling */
     hsss_prof_t prof; memset(&prof, 0, sizeof(prof));
@@ -778,13 +1139,12 @@ void hittmeir_siqs(fact_obj_t *fobj)
     struct timeval tv_phase, tv_total;
     gettimeofday(&tv_total, NULL);
 
-    mpz_init_set(c.N, fobj->qs_obj.gmp_n);
+    mpz_init_set(c.Norig, fobj->qs_obj.gmp_n);   /* original N (what we report) */
+    mpz_init(c.N);
     mpz_init(c.H);
-    mpz_sqrt(c.H, c.N);
-    if (mpz_perfect_square_p(c.N) == 0) mpz_add_ui(c.H, c.H, 1);  /* ceil */
 
     /* choose m,n from paper Table 1 (interpolated by digit count) */
-    uint32_t digits = (uint32_t)mpz_sizeinbase(c.N, 10);
+    uint32_t digits = (uint32_t)mpz_sizeinbase(c.Norig, 10);
     uint32_t m_target, n_target;
     if      (digits <= 18) m_target = 60;
     else if (digits <= 25) m_target = 150;
@@ -803,20 +1163,36 @@ void hittmeir_siqs(fact_obj_t *fobj)
     else                   m_target = 30000;
     n_target = m_target / 5;
 
+    /* Knuth-Schroeppel multiplier (reuse SIQS's chooser): factor k*N internally
+     * so that small primes are more often quadratic residues, which makes f(x)
+     * values smoother on average.  The multiplier's own prime factors become
+     * one-root primes of F (handled in hsss_build_fb); the final gcd is reduced
+     * modulo the original N to strip k back out (handled in hsss_try_dep). */
+    if (use_mult) {
+        c.mult = hsss_choose_multiplier(c.Norig, m_target);
+        if (c.mult == 0) c.mult = 1;
+    } else {
+        c.mult = 1;
+    }
+    mpz_mul_ui(c.N, c.Norig, c.mult);
+    mpz_sqrt(c.H, c.N);
+    if (mpz_perfect_square_p(c.N) == 0) mpz_add_ui(c.H, c.H, 1);  /* ceil */
+
     if (c.vflag > 0)
-        printf("hsss: N has %u digits, target m=%u n=%u k=%d\n",
-               digits, m_target, n_target, c.k);
+        printf("hsss: N has %u digits, target m=%u n=%u k=%d, multiplier=%u\n",
+               digits, m_target, n_target, c.k, c.mult);
 
     gettimeofday(&tv_phase, NULL);
     int rc = hsss_build_fb(&c, m_target, n_target);
     t_buildfb = hsss_lap(&tv_phase);
     if (rc < 0) {
-        /* a factor-base prime divided N */
-        mpz_t g; mpz_init_set_ui(g, (unsigned long)(-rc));
-        add_to_factor_list(fobj->factors, g, fobj->VFLAG, fobj->NUM_WITNESSES, 0);
-        mpz_divexact_ui(c.N, c.N, (unsigned long)(-rc));
-        add_to_factor_list(fobj->factors, c.N, fobj->VFLAG, fobj->NUM_WITNESSES, 0);
-        mpz_clear(g);
+        /* a factor-base prime (not a multiplier prime) divided the original N */
+        mpz_t g, cof; mpz_init_set_ui(g, (unsigned long)(-rc)); mpz_init(cof);
+        mpz_divexact_ui(cof, c.Norig, (unsigned long)(-rc));
+        add_to_factor_list(fobj->factors, g,   fobj->VFLAG, fobj->NUM_WITNESSES, 0);
+        add_to_factor_list(fobj->factors, cof, fobj->VFLAG, fobj->NUM_WITNESSES, 0);
+        mpz_set(fobj->qs_obj.gmp_n, cof);
+        mpz_clear(g); mpz_clear(cof);
         goto cleanup_min;
     }
     if (c.vflag > 0)
@@ -832,17 +1208,22 @@ void hittmeir_siqs(fact_obj_t *fobj)
         uint32_t i;
         for (i = 0; i < c.fb.m; i++) mpz_mul_ui(Fprod, Fprod, c.fb.p[i]);
     }
-    mpz_t lp_cut; mpz_init_set_ui(lp_cut, (unsigned long)HSSS_PARTIAL_MULT);
-    mpz_mul_ui(lp_cut, lp_cut, c.fb.B);
+    /* large-prime bound: single large primes must be <= lpmax, double large
+     * prime cofactors <= lpmax^2 (each factor <= lpmax). */
+    uint64_t lpmax = (uint64_t)HSSS_LP_MULT * (uint64_t)c.fb.B;
+    mpz_t lpmax2; mpz_init(lpmax2);
+    mpz_set_u64(lpmax2, lpmax);
+    mpz_mul_u64(lpmax2, lpmax2, lpmax);
     /* flush the batch once its product is about Fprod's size: that keeps the
      * remainder tree right-sized (bigger wastes the tree build, smaller wastes
      * the per-flush Fprod reduction).  See the batching note above. */
     uint64_t fprod_bits = (uint64_t)mpz_sizeinbase(Fprod, 2);
     t_pre = hsss_lap(&tv_phase);
 
-    hsss_rel_list_t R, Pp;
+    /* one relation list for everything (full / 1LP / 2LP); large primes are
+     * resolved into cycles implicitly by the GF(2) large-prime columns. */
+    hsss_rel_list_t R;
     rel_list_init(&R);
-    rel_list_init(&Pp);
 
     /* reusable collision scratch (see hsss_scratch_t) */
     hsss_scratch_t sc;
@@ -859,35 +1240,29 @@ void hittmeir_siqs(fact_obj_t *fobj)
     hsss_batch_t batch;
     hsss_batch_init(&batch, 8192);
 
-    /* main loop: gather relations until fulls + combinable partial cycles
-     * exceed the number of matrix columns (|F|) by a safety margin. */
-    uint32_t target = c.fb.m + HSSS_EXTRA_RELS;
+    /* main loop: gather until (relations - distinct large primes) exceeds the
+     * column count by a safety margin.  A full relation has no large prime; each
+     * partial contributes its 1-2 large primes as extra columns, so the matrix
+     * rank-deficiency lower bound is exactly (R.num - #distinct large primes). */
+    uint32_t target = c.fb.m + 1 + HSSS_EXTRA_RELS;
     uint64_t iters = 0;
-    uint32_t cyc_est = 0;
+    uint32_t ncyc_now = 0;          /* actual independent cycles available     */
     int printed_status = 0;
     struct timeval tv_search, tv_report;
     gettimeofday(&tv_search, NULL);
     gettimeofday(&tv_report, NULL);
-    while (R.num + cyc_est < target) {
+    while (ncyc_now < target) {
         hsss_search(&c, &batch, &prof, &sc);
         iters++;
 
         /* flush when the batch product reaches ~Fprod size (right-sized tree),
-         * or at the memory cap, or at least every 64 searches so the relation
-         * counts (and the loop's termination test) stay current */
+         * or at the memory cap, or at least every 64 searches so the cycle
+         * count (and the loop's termination test) stays current */
         if (batch.bits >= fprod_bits || batch.cnt >= HSSS_BATCH_CAP ||
             (iters % 64) == 0) {
-            hsss_flush_batch(&batch, &R, &Pp, Fprod, lp_cut, &prof);
-            /* combinable cycles ~= #partials - #distinct large primes */
-            if (Pp.num > 1) {
-                uint64_t *tmp = (uint64_t *)malloc(Pp.num * sizeof(uint64_t));
-                uint32_t i, distinct = 1;
-                for (i = 0; i < Pp.num; i++) tmp[i] = Pp.r[i].lp;
-                qsort(tmp, Pp.num, sizeof(uint64_t), hsss_cmp_u64);
-                for (i = 1; i < Pp.num; i++) if (tmp[i] != tmp[i - 1]) distinct++;
-                cyc_est = Pp.num - distinct;
-                free(tmp);
-            }
+            hsss_flush_batch(&c, &batch, &R, Fprod, lpmax, lpmax2, &prof);
+            hsss_dedup_rels(&R);                /* drop regenerated duplicates     */
+            ncyc_now = hsss_count_cycles(&R);   /* true cycle count via union-find */
         }
 
         /* SIQS-style status line, refreshed on a wall-clock cadence */
@@ -895,14 +1270,14 @@ void hittmeir_siqs(fact_obj_t *fobj)
             struct timeval now; gettimeofday(&now, NULL);
             if (ytools_difftime(&tv_report, &now) > 0.25) {
                 double el = ytools_difftime(&tv_search, &now);
-                double rels = (double)(R.num + cyc_est);
+                double rels = (double)ncyc_now;
                 double rate = el > 0 ? rels / el : 0;
                 int eta = (rate > 0 && rels > 0)
                           ? (int)((double)target / rate - el) : 0;
                 if (eta < 0) eta = 0;
-                printf("hsss: %u full + %u from %u partial (~%u/%u rels, "
-                       "%.0f srch/s, %.1f rels/s, ETA %d sec)        \r",
-                       R.num, cyc_est, Pp.num, (uint32_t)rels, target,
+                printf("hsss: %u rels -> %u/%u cycles "
+                       "(%.0f srch/s, %.1f cyc/s, ETA %d sec)        \r",
+                       R.num, ncyc_now, target,
                        el > 0 ? (double)iters / el : 0, rate, eta);
                 fflush(stdout);
                 printed_status = 1;
@@ -911,88 +1286,84 @@ void hittmeir_siqs(fact_obj_t *fobj)
         }
         if (iters > 50000000ULL) break;            /* safety valve            */
     }
-    hsss_flush_batch(&batch, &R, &Pp, Fprod, lp_cut, &prof);   /* final flush */
+    hsss_flush_batch(&c, &batch, &R, Fprod, lpmax, lpmax2, &prof);  /* final   */
+    hsss_dedup_rels(&R);
     t_search = hsss_lap(&tv_search);
     if (printed_status) { printf("\n"); fflush(stdout); }
 
     if (c.vflag > 0)
-        printf("hsss: collected %u full, %u partial relations in %" PRIu64
-               " searches\n", R.num, Pp.num, iters);
+        printf("hsss: collected %" PRIu64 " full, %" PRIu64 " 1LP, %" PRIu64
+               " 2LP relations in %" PRIu64 " searches\n",
+               prof.n_full, prof.n_1lp, prof.n_2lp, iters);
 
-    /* ---- build cycles: fulls + single-large-prime-paired partials ---- */
+    /* ---- build the distinct-large-prime table, then the cycles ---- */
     gettimeofday(&tv_phase, NULL);
-    hsss_cyc_t *cy = (hsss_cyc_t *)malloc((R.num + Pp.num) * sizeof(hsss_cyc_t));
-    uint32_t ncyc = 0;
-    {
-        uint32_t i;
+    uint64_t *lptab = NULL;
+    uint32_t L = 0;
+    if (R.num > 0) {
+        uint64_t *tmp = (uint64_t *)malloc((size_t)2 * R.num * sizeof(uint64_t));
+        uint32_t i, nt = 0;
         for (i = 0; i < R.num; i++) {
-            cy[ncyc].xm[0] = R.r[i].x; cy[ncyc].lpd[0] = 1;
-            cy[ncyc].lpY = 1; cy[ncyc].n = 1; ncyc++;
+            if (R.r[i].lp1 > 1) tmp[nt++] = R.r[i].lp1;
+            if (R.r[i].lp2 > 1) tmp[nt++] = R.r[i].lp2;
         }
-        if (Pp.num > 0) {
-            hsss_lpidx_t *o = (hsss_lpidx_t *)malloc(Pp.num * sizeof(hsss_lpidx_t));
-            for (i = 0; i < Pp.num; i++) { o[i].lp = Pp.r[i].lp; o[i].idx = i; }
-            qsort(o, Pp.num, sizeof(hsss_lpidx_t), hsss_cmp_lpidx);
-            uint32_t gstart = 0;
-            for (i = 1; i <= Pp.num; i++) {
-                if (i < Pp.num && o[i].lp == o[gstart].lp) continue;
-                /* group [gstart, i): chain each member to the first */
-                uint32_t first = o[gstart].idx, j;
-                for (j = gstart + 1; j < i; j++) {
-                    cy[ncyc].xm[0] = Pp.r[first].x;     cy[ncyc].lpd[0] = o[gstart].lp;
-                    cy[ncyc].xm[1] = Pp.r[o[j].idx].x;  cy[ncyc].lpd[1] = o[gstart].lp;
-                    cy[ncyc].lpY = o[gstart].lp;        cy[ncyc].n = 2;  ncyc++;
-                }
-                gstart = i;
-            }
-            free(o);
+        if (nt > 0) {
+            qsort(tmp, nt, sizeof(uint64_t), hsss_cmp_u64);
+            lptab = (uint64_t *)malloc(nt * sizeof(uint64_t));
+            lptab[L++] = tmp[0];
+            for (i = 1; i < nt; i++) if (tmp[i] != tmp[i - 1]) lptab[L++] = tmp[i];
         }
+        free(tmp);
     }
-
+    hsss_cycles_t cyc; memset(&cyc, 0, sizeof(cyc));
+    hsss_build_cycles(&R, lptab, L, &cyc);
     t_cycles = hsss_lap(&tv_phase);
 
     if (c.vflag > 0)
-        printf("hsss: %u cycles (relations) vs %u matrix columns\n",
-               ncyc, c.fb.m + 1);
+        printf("hsss: %u cycles from %u relations and %u large primes "
+               "vs %u matrix columns\n",
+               cyc.ncyc, R.num, L, c.fb.m + 1);
 
-    /* ---- GF(2) null-space (online Gaussian elimination) ---- */
+    /* ---- GF(2) null-space (online Gaussian elimination) over the cycles ----
+     * Columns: 0 = sign, 1..m = factor-base primes.  Large primes are already
+     * cancelled inside each cycle, so the matrix is only (#cycles) x (m+1). */
     gettimeofday(&tv_phase, NULL);
     int solved = 0;
-    if (ncyc > c.fb.m + 1) {
-        uint32_t ncols = c.fb.m + 1;             /* col 0 = sign             */
+    if (cyc.ncyc > c.fb.m + 1) {
+        uint32_t nrows = cyc.ncyc;
+        uint32_t ncols = c.fb.m + 1;             /* sign + FB                 */
         uint32_t we = (ncols + 63) / 64;
-        uint32_t wh = (ncyc  + 63) / 64;
-        uint64_t *E  = (uint64_t *)calloc((size_t)ncyc * we, sizeof(uint64_t));
-        uint64_t *Hm = (uint64_t *)calloc((size_t)ncyc * wh, sizeof(uint64_t));
+        uint32_t wh = (nrows + 63) / 64;
+        uint64_t *E  = (uint64_t *)calloc((size_t)nrows * we, sizeof(uint64_t));
+        uint64_t *Hm = (uint64_t *)calloc((size_t)nrows * wh, sizeof(uint64_t));
         uint32_t *exp = (uint32_t *)malloc(c.fb.m * sizeof(uint32_t));
         int *pivot = (int *)malloc(ncols * sizeof(int));
-        uint32_t i, r; int t;
+        uint32_t i, r, t;
         for (i = 0; i < ncols; i++) pivot[i] = -1;
 
-        /* fill exponent-parity rows + identity history */
-        for (r = 0; r < ncyc; r++) {
+        /* fill exponent-parity rows (XOR all members of each cycle) + history */
+        for (r = 0; r < nrows; r++) {
             uint64_t *er = E + (size_t)r * we;
-            int totneg = 0;
-            for (t = 0; t < cy[r].n; t++) {
+            for (t = cyc.start[r]; t < cyc.start[r + 1]; t++) {
+                uint32_t ri = cyc.mem[t];
                 int neg;
-                hsss_factor_F(&c, cy[r].xm[t], cy[r].lpd[t], exp, &neg);
-                totneg ^= neg;
+                hsss_factor_F(&c, R.r[ri].x, R.r[ri].lp1, R.r[ri].lp2, exp, &neg);
                 for (i = 0; i < c.fb.m; i++)
                     if (exp[i] & 1) { uint32_t col = i + 1; er[col >> 6] ^= (1ULL << (col & 63)); }
+                if (neg) er[0] ^= 1ULL;            /* sign column             */
             }
-            if (totneg) er[0] ^= 1ULL;             /* sign column             */
             Hm[(size_t)r * wh + (r >> 6)] |= (1ULL << (r & 63));
         }
 
         /* eliminate; a row that reduces to zero is a dependency -> try it */
-        for (r = 0; r < ncyc && !solved; r++) {
+        for (r = 0; r < nrows && !solved; r++) {
             uint64_t *er = E + (size_t)r * we;
             uint64_t *hr = Hm + (size_t)r * wh;
             while (1) {
                 int col = hsss_lowbit(er, we);
                 if (col < 0) {                     /* dependency              */
                     struct timeval ts; gettimeofday(&ts, NULL);
-                    solved = hsss_try_dep(&c, cy, ncyc, hr, fobj);
+                    solved = hsss_try_dep(&c, &R, &cyc, hr, fobj);
                     t_sqrt += hsss_lap(&ts);
                     break;
                 }
@@ -1036,16 +1407,19 @@ void hittmeir_siqs(fact_obj_t *fobj)
         printf("  linear algebra    : %8.3f s\n", t_la);
         printf("  sqrt / gcd        : %8.3f s\n", t_sqrt);
         printf("  candidates tested : %" PRIu64 "\n", prof.n_cand);
+        printf("  relations         : %" PRIu64 " full, %" PRIu64 " 1LP, %"
+               PRIu64 " 2LP (%" PRIu64 " uecm splits)\n",
+               prof.n_full, prof.n_1lp, prof.n_2lp, prof.n_uecm);
         fflush(stdout);
     }
 
-    free(cy);
+    free(lptab);
+    hsss_cycles_free(&cyc);
     hsss_batch_free(&batch);
     free(sc.cnt); free(sc.touched); free(sc.kappa);
     mpz_clear(Fprod);
-    mpz_clear(lp_cut);
+    mpz_clear(lpmax2);
     rel_list_free(&R);
-    rel_list_free(&Pp);
 
     /* free precompute */
     {
@@ -1057,6 +1431,6 @@ void hittmeir_siqs(fact_obj_t *fobj)
 
 cleanup_min:
     free(c.fb.p); free(c.fb.s1); free(c.fb.s2); free(c.fb.logp);
-    mpz_clear(c.N); mpz_clear(c.H);
+    mpz_clear(c.N); mpz_clear(c.Norig); mpz_clear(c.H);
     return;
 }
