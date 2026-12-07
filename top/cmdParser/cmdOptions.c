@@ -36,10 +36,12 @@ SOFTWARE.
 #include "cmdOptions.h"
 #include "ytools.h"
 #include "siqs_strategy.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 
 #if defined(__INTEL_LLVM_COMPILER) || defined(__GNUC__)
@@ -91,7 +93,7 @@ char OptionArray[NUMOPTIONS][MAXOPTIONLEN] = {
     "avxecm_rns_bits", "avxecm_stg2", "avxecm_stg2mem", "avxecm_bs", "avxecm_curve",
     "keeppoly", "mindegree", "maxdegree", "bayes_prior", "avxecm_eds",
     "avxecm_fft", "novecppm1", "vecppm1_stg2", "vecppm1_fft",
-    "novecrho" };
+    "novecrho", "lindep_poly_search" };
 
 // help strings displayed with -h
 // needs to be the same length as the above arrays, even if 
@@ -252,6 +254,7 @@ char OptionHelp[NUMOPTIONS][MAXHELPLEN] = {
     "(Integer < 32-bit): vectorized P+/-1: lanes (of 8) that run GMP-ECM P+1 stage 2, 0..8",
     "(Integer < 32-bit): vectorized P+/-1: FFT stage 2 on all 8 lanes, 0 off / 1 on / 2 auto-B2",
     "                  : rho: use the serial 3-polynomial rho instead of the 8-lane vectorized rho (AVX2/AVX512 builds)",
+    "(Integer >= 0)    : Enable the expensive Fibonacci LLL polynomial search when positive",
 };
 
 // indication of whether or not an option needs a corresponding argument.
@@ -295,7 +298,8 @@ int needsArg[NUMOPTIONS] = {
     0,             // avxecm_eds
     0,             // avxecm_fft
     0, 1, 1,       // novecppm1, vecppm1_stg2, vecppm1_fft
-    0              // novecrho
+    0,             // novecrho
+    1              // lindep_poly_search
 };
 
 // command line option aliases, specified by '--'
@@ -1536,6 +1540,22 @@ void applyOpt(char* opt, char* arg, options_t* options)
         // argument "novecrho": the serial rho instead of the vectorized one
         options->novecrho = 1;
     }
+    else if (strcmp(opt, OptionArray[155]) == 0)
+    {
+        char *end;
+        errno = 0;
+        long value = strtol(arg, &end, 10);
+        if (arg == end || *end != '\0' || errno == ERANGE ||
+            value < 0 || value > INT_MAX)
+        {
+            printf("*** lindep_poly_search must be a non-negative integer; using 0 ***\n");
+            options->lindep_poly_search = 0;
+        }
+        else
+        {
+            options->lindep_poly_search = (int)value;
+        }
+    }
     else if (strcmp(opt, OptionArray[152]) == 0)
     {
         // argument "vecppm1_stg2": vectorized P+/-1 lanes that run stage 2
@@ -1709,6 +1729,9 @@ options_t* initOpt(void)
     options->lathreads = 1;
     options->filt_bump = 5;
     options->force_gnfs = 0;
+    options->cadoMsieve = 0;
+    strcpy(options->cado_dir, "");
+    strcpy(options->convert_poly_path, "");
     options->snfs_testsieve_threshold = 160;
     strcpy(options->testsieve, "");
     strcpy(options->poly_method, "avg");
@@ -1774,6 +1797,7 @@ options_t* initOpt(void)
     options->mindegree = 0;
     options->maxdegree = 0;
     options->bayes_prior = 0;
+    options->lindep_poly_search = 0;
     options->siqsNobat = 0;
     options->siqsSSidx = 0;
     options->siqsSSalloc = 12;

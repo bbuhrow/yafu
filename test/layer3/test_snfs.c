@@ -53,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include "factor.h"
 #include "nfs_impl.h"
 #include "arith/lll.h"
@@ -552,6 +553,34 @@ static char *ts_run(const char *tag, const char *args, char *dir, size_t dirlen)
     return ts_slurp(path);
 }
 
+static char *ts_run_input(const char *tag, const char *input, const char *opts,
+    char *dir, size_t dirlen)
+{
+    char path[4600], cmd[9000];
+    FILE *f;
+    TS_MKDIR("yafu_test_snfs.tmp");
+    snprintf(dir, dirlen, "yafu_test_snfs.tmp/%s", tag);
+    TS_MKDIR(dir);
+    snprintf(path, sizeof path, "%s/input.txt", dir);
+    f = fopen(path, "wb");
+    if (f == NULL) return NULL;
+    fprintf(f, "%s\n", input);
+    fclose(f);
+#if defined(_WIN32)
+    for (size_t i = 0; dir[i]; i++) if (dir[i] == '/') dir[i] = '\\';
+    snprintf(cmd, sizeof cmd, "\"cd /d \"%s\" && \"%s\" %s < input.txt > out.txt 2>&1\"",
+        dir, ts_bin, opts);
+#else
+    snprintf(cmd, sizeof cmd, "cd '%s' && '%s' %s < input.txt > out.txt 2>&1",
+        dir, ts_bin, opts);
+#endif
+    fflush(stdout);
+    if (system(cmd) == -1)
+        return NULL;
+    snprintf(path, sizeof path, "%s/out.txt", dir);
+    return ts_slurp(path);
+}
+
 /* the method factor() settled on last ("fac: job type determined to be X") */
 static int ts_job_type(const char *out, const char *which, int nth)
 {
@@ -646,6 +675,7 @@ static void ts_check_job(tk_ctx *tk, const char *dir, const char *expr, int ndig
 #define BB_SNFS_C190 "2^688+1"
 #define BB_C85 "4026441132641338206935076539055337224157349068413338560230768350534670023276796041989"
 #define BB_C100 "6583474337077286035901994243868706192275025152834104495868770200652039120096298882866287304200021941"
+#define BB_FIB_LLL "28397769013835663644453732044228706686262604418753102370649750088121025154467512950127700823897668147"
 
 /* the sieve method factor() actually started: -max_nfs 1 / -max_siqs 1 make
    it report the choice ("... job size larger than specified maximum") and
@@ -707,6 +737,26 @@ static void t_cli_snfs_default(tk_ctx *tk)
     TK_CHECKF(tk, equiv > 0 && tgt > 0 && tgt > 4.0 / 13.0 * equiv - 0.01 &&
         tgt < 4.0 / 13.0 * equiv + 0.01,
         "snfs ecm target %1.2f does not match 4/13 * %d", tgt, equiv);
+    free(out);
+}
+
+static void t_cli_lindep_snfs_choice(tk_ctx *tk)
+{
+    char dir[1024];
+    char *out;
+    if (!ts_find_bin()) return;
+    out = ts_run_input("fib_lll_snfs",
+        "factor(" BB_FIB_LLL ")",
+        "-plan none -max_nfs 1 -max_siqs 1 -v -lindep_poly_search 1",
+        dir, sizeof dir);
+    TK_REQUIRE(tk, out != NULL, "could not run yafu");
+    if (tk_verbose(tk))
+        printf("        fib_lll_snfs: first job type '%.4s', sieve '%s'\n",
+            ts_first_job_type(out), ts_sieve(out));
+    ts_expect(tk, out, "Fibonacci LLL form", "snfs", "gnfs", "nfs");
+    TK_CHECKF(tk, strstr(out,
+        "LLL polynomial estimate") != NULL,
+        "factor() did not report its cached Fibonacci SNFS estimate");
     free(out);
 }
 
@@ -997,6 +1047,8 @@ static void t_fibonacci_lll_fallback(tk_ctx *tk)
     fobj->VFLAG = -1;
     fobj->LOGFLAG = 0;
     fobj->nfs_obj.user_degree = 4;
+    TK_CHECKF(tk, fobj->nfs_obj.lindep_poly_search == 0,
+        "Fibonacci LLL search should be disabled by default");
     mpz_set(fobj->N, n);
     mpz_set(fobj->input_N, n);
     mpz_set(fobj->nfs_obj.gmp_n, n);
@@ -1017,20 +1069,30 @@ static void t_fibonacci_lll_fallback(tk_ctx *tk)
     fallback.coeff2 = -1;
     mpz_set(fallback.n, n);
     status = snfs_choose_poly(fobj, &job, &fallback, 0);
-    TK_CHECKF(tk, status > 0, "Fibonacci LLL fallback returned %d", status);
+    TK_CHECKF(tk, status == 0 && job.snfs == NULL,
+        "disabled Fibonacci LLL search unexpectedly returned %d", status);
+    fobj->nfs_obj.lindep_poly_search = 1;
+    fobj->autofact_obj.autofact_active = 1;
+    status = snfs_choose_poly(fobj, &job, &fallback, 0);
+    TK_CHECKF(tk, status > 0 && job.snfs != NULL,
+        "factor() LLL detection failed, status %d", status);
     if (job.snfs != NULL)
     {
         TK_CHECKF(tk, job.snfs->poly->alg.degree == 4,
-            "Fibonacci LLL fallback selected degree %u, expected degree 4",
+            "factor() LLL detection selected degree %u, expected degree 4",
             job.snfs->poly->alg.degree);
         TK_CHECKF(tk, mpz_cmp(job.snfs->n, n) == 0,
             "Fibonacci LLL polynomial input differs from testcase");
+        TK_CHECKF(tk, isfinite(job.snfs->poly->murphy) &&
+            job.snfs->poly->murphy > 0.0,
+            "Fibonacci LLL polynomial has no MurphyE score");
         TK_CHECKF(tk, ts_common_root(job.snfs->n, job.snfs->poly->alg.coeff,
             (int)job.snfs->poly->alg.degree, job.snfs->poly->rat.coeff[0],
             job.snfs->poly->rat.coeff[1]),
             "Fibonacci LLL algebraic and rational polynomials have no common root");
         snfs_clear(job.snfs);
         free(job.snfs);
+        job.snfs = NULL;
     }
 
     snfs_clear(&fallback);
@@ -1088,6 +1150,7 @@ static const tk_test tk__snfs_tests[] = {
     { "lll_reduction", t_lll_reduction, "lll" },
     { "fibonacci_lll_fallback", t_fibonacci_lll_fallback, "fiblll" },
     { "cli_snfs_default", t_cli_snfs_default, "snfs integration cli" },
+    { "cli_lindep_snfs_choice", t_cli_lindep_snfs_choice, "snfs integration cli lindep" },
     { "cli_gnfs_flag",    t_cli_gnfs_flag,    "snfs integration cli" },
     { "cli_snfs_xover",   t_cli_snfs_xover,   "snfs integration cli" },
     { "cli_gnfs_xover",   t_cli_gnfs_xover,   "snfs integration cli" },

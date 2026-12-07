@@ -928,16 +928,17 @@ static double luc_lll_log_mpz(mpz_t value)
 	return log(fabs(fraction)) + (double)exponent * log(2.0);
 }
 
-static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, int degree,
-	int index, snfs_t* candidate, mpz_t norm)
+static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, mpz_t search_n,
+	int degree, int index, snfs_t* candidate, mpz_t norm,
+	mpz_t relation_coeff)
 {
 	int rows = degree + 2;
 	int cols = rows + 1;
 	int i, r, found = 0;
-	size_t max_bits = mpz_sizeinbase(form->n, 2);
+	size_t max_bits = mpz_sizeinbase(search_n, 2);
 	mpz_t* basis;
 	mpz_t* values;
-	mpz_t a, b, power_a, power_b, gcd, relation_norm, norm_power;
+	mpz_t a, b, power_a, power_b, gcd, relation_norm, norm_limit;
 	mpz_t inverse, root;
 
 	basis = (mpz_t*)malloc((size_t)rows * (size_t)cols * sizeof(mpz_t));
@@ -952,10 +953,10 @@ static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, int degree,
 		mpz_init(basis[i]);
 	for (i = 0; i < rows; i++)
 		mpz_init(values[i]);
-	mpz_inits(a, b, power_a, power_b, gcd, relation_norm, norm_power,
+	mpz_inits(a, b, power_a, power_b, gcd, relation_norm, norm_limit,
 		inverse, root, NULL);
 
-	mpz_set(values[0], form->n);
+	mpz_set(values[0], search_n);
 	mpz_fib_ui(a, (unsigned long)index);
 	mpz_fib_ui(b, (unsigned long)(index + 1));
 	for (i = 0; i <= degree; i++)
@@ -982,7 +983,7 @@ static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, int degree,
 		mpz_t* row = basis + (size_t)r * (size_t)cols;
 		if (mpz_sgn(row[rows]) != 0 || mpz_sgn(row[0]) == 0)
 			continue;
-		mpz_gcd(gcd, form->n, row[0]);
+		mpz_gcd(gcd, search_n, row[0]);
 		if (mpz_cmp_ui(gcd, 1) != 0)
 			continue;
 
@@ -991,10 +992,16 @@ static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, int degree,
 			mpz_addmul(relation_norm, row[i], row[i]);
 		if (mpz_sgn(relation_norm) == 0)
 			continue;
-		mpz_pow_ui(norm_power, relation_norm, (unsigned long)degree);
-		if (mpz_cmp(norm_power, form->n) >= 0 ||
-			!luc_lll_irreducible(row + 1, degree) ||
-			!mpz_invert(inverse, b, form->n))
+		{
+			// Exact integer equivalent of relation_norm < N^(1/2/degree).
+			int exact_root = mpz_root(norm_limit, search_n,
+				(unsigned long)(2 * degree));
+			int norm_cmp = mpz_cmp(relation_norm, norm_limit);
+			if (norm_cmp > 0 || (exact_root && norm_cmp == 0))
+				continue;
+		}
+		if (!luc_lll_irreducible(row + 1, degree) ||
+			!mpz_invert(inverse, b, search_n))
 			continue;
 
 		snfs_copy_poly(form, candidate);
@@ -1021,14 +1028,17 @@ static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, int degree,
 			luc_lll_log_mpz(candidate->c[degree])) / (double)degree);
 		mpz_set(norm, relation_norm);
 		if (luc_keep(fobj, candidate))
+		{
+			mpz_abs(relation_coeff, row[0]);
 			found = 1;
+		}
 		if (found)
 			break;
 	}
 
 cleanup:
 	mpz_clears(a, b, power_a, power_b, gcd, relation_norm,
-		norm_power, inverse, root, NULL);
+		norm_limit, inverse, root, NULL);
 	for (i = 0; i < rows; i++)
 		mpz_clear(values[i]);
 	for (i = 0; i < rows * cols; i++)
@@ -1038,18 +1048,21 @@ cleanup:
 	return found;
 }
 
-static snfs_t* gen_lucas_lll_poly(fact_obj_t* fobj, snfs_t* form,
-	int* npolys)
+// Both Lucas generators return an owned array with *npolys initialized
+// entries; callers clear those entries and free the array.
+static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
+	mpz_t search_n, int* npolys, int allow_rerun)
 {
 	snfs_t* candidates;
 	snfs_t* polys;
 	mpz_t best_norm[25], norm;
+	mpz_t degree4_relation;
 	int kept[5] = { 0, 0, 0, 0, 0 };
 	int degree, slot, out_count = 0, i;
 	double index_estimate;
 
 	*npolys = 0;
-	index_estimate = (double)mpz_sizeinbase(form->n, 2) * log(2.0) /
+	index_estimate = (double)mpz_sizeinbase(search_n, 2) * log(2.0) /
 		log((1.0 + sqrt(5.0)) / 2.0);
 	if (index_estimate / 3.0 > (double)INT_MAX - 4.0)
 		return NULL;
@@ -1070,27 +1083,38 @@ static snfs_t* gen_lucas_lll_poly(fact_obj_t* fobj, snfs_t* form,
 	for (i = 0; i < 10; i++)
 		snfs_init(&polys[i]);
 	mpz_init(norm);
+	mpz_init(degree4_relation);
 
-	for (degree = 4; degree <= 8; degree++)
+	for (degree = 4; degree <= 8 &&
+		(!allow_rerun || mpz_sgn(degree4_relation) == 0); degree++)
 	{
 		int first = (int)llround(index_estimate / (double)degree) - 2;
 		int last = (int)llround(index_estimate / (double)(degree - 1)) + 2;
 		int degree_slot = degree - 4;
 
-		for (slot = first; slot < last; slot++)
+		for (slot = first; slot < last &&
+			(!allow_rerun || mpz_sgn(degree4_relation) == 0); slot++)
 		{
 			snfs_t candidate;
+			mpz_t relation_coeff;
 			int base = degree_slot * 5;
 			int insert = 0, shift, new_kept;
 
 			if (slot < 2)
 				continue;
 			snfs_init(&candidate);
-			if (!luc_lll_candidate(fobj, form, degree, slot, &candidate, norm))
+			mpz_init(relation_coeff);
+			if (!luc_lll_candidate(fobj, form, search_n, degree, slot, &candidate,
+				norm, relation_coeff))
 			{
+				mpz_clear(relation_coeff);
 				snfs_clear(&candidate);
 				continue;
 			}
+			if (degree == 4 && mpz_cmp_ui(relation_coeff, 1) > 0 &&
+				mpz_sgn(degree4_relation) == 0)
+				mpz_set(degree4_relation, relation_coeff);
+			mpz_clear(relation_coeff);
 
 			while (insert < kept[degree_slot] &&
 				mpz_cmp(norm, best_norm[base + insert]) >= 0)
@@ -1114,6 +1138,35 @@ static snfs_t* gen_lucas_lll_poly(fact_obj_t* fobj, snfs_t* form,
 			}
 			snfs_clear(&candidate);
 		}
+	}
+
+	if (allow_rerun && mpz_cmp_ui(degree4_relation, 1) > 0)
+	{
+		snfs_t* rerun_polys;
+		mpz_t rerun_n;
+
+		mpz_init(rerun_n);
+		mpz_mul(rerun_n, form->n, degree4_relation);
+		if (fobj->VFLAG > 0)
+			gmp_printf("gen: rerunning Fibonacci LLL with non-unit N coefficient %Zd\n",
+				degree4_relation);
+
+		for (i = 0; i < 25; i++)
+		{
+			snfs_clear(&candidates[i]);
+			mpz_clear(best_norm[i]);
+		}
+		for (i = 0; i < 10; i++)
+			snfs_clear(&polys[i]);
+		free(candidates);
+		free(polys);
+		mpz_clear(norm);
+		mpz_clear(degree4_relation);
+
+		rerun_polys = gen_lucas_lll_poly_internal(fobj, form, rerun_n,
+			npolys, 0);
+		mpz_clear(rerun_n);
+		return rerun_polys;
 	}
 
 	for (degree = 0; degree < 5; degree++)
@@ -1159,6 +1212,7 @@ static snfs_t* gen_lucas_lll_poly(fact_obj_t* fobj, snfs_t* form,
 		snfs_clear(&polys[i]);
 	free(candidates);
 	mpz_clear(norm);
+	mpz_clear(degree4_relation);
 	*npolys = out_count;
 	if (out_count == 0)
 	{
@@ -1166,6 +1220,12 @@ static snfs_t* gen_lucas_lll_poly(fact_obj_t* fobj, snfs_t* form,
 		return NULL;
 	}
 	return polys;
+}
+
+static snfs_t* gen_lucas_lll_poly(fact_obj_t* fobj, snfs_t* form,
+	int* npolys)
+{
+	return gen_lucas_lll_poly_internal(fobj, form, form->n, npolys, 1);
 }
 
 // Polynomial for one Aurifeuillian half of L(5k), k odd (see luc_aurif_split):

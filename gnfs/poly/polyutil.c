@@ -123,18 +123,19 @@ void analyze_poly(poly_config_t *config, poly_select_t *poly) {
 	if (analyze_poly_roots(&poly->apoly, PRIME_BOUND, &root_score_a))
 		return;
 
-	if (analyze_poly_size(&config->integ_aux, 
+	if (analyze_poly_size(&config->integ_aux,
 				&ddr, &dda, &poly->size_score))
-		return;
+		poly->size_score = 0.0;
 
 	get_bernstein_combined_score(poly, root_score_r + root_score_a);
 
 	poly->root_score = root_score_a;
 
-	analyze_poly_murphy(&config->integ_aux, &config->dickman_aux,
+	if (analyze_poly_murphy(&config->integ_aux, &config->dickman_aux,
 				&ddr, root_score_r, &dda, root_score_a, 
 				poly->skewness, &poly->combined_score,
-				&poly->num_real_roots);
+				&poly->num_real_roots))
+		poly->combined_score = 0.0;
 }
 
 /*------------------------------------------------------------------*/

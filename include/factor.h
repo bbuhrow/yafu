@@ -485,6 +485,7 @@ typedef struct
 	char filearg[GSTR_MAXSIZE]; // used to facilitate external trial sieving
 
     uint32_t cadoMsieve;
+    int lindep_poly_search;
     char cado_dir[GSTR_MAXSIZE];
     char convert_poly_path[GSTR_MAXSIZE];
     char cuda_sieve[GSTR_MAXSIZE];  // path to the cuda-sieve executable; non-empty selects the cuda siever

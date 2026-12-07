@@ -174,8 +174,7 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 	// end goal: snfs, gnfs, siqs, or none of these.
 	enum job_type_e target_job_type = job_unknown;
 	int numdigits = gmp_base10(fobj->N);
-	int searched_snfs = 0;
-
+	int lindep_form = 0;
 	snfs_t* poly;
 
 	// equivalent gnfs size of the snfs job, if snfs is chosen (else 0)
@@ -189,7 +188,6 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 	}
 	else
 	{
-		searched_snfs = 1;
 		// this is a factor() run: restore the original input.  More
 		// forms are likely to be detected if small factors haven't been removed.
 		// snfs_find_form is an nfs function, so we first need to put the current input
@@ -204,8 +202,8 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 		mpz_set(fobj->N, fobj->nfs_obj.gmp_n);
 	}
 
-	if (poly == NULL && searched_snfs && fobj->nfs_obj.gnfs != 1 &&
-		fobj->autofact_obj.only_pretest <= 1)
+	if (poly == NULL && fobj->nfs_obj.lindep_poly_search > 0 &&
+		!fobj->nfs_obj.skip_snfs_check && numdigits >= 60)
 	{
 		poly = (snfs_t*)malloc(sizeof(snfs_t));
 		if (poly != NULL)
@@ -214,9 +212,10 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 			poly->form_type = SNFS_LUCAS;
 			poly->coeff1 = 1;
 			poly->coeff2 = -1;
-			mpz_set(poly->n, fobj->nfs_obj.gmp_n);
+			mpz_set(poly->n, fobj->N);
+			lindep_form = 1;
 			if (fobj->VFLAG >= 0)
-				printf("fac: no built-in SNFS form; trying Fibonacci LLL search\n");
+				printf("fac: trying Fibonacci LLL form detection\n");
 		}
 		else if (fobj->VFLAG >= 0)
 		{
@@ -345,6 +344,15 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 				printf("chosing snfs based on user selection\n");
 				logprint_oc(fobj->flogname, "a",  "gnfs size: %d, equivalent gnfs size of snfs poly: %d, "
 					"chosing snfs based on user selection\n", gnfs_size, equiv_gnfs_size);
+			}
+			else if (lindep_form && equiv_gnfs_size < gnfs_size)
+			{
+				target_job_type = job_snfs;
+				printf("fac: choosing SNFS: LLL polynomial estimate %d digits is smaller than GNFS size %d\n",
+					equiv_gnfs_size, gnfs_size);
+				logprint_oc(fobj->flogname, "a",
+					"choosing SNFS: LLL polynomial estimate %d digits is smaller than GNFS size %d\n",
+					equiv_gnfs_size, gnfs_size);
 			}
 			else if (have_tune)
 			{
@@ -3512,5 +3520,3 @@ void write_factor_json(fact_obj_t* fobj, factor_work_t *fwork,
 
 	return;
 }
-
-

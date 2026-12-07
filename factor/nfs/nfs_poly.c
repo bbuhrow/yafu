@@ -347,11 +347,25 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		fibonacci_fallback = polyin->form_type == SNFS_LUCAS &&
 			polyin->exp1 == 0 && polyin->coeff1 == 1 &&
 			polyin->coeff2 == -1;
+		if (fibonacci_fallback && fobj->nfs_obj.lindep_poly_search <= 0)
+		{
+			snfs_clear(poly);
+			free(poly);
+			job->snfs = NULL;
+			return 0;
+		}
 	}
 
 	if (poly == NULL)
 	{
 		if (polyin != NULL)
+		{
+			job->snfs = NULL;
+			return 0;
+		}
+		if (fobj->nfs_obj.lindep_poly_search <= 0 ||
+			(fobj->autofact_obj.autofact_active &&
+			 fobj->autofact_obj.has_snfs_form != SNFS_LUCAS))
 		{
 			job->snfs = NULL;
 			return 0;

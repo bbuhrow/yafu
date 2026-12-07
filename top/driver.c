@@ -2050,6 +2050,7 @@ void options_to_factobj(fact_obj_t* fobj, options_t* options)
     strcpy(fobj->nfs_obj.ggnfs_dir, options->ggnfs_dir);
 
     fobj->nfs_obj.cadoMsieve = options->cadoMsieve;
+    fobj->nfs_obj.lindep_poly_search = options->lindep_poly_search;
     strcpy(fobj->nfs_obj.cado_dir, options->cado_dir);
     strcpy(fobj->nfs_obj.convert_poly_path, options->convert_poly_path);
     fobj->nfs_obj.skip_snfs_check = options->skip_snfscheck;
@@ -2141,5 +2142,4 @@ void options_to_factobj(fact_obj_t* fobj, options_t* options)
 
     return;
 }
-
 
