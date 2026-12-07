@@ -1542,19 +1542,7 @@ void applyOpt(char* opt, char* arg, options_t* options)
     }
     else if (strcmp(opt, OptionArray[155]) == 0)
     {
-        char *end;
-        errno = 0;
-        long value = strtol(arg, &end, 10);
-        if (arg == end || *end != '\0' || errno == ERANGE ||
-            value < 0 || value > INT_MAX)
-        {
-            printf("*** lindep_poly_search must be a non-negative integer; using 0 ***\n");
-            options->lindep_poly_search = 0;
-        }
-        else
-        {
-            options->lindep_poly_search = (int)value;
-        }
+        options->lindep_poly_search = 1;
     }
     else if (strcmp(opt, OptionArray[152]) == 0)
     {
