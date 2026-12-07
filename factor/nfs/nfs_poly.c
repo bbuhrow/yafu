@@ -304,7 +304,7 @@ snfs_t * snfs_find_form(fact_obj_t *fobj, mpz_t n)
 
 	if (poly->form_type == SNFS_NONE)
 	{
-		if (fobj->VFLAG >= 0) printf("nfs: couldn't find special form\n");
+		if (fobj->VFLAG >= 0) printf("nfs: no built-in special form found\n");
 		
 		snfs_clear(poly);
 		free(poly);
@@ -317,7 +317,7 @@ snfs_t * snfs_find_form(fact_obj_t *fobj, mpz_t n)
 int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optimize_poly)
 {
 	snfs_t* poly, * polys = NULL;
-	int i, npoly, npoly_gen = 0, converted_xyyxf;
+	int i, npoly, npoly_gen = 0, converted_xyyxf, fibonacci_fallback = 0;
 	FILE *f;
 	nfs_job_t *jobs, *best;
 
@@ -344,17 +344,42 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		poly = (snfs_t*)malloc(sizeof(snfs_t));
 		snfs_init(poly);
 		snfs_copy_poly(polyin, poly);
+		fibonacci_fallback = polyin->form_type == SNFS_LUCAS &&
+			polyin->exp1 == 0 && polyin->coeff1 == 1 &&
+			polyin->coeff2 == -1;
 	}
 
 	if (poly == NULL)
 	{
-		// form detection failed
-		job->snfs = NULL;
-		return 0;
+		if (polyin != NULL)
+		{
+			job->snfs = NULL;
+			return 0;
+		}
+
+		// Try the general Fibonacci polynomial search only after all existing
+		// special-form detectors have failed.
+		poly = (snfs_t*)malloc(sizeof(snfs_t));
+		if (poly == NULL)
+		{
+			job->snfs = NULL;
+			return 0;
+		}
+		snfs_init(poly);
+		poly->form_type = SNFS_LUCAS;
+		poly->coeff1 = 1;
+		poly->coeff2 = -1;
+		mpz_set(poly->n, fobj->nfs_obj.gmp_n);
+		fibonacci_fallback = 1;
+		if (fobj->VFLAG >= 0)
+			printf("nfs: trying Fibonacci LLL polynomial search\n");
 	}
 
-	xyyxf_to_cyclo_form(fobj, poly);
-	converted_xyyxf = xyyxf_to_hcunningham(poly);
+	converted_xyyxf = 0;
+	if (!fibonacci_fallback)
+	{
+		xyyxf_to_cyclo_form(fobj, poly);
+		converted_xyyxf = xyyxf_to_hcunningham(poly);
 
 	// todo: move this and subsequent dealing with primitive factors out of here.  
 	// if the user is calling snfs or nfs and we find primitive factors we should maybe
@@ -392,6 +417,7 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 			return -2;
 		}
 	}
+	}
 
 	// with the form detected and algebraic factors removed, 
 	// create a good polynomial.  start by making sure the input number
@@ -419,7 +445,11 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		return -2;
 	}
 
-	if (poly->form_type == SNFS_XYYXF)
+	if (fibonacci_fallback)
+	{
+		polys = gen_lucas_poly(fobj, poly, &npoly);
+	}
+	else if (poly->form_type == SNFS_XYYXF)
 	{
 		polys = gen_xyyxf_poly(fobj, poly, &npoly);
 	}

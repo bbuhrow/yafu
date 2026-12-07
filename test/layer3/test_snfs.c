@@ -55,6 +55,7 @@
 #include <ctype.h>
 #include "factor.h"
 #include "nfs_impl.h"
+#include "arith/lll.h"
 
 #if defined(_WIN32)
 #include <direct.h>
@@ -945,6 +946,98 @@ static void t_cli_degree(tk_ctx *tk)
     free(out);
 }
 
+static void t_lll_reduction(tk_ctx *tk)
+{
+    mpz_t basis[12];
+    int i, found = 0;
+
+    for (i = 0; i < 12; i++)
+        mpz_init(basis[i]);
+    mpz_set_ui(basis[0], 1);
+    mpz_set_ui(basis[3], 100000);
+    mpz_set_ui(basis[5], 1);
+    mpz_set_ui(basis[7], 100000);
+    mpz_set_ui(basis[10], 1);
+    mpz_set_ui(basis[11], 200000);
+
+    TK_CHECKF(tk, mpz_lll_reduce(basis, 3, 4) == 0,
+        "LLL rejected a full-rank integer basis");
+    for (i = 0; i < 3; i++)
+    {
+        mpz_t* row = basis + i * 4;
+        if (mpz_sgn(row[3]) == 0 &&
+            (mpz_sgn(row[0]) != 0 || mpz_sgn(row[1]) != 0 ||
+                mpz_sgn(row[2]) != 0))
+            found = 1;
+    }
+    TK_CHECKF(tk, found, "LLL did not expose the exact integer relation");
+    TK_CHECKF(tk, mpz_lll_reduce(basis, 4, 3) == -1,
+        "LLL accepted more basis rows than columns");
+
+    for (i = 0; i < 12; i++)
+        mpz_clear(basis[i]);
+}
+
+static void t_fibonacci_lll_fallback(tk_ctx *tk)
+{
+    static const char* input =
+        "28397769013835663644453732044228706686262604418753102370649750088121025154467512950127700823897668147";
+    mpz_t n;
+    fact_obj_t* fobj;
+    snfs_t* detected;
+    snfs_t fallback;
+    nfs_job_t job;
+    int status;
+
+    mpz_init(n);
+    TK_REQUIRE(tk, mpz_set_str(n, input, 10) == 0,
+        "could not parse Fibonacci LLL testcase");
+    fobj = new_default_factorization(n);
+    TK_REQUIRE(tk, fobj != NULL, "new_default_factorization returned NULL");
+    fobj->VFLAG = -1;
+    fobj->LOGFLAG = 0;
+    fobj->nfs_obj.user_degree = 4;
+    mpz_set(fobj->N, n);
+    mpz_set(fobj->input_N, n);
+    mpz_set(fobj->nfs_obj.gmp_n, n);
+
+    detected = snfs_find_form(fobj, n);
+    TK_CHECKF(tk, detected == NULL,
+        "existing special-form detection unexpectedly matched the LLL testcase");
+    if (detected != NULL)
+    {
+        snfs_clear(detected);
+        free(detected);
+    }
+
+    memset(&job, 0, sizeof(job));
+    snfs_init(&fallback);
+    fallback.form_type = SNFS_LUCAS;
+    fallback.coeff1 = 1;
+    fallback.coeff2 = -1;
+    mpz_set(fallback.n, n);
+    status = snfs_choose_poly(fobj, &job, &fallback, 0);
+    TK_CHECKF(tk, status > 0, "Fibonacci LLL fallback returned %d", status);
+    if (job.snfs != NULL)
+    {
+        TK_CHECKF(tk, job.snfs->poly->alg.degree == 4,
+            "Fibonacci LLL fallback selected degree %u, expected degree 4",
+            job.snfs->poly->alg.degree);
+        TK_CHECKF(tk, mpz_cmp(job.snfs->n, n) == 0,
+            "Fibonacci LLL polynomial input differs from testcase");
+        TK_CHECKF(tk, ts_common_root(job.snfs->n, job.snfs->poly->alg.coeff,
+            (int)job.snfs->poly->alg.degree, job.snfs->poly->rat.coeff[0],
+            job.snfs->poly->rat.coeff[1]),
+            "Fibonacci LLL algebraic and rational polynomials have no common root");
+        snfs_clear(job.snfs);
+        free(job.snfs);
+    }
+
+    snfs_clear(&fallback);
+    free_factobj(fobj);
+    mpz_clear(n);
+}
+
 static const tk_test tk__snfs_tests[] = {
     { "brent_2_401m",   t_case_0,  "fast snfs integration" },
     { "brent_2_613m",   t_case_1,  "fast snfs integration" },
@@ -992,6 +1085,8 @@ static const tk_test tk__snfs_tests[] = {
     { "cyclo_phi84_10615", t_case_43, "fast snfs integration cyclotomic" },
     { "xyyxf_cyclo42", t_case_44, "fast snfs integration cyclotomic" },
     { "gnfs_size_estimate", t_gnfs_size_estimate, "fast snfs integration" },
+    { "lll_reduction", t_lll_reduction, "lll" },
+    { "fibonacci_lll_fallback", t_fibonacci_lll_fallback, "fiblll" },
     { "cli_snfs_default", t_cli_snfs_default, "snfs integration cli" },
     { "cli_gnfs_flag",    t_cli_gnfs_flag,    "snfs integration cli" },
     { "cli_snfs_xover",   t_cli_snfs_xover,   "snfs integration cli" },

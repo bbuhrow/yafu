@@ -1075,6 +1075,7 @@ ECM_BIN_SRCS = \
 # 18. NFS sources
 # -----------------------------------------------------------------------------
 YAFU_NFS_SRCS = \
+    arith/lll.c \
     factor/nfs/nfs_sieving.c \
     factor/nfs/nfs_poly.c \
     factor/nfs/nfs_postproc.c \

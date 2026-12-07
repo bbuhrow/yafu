@@ -26,6 +26,8 @@ SOFTWARE.
 #include "nfs_impl.h"
 #include "ytools.h"
 #include "gmp_xface.h"
+#include "arith/lll.h"
+#include <limits.h>
 #include <math.h>
 
 // ---------------------------------------------------------------------------
@@ -882,6 +884,290 @@ static int luc_keep(fact_obj_t* fobj, snfs_t* p)
 	return 0;
 }
 
+static int luc_lll_irreducible(mpz_t* coefficients, int degree)
+{
+	static const uint32_t primes[] = {
+		2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53
+	};
+	mpz_poly_t test;
+	mpz_t content;
+	int i, irreducible = 0;
+
+	mpz_poly_init(&test);
+	test.degree = (uint32_t)degree;
+	mpz_init_set_ui(content, 0);
+	for (i = 0; i <= degree; i++)
+	{
+		mpz_set(test.coeff[i], coefficients[degree - i]);
+		mpz_gcd(content, content, test.coeff[i]);
+	}
+
+	if (mpz_cmp_ui(content, 1) == 0)
+	{
+		for (i = 0; i < (int)(sizeof(primes) / sizeof(primes[0])); i++)
+		{
+			if (mpz_divisible_ui_p(test.coeff[degree], primes[i]))
+				continue;
+			if (is_irreducible(&test, primes[i]))
+			{
+				irreducible = 1;
+				break;
+			}
+		}
+	}
+
+	mpz_clear(content);
+	mpz_poly_free(&test);
+	return irreducible;
+}
+
+static double luc_lll_log_mpz(mpz_t value)
+{
+	long exponent;
+	double fraction = mpz_get_d_2exp(&exponent, value);
+	return log(fabs(fraction)) + (double)exponent * log(2.0);
+}
+
+static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, int degree,
+	int index, snfs_t* candidate, mpz_t norm)
+{
+	int rows = degree + 2;
+	int cols = rows + 1;
+	int i, r, found = 0;
+	size_t max_bits = mpz_sizeinbase(form->n, 2);
+	mpz_t* basis;
+	mpz_t* values;
+	mpz_t a, b, power_a, power_b, gcd, relation_norm, norm_power;
+	mpz_t inverse, root;
+
+	basis = (mpz_t*)malloc((size_t)rows * (size_t)cols * sizeof(mpz_t));
+	values = (mpz_t*)malloc((size_t)rows * sizeof(mpz_t));
+	if (basis == NULL || values == NULL)
+	{
+		free(basis);
+		free(values);
+		return 0;
+	}
+	for (i = 0; i < rows * cols; i++)
+		mpz_init(basis[i]);
+	for (i = 0; i < rows; i++)
+		mpz_init(values[i]);
+	mpz_inits(a, b, power_a, power_b, gcd, relation_norm, norm_power,
+		inverse, root, NULL);
+
+	mpz_set(values[0], form->n);
+	mpz_fib_ui(a, (unsigned long)index);
+	mpz_fib_ui(b, (unsigned long)(index + 1));
+	for (i = 0; i <= degree; i++)
+	{
+		mpz_pow_ui(power_a, a, (unsigned long)(degree - i));
+		mpz_pow_ui(power_b, b, (unsigned long)i);
+		mpz_mul(values[i + 1], power_a, power_b);
+		if (mpz_sizeinbase(values[i + 1], 2) > max_bits)
+			max_bits = mpz_sizeinbase(values[i + 1], 2);
+	}
+
+	for (i = 0; i < rows; i++)
+	{
+		mpz_set_ui(basis[(size_t)i * (size_t)cols + (size_t)i], 1);
+		mpz_mul_2exp(basis[(size_t)i * (size_t)cols + (size_t)rows],
+			values[i], (mp_bitcnt_t)(max_bits + 32));
+	}
+
+	if (mpz_lll_reduce(basis, (size_t)rows, (size_t)cols) != 0)
+		goto cleanup;
+
+	for (r = 0; r < rows; r++)
+	{
+		mpz_t* row = basis + (size_t)r * (size_t)cols;
+		if (mpz_sgn(row[rows]) != 0 || mpz_sgn(row[0]) == 0)
+			continue;
+		mpz_gcd(gcd, form->n, row[0]);
+		if (mpz_cmp_ui(gcd, 1) != 0)
+			continue;
+
+		mpz_set_ui(relation_norm, 0);
+		for (i = 1; i < rows; i++)
+			mpz_addmul(relation_norm, row[i], row[i]);
+		if (mpz_sgn(relation_norm) == 0)
+			continue;
+		mpz_pow_ui(norm_power, relation_norm, (unsigned long)degree);
+		if (mpz_cmp(norm_power, form->n) >= 0 ||
+			!luc_lll_irreducible(row + 1, degree) ||
+			!mpz_invert(inverse, b, form->n))
+			continue;
+
+		snfs_copy_poly(form, candidate);
+		candidate->form_type = SNFS_LUCAS;
+		candidate->exp1 = index;
+		candidate->exp2 = 0;
+		candidate->coeff1 = 1;
+		candidate->coeff2 = -1;
+		mpz_set(candidate->n, form->n);
+		for (i = 0; i <= MAX_POLY_DEGREE; i++)
+			mpz_set_ui(candidate->c[i], 0);
+		for (i = 0; i <= degree; i++)
+			mpz_set(candidate->c[i], row[degree + 1 - i]);
+		candidate->poly->alg.degree = (uint32_t)degree;
+		candidate->poly->rat.degree = 1;
+		mpz_neg(candidate->poly->rat.coeff[0], a);
+		mpz_set(candidate->poly->rat.coeff[1], b);
+		mpz_mul(root, inverse, a);
+		mpz_mod(candidate->poly->m, root, form->n);
+		candidate->difficulty = (double)degree *
+			(luc_lll_log_mpz(b) / log(10.0)) +
+			luc_lll_log_mpz(candidate->c[degree]) / log(10.0);
+		candidate->poly->skew = exp((luc_lll_log_mpz(candidate->c[0]) -
+			luc_lll_log_mpz(candidate->c[degree])) / (double)degree);
+		mpz_set(norm, relation_norm);
+		if (luc_keep(fobj, candidate))
+			found = 1;
+		if (found)
+			break;
+	}
+
+cleanup:
+	mpz_clears(a, b, power_a, power_b, gcd, relation_norm,
+		norm_power, inverse, root, NULL);
+	for (i = 0; i < rows; i++)
+		mpz_clear(values[i]);
+	for (i = 0; i < rows * cols; i++)
+		mpz_clear(basis[i]);
+	free(values);
+	free(basis);
+	return found;
+}
+
+static snfs_t* gen_lucas_lll_poly(fact_obj_t* fobj, snfs_t* form,
+	int* npolys)
+{
+	snfs_t* candidates;
+	snfs_t* polys;
+	mpz_t best_norm[25], norm;
+	int kept[5] = { 0, 0, 0, 0, 0 };
+	int degree, slot, out_count = 0, i;
+	double index_estimate;
+
+	*npolys = 0;
+	index_estimate = (double)mpz_sizeinbase(form->n, 2) * log(2.0) /
+		log((1.0 + sqrt(5.0)) / 2.0);
+	if (index_estimate / 3.0 > (double)INT_MAX - 4.0)
+		return NULL;
+
+	candidates = (snfs_t*)malloc(25 * sizeof(snfs_t));
+	polys = (snfs_t*)malloc(10 * sizeof(snfs_t));
+	if (candidates == NULL || polys == NULL)
+	{
+		free(candidates);
+		free(polys);
+		return NULL;
+	}
+	for (i = 0; i < 25; i++)
+	{
+		snfs_init(&candidates[i]);
+		mpz_init(best_norm[i]);
+	}
+	for (i = 0; i < 10; i++)
+		snfs_init(&polys[i]);
+	mpz_init(norm);
+
+	for (degree = 4; degree <= 8; degree++)
+	{
+		int first = (int)llround(index_estimate / (double)degree) - 2;
+		int last = (int)llround(index_estimate / (double)(degree - 1)) + 2;
+		int degree_slot = degree - 4;
+
+		for (slot = first; slot < last; slot++)
+		{
+			snfs_t candidate;
+			int base = degree_slot * 5;
+			int insert = 0, shift, new_kept;
+
+			if (slot < 2)
+				continue;
+			snfs_init(&candidate);
+			if (!luc_lll_candidate(fobj, form, degree, slot, &candidate, norm))
+			{
+				snfs_clear(&candidate);
+				continue;
+			}
+
+			while (insert < kept[degree_slot] &&
+				mpz_cmp(norm, best_norm[base + insert]) >= 0)
+				insert++;
+			if (insert < 5)
+			{
+				new_kept = MIN(kept[degree_slot] + 1, 5);
+				for (shift = new_kept - 1; shift > insert; shift--)
+				{
+					snfs_copy_poly(&candidates[base + shift - 1],
+						&candidates[base + shift]);
+					candidates[base + shift].valid =
+						candidates[base + shift - 1].valid;
+					mpz_set(best_norm[base + shift],
+						best_norm[base + shift - 1]);
+				}
+				snfs_copy_poly(&candidate, &candidates[base + insert]);
+				candidates[base + insert].valid = candidate.valid;
+				mpz_set(best_norm[base + insert], norm);
+				kept[degree_slot] = new_kept;
+			}
+			snfs_clear(&candidate);
+		}
+	}
+
+	for (degree = 0; degree < 5; degree++)
+	{
+		int base = degree * 5;
+		int first = -1, second = -1;
+		for (slot = 0; slot < kept[degree]; slot++)
+		{
+			analyze_one_poly_xface(&candidates[base + slot]);
+			if (first < 0 ||
+				candidates[base + slot].poly->murphy >
+					candidates[base + first].poly->murphy)
+			{
+				second = first;
+				first = slot;
+			}
+			else if (second < 0 ||
+				candidates[base + slot].poly->murphy >
+					candidates[base + second].poly->murphy)
+			{
+				second = slot;
+			}
+		}
+		if (first >= 0)
+		{
+			snfs_copy_poly(&candidates[base + first], &polys[out_count]);
+			polys[out_count].valid = candidates[base + first].valid;
+			out_count++;
+		}
+		if (second >= 0)
+		{
+			snfs_copy_poly(&candidates[base + second], &polys[out_count]);
+			polys[out_count].valid = candidates[base + second].valid;
+			out_count++;
+		}
+	}
+	for (i = 0; i < 25; i++)
+	{
+		snfs_clear(&candidates[i]);
+		mpz_clear(best_norm[i]);
+	}
+	for (i = out_count; i < 10; i++)
+		snfs_clear(&polys[i]);
+	free(candidates);
+	mpz_clear(norm);
+	*npolys = out_count;
+	if (out_count == 0)
+	{
+		free(polys);
+		return NULL;
+	}
+	return polys;
+}
+
 // Polynomial for one Aurifeuillian half of L(5k), k odd (see luc_aurif_split):
 //   half = 5F(k)^2 + sign*5F(k) + 1 = L(2k) + 3 + sign*5F(k)
 // With k = m*k' + r (m even, r odd), X = L(k'), Y = F(k'), s = sqrt(5):
@@ -1040,6 +1326,8 @@ snfs_t* gen_lucas_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys)
 	mpz_t root, t, Fk, Fk1;
 
 	*npolys = 0;
+	if (j == 0)
+		return gen_lucas_lll_poly(fobj, poly, npolys);
 	if (j < 2)
 		return NULL;
 
