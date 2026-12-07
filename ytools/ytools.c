@@ -42,7 +42,12 @@ SOFTWARE.
 #endif
 
 #if defined(__linux__)
-#include <sys/random.h>
+#if defined(__has_include)
+#  if __has_include(<sys/random.h>)
+#    include <sys/random.h>
+#    define HAVE_GETRANDOM 1
+#  endif
+#endif
 #include <sys/time.h>
 #include <unistd.h>
 #endif
@@ -246,7 +251,7 @@ void get_random_seeds(uint32_t *seed1, uint32_t *seed2) {
     if (rand_s(&tmp[0]) == 0 && rand_s(&tmp[1]) == 0) {
         seeded = 1;
     }
-#elif defined(__linux__)
+#elif HAVE_GETRANDOM
     /* Pull all 8 bytes in a single syscall; returns 8 on success */
     if (getrandom(tmp, sizeof(tmp), 0) == (ssize_t)sizeof(tmp)) {
         seeded = 1;
