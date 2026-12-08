@@ -375,6 +375,33 @@ int grns_edw_oracle(mpz_t xo, mpz_t yo, mpz_t x, mpz_t y, mpz_t d, mpz_t k, mpz_
     return ok;
 }
 
+int grns_edw_affine_table(mpz_t *xs, mpz_t *ys, int ntab, mpz_t x, mpz_t y, mpz_t d, mpz_t n,
+    mpz_t g)
+{
+    mpz_t x2, y2, cx, cy, t, u, v, w;
+    int ok = 1, j;
+
+    mpz_inits(x2, y2, cx, cy, t, u, v, w, NULL);
+    mpz_set(xs[0], x);
+    mpz_set(ys[0], y);
+    mpz_set(x2, x);
+    mpz_set(y2, y);
+    mpz_set(cx, x);
+    mpz_set(cy, y);
+    if (ntab > 1)
+    {
+        ok = aff_add(x2, y2, cx, cy, d, n, g, t, u, v, w);     // 2 (x, y)
+        for (j = 1; j < ntab && ok; j++)
+        {
+            mpz_set(xs[j], xs[j - 1]);
+            mpz_set(ys[j], ys[j - 1]);
+            ok = aff_add(xs[j], ys[j], x2, y2, d, n, g, t, u, v, w);
+        }
+    }
+    mpz_clears(x2, y2, cx, cy, t, u, v, w, NULL);
+    return ok;
+}
+
 void grns_edw_save_line(FILE *f, mpz_t a24, uint64_t b1, mpz_t n, mpz_t Y, mpz_t Z)
 {
     mpz_t A, X, Zm;

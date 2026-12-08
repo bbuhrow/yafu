@@ -122,11 +122,54 @@ GRNS_HD void edw_add_c(const E &e, const EdwView &V, int out, int in, int cq, in
         e.mul(V.v(out + EDW_T), Ev, H, st);
 }
 
+// Mixed addition: the cached point has Z = 1 (affine table, EDW_Z2 not stored), so D = Z1 * 2 is
+// an addition instead of a product.  bounds: D = 2 (a sum of a mul output with itself, the
+// minuend only); F, G = D -+ C < 4 / < 3 (swapped when neg); mul inputs max 4.
+template <class E>
+GRNS_HD void edw_add_aff(const E &e, const EdwView &V, int out, int in, int cq, int neg, int want_t)
+{
+    const int st = V.st;
+    uint32_t *X = V.v(in + EDW_X), *Y = V.v(in + EDW_Y), *Z = V.v(in + EDW_Z), *T = V.v(in + EDW_T);
+    uint32_t *A = V.v(EDW_TMP + 0), *B = V.v(EDW_TMP + 1), *C = V.v(EDW_TMP + 2);
+    uint32_t *D = V.v(EDW_TMP + 3), *Ev = V.v(EDW_TMP + 4), *F = V.v(EDW_TMP + 5);
+    uint32_t *G = V.v(EDW_TMP + 6), *H = V.v(EDW_TMP + 7);
+    uint32_t *u = V.v(EDW_TMP + 8), *v = V.v(EDW_TMP + 9);
+    uint32_t *ymx = V.v(cq + EDW_YMX), *ypx = V.v(cq + EDW_YPX);
+
+    e.sub(u, Y, X, st);
+    e.add(v, Y, X, st);
+    e.mul(A, u, neg ? ypx : ymx, st);
+    e.mul(B, v, neg ? ymx : ypx, st);
+    e.mul(C, T, V.v(cq + EDW_T2D), st);
+    e.add(D, Z, Z, st);
+    e.sub(Ev, B, A, st);
+    e.add(H, B, A, st);
+    if (neg)
+    {
+        e.add(F, D, C, st);
+        e.sub(G, D, C, st);
+    }
+    else
+    {
+        e.sub(F, D, C, st);
+        e.add(G, D, C, st);
+    }
+    e.mul(V.v(out + EDW_X), Ev, F, st);
+    e.mul(V.v(out + EDW_Y), G, H, st);
+    e.mul(V.v(out + EDW_Z), F, G, st);
+    if (want_t)
+        e.mul(V.v(out + EDW_T), Ev, H, st);
+}
+
 // same, with the cached point given as a table entry j (point (2j+1)R)
 template <class E>
-GRNS_HD void edw_add(const E &e, const EdwView &V, int out, int in, int tabidx, int neg, int want_t)
+GRNS_HD void edw_add(const E &e, const EdwView &V, int out, int in, int tabidx, int neg, int want_t,
+    int mixed = 0)
 {
-    edw_add_c(e, V, out, in, EDW_TAB + 4 * tabidx, neg, want_t);
+    if (mixed)
+        edw_add_aff(e, V, out, in, EDW_TAB + 4 * tabidx, neg, want_t);
+    else
+        edw_add_c(e, V, out, in, EDW_TAB + 4 * tabidx, neg, want_t);
 }
 
 // dst = cached form of src (needs T): (Y-X, Y+X, 2d T, 2Z).
@@ -178,7 +221,8 @@ GRNS_HD void edw_table(const E &e, const EdwView &V, int ntab)
 // over several calls).  A digit v adds table entry |v|>>1, negated if v < 0.
 // T is computed only when the next operation is an addition (or at i == 0).
 template <class E>
-GRNS_HD void edw_chain(const E &e, const EdwView &V, const int16_t *dig, int hi, int lo, int top)
+GRNS_HD void edw_chain(const E &e, const EdwView &V, const int16_t *dig, int hi, int lo, int top,
+    int mixed = 0)
 {
     for (int i = hi; i >= lo; i--)
     {
@@ -186,7 +230,7 @@ GRNS_HD void edw_chain(const E &e, const EdwView &V, const int16_t *dig, int hi,
         if (i < top)
             edw_dbl(e, V, EDW_R, EDW_R, (v != 0) || (i == 0));
         if (v != 0)
-            edw_add(e, V, EDW_R, EDW_R, (v < 0 ? -v : v) >> 1, v < 0, i == 0);
+            edw_add(e, V, EDW_R, EDW_R, (v < 0 ? -v : v) >> 1, v < 0, i == 0, mixed);
     }
 }
 

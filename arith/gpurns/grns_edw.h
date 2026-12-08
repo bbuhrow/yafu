@@ -55,6 +55,11 @@ int grns_edw_choose_w(mpz_t k, int wmax);
 // inversion fails.
 int grns_edw_oracle(mpz_t xo, mpz_t yo, mpz_t x, mpz_t y, mpz_t d, mpz_t k, mpz_t n, mpz_t g);
 
+// Affine odd multiples (2j+1)(x, y), j < ntab, into xs[j], ys[j] (one inversion pair per
+// addition).  Returns 0 with g set when an inversion fails.
+int grns_edw_affine_table(mpz_t *xs, mpz_t *ys, int ntab, mpz_t x, mpz_t y, mpz_t d, mpz_t n,
+    mpz_t g);
+
 // A save_b1 line for GMP-ECM / yafu stage 2 from the Edwards (Y : Z) of a
 // lane (plain residues, not Montgomery form): the Montgomery image
 // X = Z + Y, Z = Z - Y on A = 4 a24 - 2.

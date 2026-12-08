@@ -801,12 +801,21 @@ GRNS_HD void edw_dbl_c(const R &r, typename R::V *Q, int want_t)
 // they multiply (u, v): swapped by the caller for a negated entry (neg).
 // cq[2] = 2d T, cq[3] = 2 Z.  Bounds as edw_add_c.
 template <class R>
-GRNS_HD void edw_add_cq(const R &r, typename R::V *Q, const typename R::V *cq, int neg, int want_t)
+GRNS_HD void edw_add_cq(const R &r, typename R::V *Q, const typename R::V *cq, int neg, int want_t,
+    int mixed = 0)
 {
     typedef typename R::V V;
     V u, v, A, B, C, D, Ev, F, G, H;
     r.sub(u, Q[EDW_Y], Q[EDW_X]);
     r.add(v, Q[EDW_Y], Q[EDW_X]);
+    if (mixed)
+    {
+        // affine table entry (Z = 1): D = 2 Z, no product (cq[3] is not used)
+        CMulOp<V> o[3] = { { &A, &u, &cq[0] }, { &B, &v, &cq[1] }, { &C, &Q[EDW_T], &cq[2] } };
+        r.template mul<3>(o);
+        r.add(D, Q[EDW_Z], Q[EDW_Z]);
+    }
+    else
     {
         CMulOp<V> o[4] = { { &A, &u, &cq[0] }, { &B, &v, &cq[1] }, { &C, &Q[EDW_T], &cq[2] },
             { &D, &Q[EDW_Z], &cq[3] } };
@@ -902,7 +911,8 @@ GRNS_HD void edw_table_c(const R &r, uint32_t *blk, int ntab)
 
 // digit loop for i = hi down to lo (see edw_chain); R is loaded and stored once
 template <class R>
-GRNS_HD void edw_chain_c(const R &r, uint32_t *blk, const int16_t *dig, int hi, int lo, int top)
+GRNS_HD void edw_chain_c(const R &r, uint32_t *blk, const int16_t *dig, int hi, int lo, int top,
+    int mixed = 0)
 {
     typedef typename R::V V;
     V Q[4], cq[4];
@@ -919,8 +929,9 @@ GRNS_HD void edw_chain_c(const R &r, uint32_t *blk, const int16_t *dig, int hi, 
             cm_load(r, cq[0], blk, e + (neg ? EDW_YPX : EDW_YMX));
             cm_load(r, cq[1], blk, e + (neg ? EDW_YMX : EDW_YPX));
             cm_load(r, cq[2], blk, e + EDW_T2D);
-            cm_load(r, cq[3], blk, e + EDW_Z2);
-            edw_add_cq(r, Q, cq, neg, i == 0);
+            if (!mixed)
+                cm_load(r, cq[3], blk, e + EDW_Z2);
+            edw_add_cq(r, Q, cq, neg, i == 0, mixed);
         }
     }
     for (int j = 0; j < 4; j++)

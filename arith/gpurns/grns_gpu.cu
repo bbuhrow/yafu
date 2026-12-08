@@ -737,14 +737,14 @@ __global__ void k_edw_table(E e, uint32_t *buf, int L, int nw, int ntab)
 
 template <class E>
 __global__ void k_edw_chain(E e, uint32_t *buf, const int16_t *dig, int L, int nw,
-    int hi, int lo, int top)
+    int hi, int lo, int top, int mixed)
 {
     int l = blockIdx.x * blockDim.x + threadIdx.x;
     if (l >= L)
         return;
     EdwView V;
     V.b = buf + l; V.vs = (size_t)nw * L; V.st = L;
-    edw_chain(e, V, dig, hi, lo, top);
+    edw_chain(e, V, dig, hi, lo, top, mixed);
 }
 
 // runner for EdwJob::run: the chain is split into launches over digit
@@ -808,7 +808,7 @@ struct GpuRunner
             int lo = hi - step + 1;
             if (lo < 0) lo = 0;
             CK(cudaEventRecord(t0));
-            k_edw_chain<E><<<blocks_for(job.L, 128), 128>>>(de, dbuf, ddig, job.L, job.nw, hi, lo, top);
+            k_edw_chain<E><<<blocks_for(job.L, 128), 128>>>(de, dbuf, ddig, job.L, job.nw, hi, lo, top, job.mixed);
             float ms = done_ms();
             // aim at target_ms per launch; grow at most 2x at a time
             double per = ms / (hi - lo + 1);
@@ -989,12 +989,12 @@ __global__ void k_edwc_table(typename R::Par par, uint32_t *buf, int nval, int n
 
 template <class R>
 __global__ void k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *dig, int nval,
-    int hi, int lo, int top)
+    int hi, int lo, int top, int mixed)
 {
     extern __shared__ uint32_t smem[];
     CT_REBASE(par);
     R r(par, smem);
-    edw_chain_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, dig, hi, lo, top);
+    edw_chain_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, dig, hi, lo, top, mixed);
 }
 
 // runner for EdwJob::run, option C: state packed block-major (EdwJob::pack_c)
@@ -1055,7 +1055,7 @@ struct GpuCRunner
             int lo = hi - step + 1;
             if (lo < 0) lo = 0;
             CK(cudaEventRecord(t0));
-            k_edwc_chain<R><<<job.L / 32, 32 * R::T, smem>>>(par, dbuf, ddig, job.nval, hi, lo, top);
+            k_edwc_chain<R><<<job.L / 32, 32 * R::T, smem>>>(par, dbuf, ddig, job.nval, hi, lo, top, job.mixed);
             float ms = done_ms();
             double per = ms / (hi - lo + 1);
             int ns = per > 0 ? (int)(target_ms / per) : step * 2;

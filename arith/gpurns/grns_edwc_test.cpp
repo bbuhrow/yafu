@@ -38,7 +38,7 @@ struct HostCRunner
     {
         R r(par, sh.data());
         for (int b = 0; b < job.L / 32; b++)
-            edw_chain_c(r, cbuf.data() + b * stride, dig, top, 0, top);
+            edw_chain_c(r, cbuf.data() + b * stride, dig, top, 0, top, job.mixed);
     }
 };
 

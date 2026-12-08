@@ -30,6 +30,7 @@ struct EdwJob
 {
     Setup *S;
     int L, nw, wmax, nval, chunkbits, nchunks;
+    bool mixed;                     // table = affine (Z = 1) odd multiples built here on the host
     bool once;                      // one window table and one wNAF stream for all of K (default)
     uint64_t b1, m0;
     mpz_t N, K;
@@ -71,6 +72,7 @@ struct EdwJob
         mpz_init_set_ui(K, 1);
         for (int i = 0; i < nchunks; i++)
             mpz_mul(K, K, chunks[i]);
+        mixed = once && (getenv("GRNS_EDW_MIXED") ? atoi(getenv("GRNS_EDW_MIXED")) != 0 : b1 >= 20000);
         buf.assign(words(), 0);
         m.resize(L);
         fset.resize(L);
@@ -99,7 +101,75 @@ struct EdwJob
             S->to_monty(w.data(), one);
             lane_put(buf.data() + (size_t)EDW_ONE * vsz, L, l, w.data(), nw);
         }
+        if (mixed)
+        {
+            build_affine_tables();
+            if (getenv("GRNS_EDW_VERBOSE"))
+                fprintf(stderr, "  [mixed addition: affine host tables]\n");
+        }
         mpz_clears(X, Y, Z, T, d2, a24, fg, one, NULL);
+    }
+
+    // Mixed-addition tables (sec 7.1 of docs/gpu_ecm_stage1_speedup.md): per lane the odd
+    // multiples (2j+1) R0 in affine form on the host (GMP, one inversion pair per point),
+    // stored cached as (y-x, y+x, 2d x y, -) with Z = 1 implied, and R = identity (0 : 1 : 1 : 0)
+    // as zero / Montgomery-one words; the GPU never runs the table kernel.  A lane whose
+    // inversion fails (a factor of N) is marked fset like a lane set up from a factor.
+    void build_affine_tables()
+    {
+        const int w = grns_edw_choose_w(K, wmax), ntab = 1 << (w - 2);
+        std::vector<uint32_t> wd(nw);
+        mpz_t *xs = (mpz_t *)malloc(sizeof(mpz_t) * ntab), *ys = (mpz_t *)malloc(sizeof(mpz_t) * ntab);
+        for (int j = 0; j < ntab; j++) { mpz_init(xs[j]); mpz_init(ys[j]); }
+        mpz_t X, Y, Z, T, d2, a24, d, g, a, one;
+        mpz_inits(X, Y, Z, T, d2, a24, d, g, a, one, NULL);
+        mpz_set_ui(one, 1);
+        const size_t vsz = (size_t)nw * L;
+        for (int l = 0; l < L; l++)
+        {
+            int fac;
+            if (fset[l])
+                continue;
+            lane_curve(l, X, Y, Z, T, d2, a24, &fac);
+            mpz_set(d, d2);
+            if (mpz_odd_p(d))
+                mpz_add(d, d, N);
+            mpz_divexact_ui(d, d, 2);                        // d = d2 / 2 mod N
+            mpz_mod(d, d, N);
+            if (!grns_edw_affine_table(xs, ys, ntab, X, Y, d, N, g))
+            {
+                fset[l] = 1;
+                continue;
+            }
+            for (int j = 0; j < ntab; j++)
+            {
+                uint32_t *tb = buf.data() + (size_t)(EDW_TAB + 4 * j) * vsz;
+                mpz_sub(a, ys[j], xs[j]);
+                mpz_mod(a, a, N);
+                S->to_monty(wd.data(), a);
+                lane_put(tb + (size_t)EDW_YMX * vsz, L, l, wd.data(), nw);
+                mpz_add(a, ys[j], xs[j]);
+                mpz_mod(a, a, N);
+                S->to_monty(wd.data(), a);
+                lane_put(tb + (size_t)EDW_YPX * vsz, L, l, wd.data(), nw);
+                mpz_mul(a, xs[j], ys[j]);
+                mpz_mul(a, a, d2);
+                mpz_mod(a, a, N);
+                S->to_monty(wd.data(), a);
+                lane_put(tb + (size_t)EDW_T2D * vsz, L, l, wd.data(), nw);
+            }
+            // R = identity
+            std::fill(wd.begin(), wd.end(), 0u);
+            lane_put(buf.data() + (size_t)(EDW_R + EDW_X) * vsz, L, l, wd.data(), nw);
+            lane_put(buf.data() + (size_t)(EDW_R + EDW_T) * vsz, L, l, wd.data(), nw);
+            S->to_monty(wd.data(), one);
+            lane_put(buf.data() + (size_t)(EDW_R + EDW_Y) * vsz, L, l, wd.data(), nw);
+            lane_put(buf.data() + (size_t)(EDW_R + EDW_Z) * vsz, L, l, wd.data(), nw);
+        }
+        for (int j = 0; j < ntab; j++) { mpz_clear(xs[j]); mpz_clear(ys[j]); }
+        free(xs);
+        free(ys);
+        mpz_clears(X, Y, Z, T, d2, a24, d, g, a, one, NULL);
     }
 
     void done()
@@ -122,7 +192,8 @@ struct EdwJob
             int w = grns_edw_choose_w(K, wmax);
             dig.assign((size_t)mpz_sizeinbase(K, 2) + 2, 0);
             int top = grns_edw_wnaf(dig.data(), (int)dig.size(), K, w);
-            r.table(1 << (w - 2));
+            if (!mixed)
+                r.table(1 << (w - 2));
             r.chain(dig.data(), top);
             return;
         }
@@ -299,7 +370,7 @@ struct HostRunner
     void chain(const int16_t *dig, int top)
     {
         for (int l = l0; l < l1; l++)
-            edw_chain(e, job.view(buf, l), dig, top, 0, top);
+            edw_chain(e, job.view(buf, l), dig, top, 0, top, job.mixed);
     }
 };
 
