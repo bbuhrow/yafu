@@ -51,6 +51,8 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "avx_ecm.h"
 #include "soe.h"
 #include "arith.h"
@@ -2466,6 +2468,7 @@ void vececm(thread_data_t* tdata)
     int found = 0;
     int result;
     mpz_t gmpt, gmpn, tmp_factor;
+    mpz_t resume_inv4;          // 1/4 mod N, used by the stage-2 resume loader
     // these track the range over which we currently have a prime list.
     uint64_t rangemin;
     uint64_t rangemax;
@@ -2508,6 +2511,16 @@ void vececm(thread_data_t* tdata)
     {
         // for Mersenne's, the original input is stored here.
         extract_bignum_from_vec_to_mpz(gmpn, tdata[0].mdata->vnhat, 0, (int)NWORDS);
+    }
+
+    // stage-2 resume: precompute 1/4 mod N for a24 = (A+2)/4 during point load
+    mpz_init(resume_inv4);
+    if (tdata[0].resume)
+    {
+        mpz_t four;
+        mpz_init_set_ui(four, 4);
+        mpz_invert(resume_inv4, four, gmpn);
+        mpz_clear(four);
     }
 
     vec_set_raw_ui(tdata[0].mdata, one, 1);    // raw 1: a product with it leaves Montgomery form
@@ -2596,6 +2609,18 @@ void vececm(thread_data_t* tdata)
         }
 
         gettimeofday(&startt, NULL);
+
+        if (tdata[0].resume)
+        {
+            // load this VECLEN-wide batch of saved stage-1 points, one per
+            // thread; stage 2 (below) then runs exactly as for fresh curves.
+            uint32_t rt;
+            for (rt = 0; rt < threads; rt++)
+                avxecm_resume_load_batch(tdata, rt, (int)threads,
+                    (uint32_t)curve, gmpn, resume_inv4);
+        }
+        else
+        {
 
         // parallel curve building        
         for (i = 0; i < threads; i++)
@@ -2888,6 +2913,7 @@ void vececm(thread_data_t* tdata)
             }
 
         }
+        }   // end if(!resume): stage-1 build/run/save (skipped on resume)
 
         // always stop when a factor is found
         //if (found)
@@ -3097,6 +3123,7 @@ void vececm(thread_data_t* tdata)
     mpz_clear(gmpn);
     mpz_clear(gmpt);
     mpz_clear(tmp_factor);
+    mpz_clear(resume_inv4);
     return;
 }
 
@@ -3538,6 +3565,213 @@ done:
 // (g : 1 + g : 1 : g(1+g)) in Edwards coordinates (Z - Y = -g is nonzero mod
 // n, so stage 2 still gets a usable lane).  A denominator that is 0 mod n
 // (m hits a torsion/excluded value mod n) moves on to m + 1.
+// ---------------------------------------------------------------------------
+// FFT-stage-2 resume loader.
+//
+// Picks up a stage-1 save file (the GPU grns_gpu run writes these) and lets
+// AVX-ECM finish only stage 2, vectorized and multithreaded.  The save lines
+// carry the stage-1 point on the Montgomery image of the Edwards curve:
+//   A = 4*a24 - 2,  X = Z + Y,  Z = Z - Y   (plain residues mod N)
+// which is exactly what avxecm_edw_stage1() leaves in P->X / P->Z and what the
+// FFT stage 2 consumes; work->s holds a24 = (A+2)/4.  Both are stored in the
+// same Montgomery form the curve build uses (via vec_monty_mulR + vec_lane_set).
+// ---------------------------------------------------------------------------
+
+int avxecm_resume_read(const char *fname, mpz_t N, uint64_t *B1,
+    mpz_t **As_out, mpz_t **Xs_out, mpz_t **Zs_out, uint32_t *ncurves_out)
+{
+    FILE *f;
+    size_t cap = 256, cnt = 0, k;
+    mpz_t *As, *Xs, *Zs;
+    int haveN = 0;
+    uint64_t b1 = 0;
+    char line[8192];
+
+    f = fopen(fname, "r");
+    if (f == NULL)
+        return -1;
+
+    As = (mpz_t *)malloc(cap * sizeof(mpz_t));
+    Xs = (mpz_t *)malloc(cap * sizeof(mpz_t));
+    Zs = (mpz_t *)malloc(cap * sizeof(mpz_t));
+    if ((As == NULL) || (Xs == NULL) || (Zs == NULL))
+    {
+        free(As); free(Xs); free(Zs);
+        fclose(f);
+        return -1;
+    }
+
+    while (fgets(line, sizeof(line), f) != NULL)
+    {
+        mpz_t A, X, Z, Nl;
+        int haveA = 0, haveX = 0, haveZ = 0, haveNl = 0;
+        char *tok;
+
+        mpz_inits(A, X, Z, Nl, NULL);
+
+        // each line is a list of "KEY=VALUE;" tokens
+        tok = strtok(line, ";");
+        while (tok != NULL)
+        {
+            char *eq;
+            while ((*tok == ' ') || (*tok == '\t'))
+                tok++;
+            eq = strchr(tok, '=');
+            if (eq != NULL)
+            {
+                char *key = tok, *val = eq + 1, *e;
+                *eq = '\0';
+                while ((*val == ' ') || (*val == '\t'))
+                    val++;
+                e = val + strlen(val);
+                while ((e > val) && ((e[-1] == '\n') || (e[-1] == '\r') ||
+                    (e[-1] == ' ') || (e[-1] == '\t')))
+                    *--e = '\0';
+
+                if (strcmp(key, "A") == 0)       { mpz_set_str(A, val, 0);  haveA = 1; }
+                else if (strcmp(key, "X") == 0)  { mpz_set_str(X, val, 0);  haveX = 1; }
+                else if (strcmp(key, "Z") == 0)  { mpz_set_str(Z, val, 0);  haveZ = 1; }
+                else if (strcmp(key, "N") == 0)  { mpz_set_str(Nl, val, 0); haveNl = 1; }
+                else if (strcmp(key, "B1") == 0) { b1 = strtoull(val, NULL, 10); }
+            }
+            tok = strtok(NULL, ";");
+        }
+
+        if (haveNl && !haveN)
+        {
+            mpz_set(N, Nl);
+            haveN = 1;
+        }
+
+        // a usable curve needs at least A and X (Z defaults to 1)
+        if (haveA && haveX)
+        {
+            if (cnt == cap)
+            {
+                mpz_t *rA, *rX, *rZ;
+                cap *= 2;
+                rA = (mpz_t *)realloc(As, cap * sizeof(mpz_t));
+                rX = (mpz_t *)realloc(Xs, cap * sizeof(mpz_t));
+                rZ = (mpz_t *)realloc(Zs, cap * sizeof(mpz_t));
+                if ((rA == NULL) || (rX == NULL) || (rZ == NULL))
+                {
+                    free(rA ? rA : As); free(rX ? rX : Xs); free(rZ ? rZ : Zs);
+                    mpz_clears(A, X, Z, Nl, NULL);
+                    fclose(f);
+                    return -1;
+                }
+                As = rA; Xs = rX; Zs = rZ;
+            }
+            mpz_init_set(As[cnt], A);
+            mpz_init_set(Xs[cnt], X);
+            if (haveZ)
+                mpz_init_set(Zs[cnt], Z);
+            else
+                mpz_init_set_ui(Zs[cnt], 1);
+            cnt++;
+        }
+
+        mpz_clears(A, X, Z, Nl, NULL);
+    }
+    fclose(f);
+
+    if (!haveN || (cnt == 0))
+    {
+        for (k = 0; k < cnt; k++)
+        {
+            mpz_clear(As[k]); mpz_clear(Xs[k]); mpz_clear(Zs[k]);
+        }
+        free(As); free(Xs); free(Zs);
+        return -1;
+    }
+
+    *As_out = As;
+    *Xs_out = Xs;
+    *Zs_out = Zs;
+    *ncurves_out = (uint32_t)cnt;
+    if (B1 != NULL)
+        *B1 = b1;
+    return 0;
+}
+
+void avxecm_resume_free(mpz_t *As, mpz_t *Xs, mpz_t *Zs, uint32_t ncurves)
+{
+    uint32_t k;
+    if (As != NULL) { for (k = 0; k < ncurves; k++) mpz_clear(As[k]); free(As); }
+    if (Xs != NULL) { for (k = 0; k < ncurves; k++) mpz_clear(Xs[k]); free(Xs); }
+    if (Zs != NULL) { for (k = 0; k < ncurves; k++) mpz_clear(Zs[k]); free(Zs); }
+}
+
+void avxecm_resume_load_batch(thread_data_t *tdata, uint32_t tid, int threads,
+    uint32_t curve, mpz_t N, mpz_t inv4)
+{
+    vec_monty_t *mdata = tdata[tid].mdata;
+    ecm_work *work = tdata[tid].work;
+    mpz_t *As = tdata[0].resume_As;
+    mpz_t *Xs = tdata[0].resume_Xs;
+    mpz_t *Zs = tdata[0].resume_Zs;
+    uint32_t nc = tdata[0].resume_ncurves;
+    mpz_t X, Z, A;
+    int i;
+
+    mpz_inits(X, Z, A, NULL);
+
+    vecClear(tdata[tid].P->X);
+    vecClear(tdata[tid].P->Z);
+    vecClear(tdata[tid].work->s);
+
+    for (i = 0; i < VECLEN; i++)
+    {
+        // global curve id for (loop position, thread, lane); matches the id
+        // used when the per-curve factor is reported later in vececm().
+        uint32_t fidx = curve * (uint32_t)threads + tid * (uint32_t)VECLEN + (uint32_t)i;
+        uint32_t src = (fidx < nc) ? fidx : (fidx % nc);   // wrap to pad a short tail batch
+
+        mpz_set(X, Xs[src]);
+        mpz_set(Z, Zs[src]);
+
+        // a24 = (A + 2) / 4  mod N   (inverse of 4 precomputed by the caller)
+        mpz_add_ui(A, As[src], 2);
+        mpz_mul(A, A, inv4);
+        mpz_mod(A, A, N);
+
+        if (mdata->isMersenne == 0)
+        {
+            vec_monty_mulR(mdata, X, N);
+            vec_monty_mulR(mdata, Z, N);
+            vec_monty_mulR(mdata, A, N);
+        }
+        else
+        {
+            mpz_tdiv_r(X, X, N);
+            mpz_tdiv_r(Z, Z, N);
+            mpz_tdiv_r(A, A, N);
+        }
+
+        vec_lane_set(mdata, tdata[tid].P->X, X, i);
+        vec_lane_set(mdata, tdata[tid].P->Z, Z, i);
+        vec_lane_set(mdata, tdata[tid].work->s, A, i);
+
+        tdata[tid].sigma[i] = 0;   // unknown / not needed for stage 2
+    }
+
+    // mirror the size bookkeeping the curve-build task sets, since it is skipped
+    work->diff1->size = work->n->size;
+    work->diff2->size = work->n->size;
+    work->sum1->size  = work->n->size;
+    work->sum2->size  = work->n->size;
+    work->pt1.X->size = work->n->size;
+    work->pt1.Z->size = work->n->size;
+    work->pt2.X->size = work->n->size;
+    work->pt2.Z->size = work->n->size;
+    work->tt1->size   = work->n->size;
+    work->tt2->size   = work->n->size;
+    work->tt3->size   = work->n->size;
+    work->tt4->size   = work->n->size;
+
+    mpz_clears(X, Z, A, NULL);
+}
+
 void vec_build_one_curve_edwards(thread_data_t *tdata, mpz_t X, mpz_t Z, mpz_t A,
     uint64_t sigma, int lane)
 {

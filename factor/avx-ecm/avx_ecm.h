@@ -1287,6 +1287,16 @@ typedef struct
     struct avxecm_s2fft_s *s2fft;   // FFT stage 2 (shared; NULL: pairing)
     struct avxecm_s2eds_s *s2eds;   // EDS stage 2 (shared; replaces s2fft when set)
     int curve_type;                 // AVXECM_CURVE_*
+
+    // FFT-stage-2 resume: pick up a stage-1 save file (e.g. from the GPU
+    // grns_gpu run) and finish only stage 2.  Set on every thread; the
+    // parsed per-curve arrays live once and are shared (read only), indexed
+    // by the global curve id so each lane loads its own saved point.
+    int resume;                     // nonzero: skip stage-1 build/run, load a point
+    mpz_t *resume_As;               // per-curve A  (= 4*a24 - 2), plain residue mod N
+    mpz_t *resume_Xs;               // per-curve X  (Montgomery image Z+Y), plain mod N
+    mpz_t *resume_Zs;               // per-curve Z  (Montgomery image Z-Y), plain mod N
+    uint32_t resume_ncurves;        // number of saved curves in the arrays
 } thread_data_t;
 
 // curve families (option avxecm_curve, ecm_obj.avx_curve)
@@ -1306,6 +1316,22 @@ void vec_ecm_pt_init(ecm_pt *pt, uint32_t words);
 void vec_ecm_pt_free(ecm_pt *pt);
 void vec_ecm_work_init(ecm_work *work);
 void vec_ecm_work_free(ecm_work *work);
+
+// FFT-stage-2 resume loader (avxecm.c).
+//   avxecm_resume_read  parses a grns_gpu/AVX-ECM stage-1 save file whose
+//     lines look like "METHOD=ECM; A=0x..; B1=..; N=0x..; X=0x..; Z=0x..;".
+//     A = 4*a24 - 2, X = Z+Y, Z = Z-Y (Montgomery image, plain residues mod N;
+//     Z defaults to 1 if absent).  N and B1 are taken from the file.  Allocates
+//     the three mpz_t arrays (caller frees with avxecm_resume_free).  Returns 0
+//     on success, nonzero on failure (file missing / no usable lines).
+//   avxecm_resume_load_batch  fills thread `tid`'s point (P->X, P->Z) and
+//     work->s (= (A+2)/4 mod N) for one VECLEN-wide batch at loop position
+//     `curve`, in the same Montgomery form the curve build produces.
+int  avxecm_resume_read(const char *fname, mpz_t N, uint64_t *B1,
+    mpz_t **As_out, mpz_t **Xs_out, mpz_t **Zs_out, uint32_t *ncurves_out);
+void avxecm_resume_free(mpz_t *As, mpz_t *Xs, mpz_t *Zs, uint32_t ncurves);
+void avxecm_resume_load_batch(thread_data_t *tdata, uint32_t tid, int threads,
+    uint32_t curve, mpz_t N, mpz_t inv4);
 
 
 

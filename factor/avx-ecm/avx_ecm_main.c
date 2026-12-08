@@ -325,6 +325,12 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
     uint64_t sigma = fobj->ecm_obj.sigma;
     uint32_t maxbits, mmaxbits, nwords, nblocks;
 
+    // FFT-stage-2 resume: if AVXECM_ECM_RESUME names a stage-1 save file, load
+    // its points (and N / B1 / curve count) and run only stage 2.
+    int do_resume = 0;
+    mpz_t *resume_As = NULL, *resume_Xs = NULL, *resume_Zs = NULL;
+    uint32_t resume_ncurves = 0;
+
 	// timing variables
 	struct timeval stopt;	// stop time of this job
 	struct timeval startt;	// start time of this job
@@ -372,6 +378,38 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
     mpz_init(g);
     mpz_init(r);
     mpz_init(N);
+
+    // FFT-stage-2 resume: parse the stage-1 save file (grns_gpu / AVX-ECM) and
+    // override N, B1 and the curve count from it, before anything derives from
+    // the input.  The points themselves are stashed into tdata after init.
+    {
+        const char *resume_file = getenv("AVXECM_ECM_RESUME");
+        if ((resume_file != NULL) && (resume_file[0] != '\0'))
+        {
+            uint64_t rb1 = 0;
+            if ((avxecm_resume_read(resume_file, N, &rb1, &resume_As, &resume_Xs,
+                    &resume_Zs, &resume_ncurves) == 0) && (resume_ncurves > 0))
+            {
+                do_resume = 1;
+                mpz_set(fobj->N, N);
+                mpz_set(fobj->ecm_obj.gmp_n, N);
+                if (rb1 > 0)
+                {
+                    B1 = rb1;
+                    b1 = rb1;
+                }
+                numcurves = resume_ncurves;
+                if (verbose >= 0)
+                    printf("ecm: resuming stage 2 for %u curves from %s "
+                        "(B1=%" PRIu64 ")\n", resume_ncurves, resume_file, B1);
+            }
+            else if (verbose >= 0)
+            {
+                printf("ecm: resume file '%s' could not be read; "
+                    "proceeding normally\n", resume_file);
+            }
+        }
+    }
 
     // set N equal to the original input, so we can
     // detect Mersenne inputs correctly.
@@ -888,7 +926,14 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
         tdata[i].NBLOCKS = nblocks;
         tdata[i].NWORDS = nwords;
         tdata[i].curve_type = fobj->ecm_obj.avx_curve;
-        
+
+        // stage-2 resume: share the parsed per-curve point arrays (read only)
+        tdata[i].resume = do_resume;
+        tdata[i].resume_As = resume_As;
+        tdata[i].resume_Xs = resume_Xs;
+        tdata[i].resume_Zs = resume_Zs;
+        tdata[i].resume_ncurves = resume_ncurves;
+
         if (i == 0)
         {
             uint32_t D = tdata[i].work->D;
@@ -1291,6 +1336,8 @@ void vec_ecm_main(fact_obj_t* fobj, uint32_t numcurves, uint64_t B1,
     mpz_clear(g);
     mpz_clear(r);
     mpz_clear(N);
+    if (do_resume)
+        avxecm_resume_free(resume_As, resume_Xs, resume_Zs, resume_ncurves);
     avxecm_rns_detach(montyconst);      // after the threads: owns the fixed tables
     vec_monty_free(montyconst);
 	free(montyconst);
