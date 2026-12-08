@@ -11,7 +11,10 @@
  *                                   every lane, small + Yao, wb 32 / 30
  *   grns_gpu bench [lanes] [ebits]  powm throughput (shared exponent)
  *   grns_gpu micro                  MAC / constant-source / barrier rates
- *   grns_gpu all                    all three (default)
+ *   grns_gpu ecm [lanes] [B1]       Edwards ECM stage 1 (Phase 3): correctness
+ *                                   (GPU vs host runner vs affine oracle vs
+ *                                   a planted factor), then curves/s timing
+ *   grns_gpu all                    all four (default)
  */
 
 #include <cuda_runtime.h>
@@ -19,7 +22,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
-#include "grns.h"
+#include "grns_eng.h"
+#include "grns_edw.h"
+#include "grns_edw_ops.h"
+#include "grns_edw_drv.h"
 
 #define CK(call) do {                                                       \
         cudaError_t _e = (call);                                            \
@@ -36,28 +42,6 @@ static double g_clock_ghz = 0;
 // ---------------------------------------------------------------------------
 // engines: one interface over both regimes (host + device)
 // ---------------------------------------------------------------------------
-
-struct SEng
-{
-    grns_s_t P;
-    __host__ __device__ uint32_t mul(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
-    { return grns_s_mulmod(&P, z, x, y, st); }
-    __host__ __device__ void add(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
-    { grns_s_addmod(&P, z, x, y, st); }
-    __host__ __device__ void sub(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
-    { grns_s_submod(&P, z, x, y, st); }
-};
-
-struct YEng
-{
-    grns_y_t P;
-    __host__ __device__ uint32_t mul(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
-    { return grns_y_mulmod(&P, z, x, y, st); }
-    __host__ __device__ void add(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
-    { grns_y_addmod(&P, z, x, y, st); }
-    __host__ __device__ void sub(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
-    { grns_y_submod(&P, z, x, y, st); }
-};
 
 // device copies of the tables a parameter block points at
 struct DevTabs
@@ -170,81 +154,6 @@ __global__ void k_powm(E e, uint32_t *acc, const uint32_t *base, const uint8_t *
 // ---------------------------------------------------------------------------
 // host helpers
 // ---------------------------------------------------------------------------
-
-struct Cfg
-{
-    int yao, wb, bits, n;       // n = 0: cost-model choice
-};
-
-// one configured engine (host + device) and its context
-struct Setup
-{
-    int yao, nw, k, maxalpha;
-    grns_s_fixed_t *sfx; grns_s_ctx_t *sctx;
-    grns_y_fixed_t *yfx; grns_y_ctx_t *yctx;
-    char name[96];
-
-    bool init(const Cfg &c, gmp_randstate_t rs)
-    {
-        mpz_t N;
-        yao = c.yao;
-        sfx = NULL; sctx = NULL; yfx = NULL; yctx = NULL;
-        if (yao)
-        {
-            int n = c.n ? c.n : grns_y_choose_n(c.bits, c.wb);
-            yfx = n ? grns_y_fixed_init_n(c.bits, c.wb, n) : NULL;
-            if (yfx == NULL)
-                return false;
-            nw = yfx->nwords; k = yfx->k; maxalpha = n + 1;
-            sprintf(name, "yao   wb=%d %5d bits n=%2d s=%2d c=%d/%d", c.wb, c.bits, n, yfx->s,
-                yfx->cB, yfx->cC);
-        }
-        else
-        {
-            sfx = grns_s_fixed_init(c.bits, c.wb);
-            if (sfx == NULL)
-                return false;
-            nw = sfx->nch; k = sfx->k; maxalpha = sfx->nC + 1;
-            sprintf(name, "small wb=%d %5d bits K=%3d", c.wb, c.bits, sfx->nB);
-        }
-        mpz_init(N);
-        do
-        {
-            mpz_urandomb(N, rs, (mp_bitcnt_t)c.bits);
-            mpz_setbit(N, (mp_bitcnt_t)(c.bits - 1));
-            mpz_setbit(N, 0);
-            if (yao)
-                yctx = grns_y_ctx_init(yfx, N);
-            else
-                sctx = grns_s_ctx_init(sfx, N);
-        } while (yao ? yctx == NULL : sctx == NULL);
-        mpz_clear(N);
-        return true;
-    }
-    void done()
-    {
-        if (yctx) grns_y_ctx_free(yctx);
-        if (yfx) grns_y_fixed_free(yfx);
-        if (sctx) grns_s_ctx_free(sctx);
-        if (sfx) grns_s_fixed_free(sfx);
-    }
-    mpz_srcptr N() { return yao ? yctx->N : sctx->N; }
-    void to_monty(uint32_t *x, mpz_t a) { if (yao) grns_y_to_monty(yctx, x, a); else grns_s_to_monty(sctx, x, a); }
-    void from_monty(mpz_t a, const uint32_t *x) { if (yao) grns_y_from_monty(yctx, a, x); else grns_s_from_monty(sctx, a, x); }
-    int check(const uint32_t *x, int bm) { return yao ? grns_y_check(yctx, x, bm) : grns_s_check(sctx, x, bm); }
-};
-
-static void lane_put(uint32_t *v, int L, int l, const uint32_t *x, int nw)
-{
-    for (int i = 0; i < nw; i++)
-        v[(size_t)i * L + l] = x[i];
-}
-
-static void lane_get(uint32_t *x, const uint32_t *v, int L, int l, int nw)
-{
-    for (int i = 0; i < nw; i++)
-        x[i] = v[(size_t)i * L + l];
-}
 
 static uint32_t *dalloc(size_t words)
 {
@@ -760,6 +669,228 @@ static int do_micro(void)
 }
 
 // ---------------------------------------------------------------------------
+// ecm: Edwards stage 1, one curve per thread (Phase 3)
+// ---------------------------------------------------------------------------
+
+template <class E>
+__global__ void k_edw_table(E e, uint32_t *buf, int L, int nw, int ntab)
+{
+    int l = blockIdx.x * blockDim.x + threadIdx.x;
+    if (l >= L)
+        return;
+    EdwView V;
+    V.b = buf + l; V.vs = (size_t)nw * L; V.st = L;
+    edw_table(e, V, ntab);
+}
+
+template <class E>
+__global__ void k_edw_chain(E e, uint32_t *buf, const int16_t *dig, int L, int nw,
+    int hi, int lo, int top)
+{
+    int l = blockIdx.x * blockDim.x + threadIdx.x;
+    if (l >= L)
+        return;
+    EdwView V;
+    V.b = buf + l; V.vs = (size_t)nw * L; V.st = L;
+    edw_chain(e, V, dig, hi, lo, top);
+}
+
+// runner for EdwJob::run: the chain is split into launches over digit
+// ranges, the range length adapted from event timings to about target_ms
+template <class E>
+struct GpuRunner
+{
+    E de;
+    EdwJob &job;
+    uint32_t *dbuf;
+    int16_t *ddig;
+    int step, launches;
+    double ms_total, target_ms;
+    cudaEvent_t t0, t1;
+
+    GpuRunner(const E &e, EdwJob &j) : de(e), job(j), step(8), launches(0), ms_total(0), target_ms(100)
+    {
+        dbuf = dalloc(job.words());
+        CK(cudaMemcpy(dbuf, job.buf.data(), job.words() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&ddig, ((size_t)job.chunkbits + 4096) * sizeof(int16_t)));
+        CK(cudaEventCreate(&t0)); CK(cudaEventCreate(&t1));
+    }
+    ~GpuRunner()
+    {
+        cudaFree(dbuf); cudaFree(ddig);
+        cudaEventDestroy(t0); cudaEventDestroy(t1);
+    }
+    float done_ms()
+    {
+        float ms;
+        CK(cudaGetLastError());
+        CK(cudaEventRecord(t1));
+        CK(cudaEventSynchronize(t1));
+        CK(cudaEventElapsedTime(&ms, t0, t1));
+        ms_total += ms;
+        launches++;
+        return ms;
+    }
+    void table(int ntab)
+    {
+        CK(cudaEventRecord(t0));
+        k_edw_table<E><<<blocks_for(job.L, 128), 128>>>(de, dbuf, job.L, job.nw, ntab);
+        done_ms();
+    }
+    void chain(const int16_t *dig, int top)
+    {
+        CK(cudaMemcpy(ddig, dig, (size_t)(top + 1) * sizeof(int16_t), cudaMemcpyHostToDevice));
+        for (int hi = top; hi >= 0;)
+        {
+            int lo = hi - step + 1;
+            if (lo < 0) lo = 0;
+            CK(cudaEventRecord(t0));
+            k_edw_chain<E><<<blocks_for(job.L, 128), 128>>>(de, dbuf, ddig, job.L, job.nw, hi, lo, top);
+            float ms = done_ms();
+            // aim at target_ms per launch; grow at most 2x at a time
+            double per = ms / (hi - lo + 1);
+            int ns = per > 0 ? (int)(target_ms / per) : step * 2;
+            if (ns > 2 * step) ns = 2 * step;
+            step = ns < 1 ? 1 : ns;
+            hi = lo - 1;
+        }
+    }
+    void download(std::vector<uint32_t> &out)
+    {
+        out.resize(job.words());
+        CK(cudaMemcpy(out.data(), dbuf, job.words() * 4, cudaMemcpyDeviceToHost));
+    }
+};
+
+// correctness: N = p q, B1 small, several chunks
+template <class E>
+static int run_ecm_check(const E &he, const E &de, Setup &S, mpz_t p, int L, uint64_t b1, int chunkbits)
+{
+    EdwJob job;
+    int bad = 0, nhost = L < 8 ? L : 8;
+    job.init(S, L, 6, b1, chunkbits, 2);
+    std::vector<uint32_t> gbuf, hbuf = job.buf;
+    {
+        GpuRunner<E> gr(de, job);
+        job.run(gr);
+        gr.download(gbuf);
+        HostRunner<E> hr(he, job, hbuf.data(), 0, nhost);
+        job.run(hr);
+        // the whole lane (all values, table included), first nhost lanes
+        int nd = 0;
+        for (int l = 0; l < nhost; l++)
+            for (int idx = 0; idx < job.nval; idx++)
+                for (int i = 0; i < job.nw; i++)
+                {
+                    size_t o = ((size_t)idx * job.nw + i) * L + l;
+                    if (gbuf[o] != hbuf[o]) { nd++; idx = job.nval; break; }
+                }
+        if (nd)
+        {
+            printf("  FAIL %s: %d of the first %d lanes differ from the host runner\n", S.name, nd, nhost);
+            bad++;
+        }
+        printf("  %d chunks, %d launches, final step %d digits\n", job.nchunks, gr.launches, gr.step);
+    }
+    // oracle mod N on 4 non-factor lanes (an inversion failure is no verdict)
+    int checked = 0, nov = 0;
+    for (int l = 0; l < L && checked + nov < 4; l++)
+    {
+        int r = job.check_oracle(gbuf.data(), l, job.N, NULL);
+        if (r == 1) checked++;
+        else if (r == 0) { bad++; printf("  FAIL %s: lane %d differs from the oracle mod N\n", S.name, l); checked++; }
+        else if (r == -1) nov++;
+    }
+    // the factor test on every lane
+    int nfound = 0, nok = 0, nmis = 0;
+    for (int l = 0; l < L; l++)
+    {
+        int found = 0, r = job.check_factor(gbuf.data(), l, p, &found);
+        nfound += found;
+        if (r == 1) nok++;
+        else if (r == 0) { nmis++; bad++; }
+    }
+    if (nfound == 0)
+    {
+        printf("  FAIL %s: no lane found p\n", S.name);
+        bad++;
+    }
+    printf("%-46s %6d lanes B1=%llu: %s  (word-for-word %d lanes, oracle mod N %d ok/%d no verdict, "
+        "p found %d, factor test ok %d disagree %d)\n", S.name, L, (unsigned long long)b1,
+        bad ? "FAILED" : "ok", nhost, checked, nov, nfound, nok, nmis);
+    job.done();
+    return bad;
+}
+
+// timing: random N of the full size, default chunk size
+template <class E>
+static void run_ecm_time(const E &de, Setup &S, int L, uint64_t b1)
+{
+    int wmax = 7;
+    // keep the per-lane value buffer within ~1.5 GB
+    while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * L * 4 > (size_t)1500 << 20)
+        wmax--;
+    EdwJob job;
+    job.init(S, L, wmax, b1, 65536, 2);
+    {
+        GpuRunner<E> gr(de, job);
+        job.run(gr);                    // the whole run is timed: table + chain launches
+        std::vector<uint32_t> out;
+        gr.download(out);
+        printf("%-46s %6d lanes B1=%llu w<=%d: %9.1f curves/s  %9.1f us/curve  (%.2f s, %d launches, "
+            "%d chunks)\n", S.name, L, (unsigned long long)b1, wmax, L / (gr.ms_total * 1e-3),
+            1000.0 * gr.ms_total / L, gr.ms_total * 1e-3, gr.launches, job.nchunks);
+    }
+    job.done();
+}
+
+static int do_ecm(int L, int tL, uint64_t b1)
+{
+    static const Cfg cfgs[] = { { 0, 32, 1024, 0 }, { 1, 32, 1024, 0 }, { 1, 32, 2048, 0 } };
+    gmp_randstate_t rs;
+    int bad = 0;
+    gmp_randinit_default(rs);
+    gmp_randseed_ui(rs, 31);
+    printf("\n== ecm: Edwards stage 1; correctness (%d lanes, B1=2000, 512-bit chunks) ==\n", L);
+    for (size_t i = 0; i < sizeof(cfgs) / sizeof(cfgs[0]); i++)
+    {
+        Setup S;
+        mpz_t N, p;
+        mpz_inits(N, p, NULL);
+        edw_make_pq(N, p, cfgs[i].bits, 25, rs);
+        if (!S.init_n(cfgs[i], N))
+        {
+            printf("no setup for %d bits\n", cfgs[i].bits);
+            continue;
+        }
+        DevTabs t;
+        if (S.yao)
+            bad += run_ecm_check(S.y_eng(), dev_engine(S.yctx->P, t), S, p, L, 2000, 512);
+        else
+            bad += run_ecm_check(S.s_eng(), dev_engine(S.sctx->P, t), S, p, L, 2000, 512);
+        S.done();
+        mpz_clears(N, p, NULL);
+    }
+    printf("ecm correctness: %s (%d failures)\n", bad ? "FAILED" : "PASSED", bad);
+
+    printf("\n== ecm: timing, %d lanes, B1=%llu, chunk 65536 bits ==\n", tL, (unsigned long long)b1);
+    for (size_t i = 0; i < sizeof(cfgs) / sizeof(cfgs[0]); i++)
+    {
+        Setup S;
+        if (!S.init(cfgs[i], rs))
+            continue;
+        DevTabs t;
+        if (S.yao)
+            run_ecm_time(dev_engine(S.yctx->P, t), S, tL, b1);
+        else
+            run_ecm_time(dev_engine(S.sctx->P, t), S, tL, b1);
+        S.done();
+    }
+    gmp_randclear(rs);
+    return bad;
+}
+
+// ---------------------------------------------------------------------------
 
 int main(int argc, char **argv)
 {
@@ -791,5 +922,12 @@ int main(int argc, char **argv)
     }
     if (!strcmp(mode, "micro") || !strcmp(mode, "all"))
         bad += do_micro();
+    if (!strcmp(mode, "ecm") || !strcmp(mode, "all"))
+    {
+        bool one = strcmp(mode, "all") != 0;
+        int tL = (one && argc > 2) ? atoi(argv[2]) : g_sms * 64;
+        uint64_t b1 = (one && argc > 3) ? (uint64_t)atoll(argv[3]) : 3000;
+        bad += do_ecm(1024, tL, b1);
+    }
     return bad != 0;
 }

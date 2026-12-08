@@ -460,3 +460,110 @@ Send back `grns_gpu_out.txt`.
 * every `test` line says "ok, bit-identical";
 * `bench` says "all results checked against mpz_powm";
 * the `micro` numbers decide W32 vs W30 and the constant source for option C.
+
+## 10. First GPU run (2026-12-07): A100 80GB PCIe (cc 8.0, 108 SMs, 1.41 GHz)
+
+Full output: `arith/gpurns/grns_gpu_out.txt` (not committed).
+
+**Correctness (Phase 2 gate): passed.**
+* All 14 test configurations are bit-identical to the host reference in
+  every word of every lane: small regime and Yao, wb = 32 and 30, 256-8192
+  bits, odd and even n, 1- and 2-word constants.
+* Every powm result matches mpz_powm.
+
+**Microbenchmarks (Phase 0):**
+
+| kernel | GMAC/s | MAC/clk/SM |
+|---|---:|---:|
+| W32 PTX 96-bit acc, constant = bank operand | 4569 | 30.0 |
+| W32 PTX, `__constant__` runtime index | 4658 | 30.6 |
+| W32 PTX, shared-memory broadcast | 4417 | 29.0 |
+| W32 PTX, global `__ldg` uniform | 4169 | 27.4 |
+| W32 portable C (64-bit add + compare) | 1488 | 9.8 |
+| W30 64-bit `IMAD.WIDE`, carry-out every 16 | 3983 | 26.2 |
+
+`__syncthreads` costs ~135 clocks per block, independent of block size
+(4-32 warps).
+
+Decisions from these numbers:
+* **W32, not W30.** W30 is slower per MAC (26 vs 30) and needs 7-12% more
+  MACs. The 30-bit path stays in the reference but is dropped as a kernel
+  target.
+* **The PTX accumulator is required.** It is 3.1x the portable form, so the
+  `GRNS_ACC` change was right. The Yao `grns_mw_madd` (64-bit column adds)
+  has the same problem and must get the same treatment.
+* **The constant source does not matter.** Bank operand, uniform LDC, LDS
+  broadcast and uniform LDG are all within 10% at one load per 8 MACs.
+  Option C can keep its tables in shared or global memory; the 64 KB limit
+  of constant memory is not a constraint.
+* **Barriers are cheap enough for option C.** One Yao 2048-bit round (4
+  mulmods x 32 curves) is ~19k MAC-clocks per SM against ~270 clocks for its
+  two barriers, about 1.4%, and other blocks overlap it.
+* The A100 ceiling is ~30 W32 MAC/clk/SM, so 4.6 TMAC/s.
+
+**Option A throughput** (powm, binary method, 1024-bit exponent, 27 648 lanes):
+
+| config | ns/mulmod/number | Gmulmod/s | MACs/mulmod | % of MAC peak |
+|---|---:|---:|---:|---:|
+| small 1024 | 3.7 | 0.271 | 2 376 | 14% |
+| small 2048 | 16.7 | 0.060 | 8 840 | 11.5% |
+| Yao 1024 (n=7) | 17.2 | 0.058 | 1 400 | 1.8% |
+| Yao 2048 (n=6) | 39.2 | 0.025 | 4 488 | 2.5% |
+| Yao 4096 (n=12) | 111.5 | 0.009 | 13 728 | 2.7% |
+
+For scale: the CPU (Rocket Lake IFMA, Yao8) does a 2048-bit mulmod in
+~119 ns per core (285 us per full-exponent powm). That makes option A worth
+~7 cores (small) or ~3 cores (Yao) at 2048 bits.
+
+**Gate result:** option A is neither MAC-bound nor at a bandwidth limit.
+It is overhead-bound: local-memory scratch, the iterated fold loops, and
+for Yao the 5-instruction `grns_mw_madd`. The small regime beats Yao here
+only because its inner loop already uses the PTX accumulator with a single
+local array. That matches the plan: option A is the correctness vehicle.
+The MAC-bound ceiling for Yao 2048 on this card is ~1 Gmulmod/s (~40x
+option A), so the performance work belongs in option C (Phase 4), with
+register-resident state and PTX column accumulation.
+
+Side note: the test GPU is an A100, a datacenter card with FP64 at half the
+FP32 rate. The F52 backend (§2) would be competitive on it, but it does not
+transfer to the consumer-NVIDIA target, so it stays deferred.
+
+## 11. Phase 3 (2026-12-07): Edwards ECM stage 1 on the GPU, awaiting a GPU run
+
+**What exists** (all in `arith/gpurns/`):
+
+* `grns_edw.h/.c`: host GMP pieces (curves, scalar chunks, wNAF, oracle, save line).
+* `grns_edw_ops.h`: `edw_dbl/add/cache/identity/table/chain` templates over the
+  `SEng`/`YEng` engines; bounds are written in the comments (largest mul input
+  5 kN, every subtrahend a mul output). The same code runs on host and device.
+* `grns_edw_drv.h`: `EdwJob` (per-lane curve setup into the lane-interleaved
+  buffer, the chunk loop templated on a runner, per-lane oracle / factor
+  checks, save lines) and `HostRunner` (the reference).
+* `grns_edw_test.cpp` (`make grns_edw_test`): host test, N = p q with p a
+  25-bit prime: every lane matches the affine oracle mod N, `gcd(X, N)` is
+  divisible by p exactly when the oracle mod p gives x = 0, and some lanes find
+  p. Passes for small 512, Yao 1024 (n=7) and Yao 2048 (n=6).
+* `grns_gpu.cu`, mode `ecm`: `k_edw_table` / `k_edw_chain` (one curve per
+  thread). The chain is split into launches over digit ranges, adapted from
+  event timings to about 100 ms each (display watchdogs). `make gpu` and
+  `build_gpu.bat` now also build `grns_edw.c`.
+
+**Run on the GPU box:**
+
+```
+make gpu SM=80 GMP_PREFIX=...        (or build_gpu.bat 80 <mpir_dir>)
+./grns_gpu ecm [L] [B1]              L = timing lanes (default SMs*64), B1 default 3000
+./grns_gpu all                       now includes ecm
+```
+
+`ecm` first checks correctness (1024 lanes, B1 = 2000, 512-bit chunks, N = p q)
+for small 1024, Yao 1024 and Yao 2048: the first 8 lanes are compared word for
+word (whole lane, including the table) with the host runner, 4 lanes against
+the oracle mod N, and every lane with the factor test; it prints PASSED/FAILED.
+It then times B1 (default 3000, chunk 65536 bits, window up to w = 7, less if
+the value buffer would exceed 1.5 GB) for the same three configurations.
+
+**Send back:** the whole output of `./grns_gpu ecm` (and `./grns_gpu ecm 4096 3000`
+if the default L looks too small): the correctness lines with PASSED/FAILED,
+and the curves/s and us/curve lines. Stage 1 here is option A (not tuned);
+compare with the CPU Edwards stage 1 per curve.

@@ -1,0 +1,145 @@
+/*
+ * C++ glue shared by the CUDA program (grns_gpu.cu) and the host-only tests
+ * (grns_edw_test.cpp): one engine interface over both RNS regimes, and a
+ * configured engine + context ("Setup").  The engines call grns_core.h, so
+ * host and device results are bit-identical.
+ */
+
+#ifndef GRNS_ENG_H
+#define GRNS_ENG_H
+
+#include <stdio.h>
+#include <stdint.h>
+#include <gmp.h>
+#include "grns.h"
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define GRNS_HD __host__ __device__
+#else
+#define GRNS_HD
+#endif
+
+struct SEng
+{
+    grns_s_t P;
+    GRNS_HD uint32_t mul(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
+    { return grns_s_mulmod(&P, z, x, y, st); }
+    GRNS_HD void add(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
+    { grns_s_addmod(&P, z, x, y, st); }
+    GRNS_HD void sub(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
+    { grns_s_submod(&P, z, x, y, st); }
+};
+
+struct YEng
+{
+    grns_y_t P;
+    GRNS_HD uint32_t mul(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
+    { return grns_y_mulmod(&P, z, x, y, st); }
+    GRNS_HD void add(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
+    { grns_y_addmod(&P, z, x, y, st); }
+    GRNS_HD void sub(uint32_t *z, const uint32_t *x, const uint32_t *y, int st) const
+    { grns_y_submod(&P, z, x, y, st); }
+};
+
+struct Cfg
+{
+    int yao, wb, bits, n;       // n = 0: cost-model choice
+};
+
+// one configured engine (host tables) and its context
+struct Setup
+{
+    int yao, nw, k, maxalpha;
+    grns_s_fixed_t *sfx; grns_s_ctx_t *sctx;
+    grns_y_fixed_t *yfx; grns_y_ctx_t *yctx;
+    char name[96];
+
+    bool fixed(const Cfg &c)
+    {
+        yao = c.yao;
+        sfx = NULL; sctx = NULL; yfx = NULL; yctx = NULL;
+        if (yao)
+        {
+            int n = c.n ? c.n : grns_y_choose_n(c.bits, c.wb);
+            yfx = n ? grns_y_fixed_init_n(c.bits, c.wb, n) : NULL;
+            if (yfx == NULL)
+                return false;
+            nw = yfx->nwords; k = yfx->k; maxalpha = n + 1;
+            sprintf(name, "yao   wb=%d %5d bits n=%2d s=%2d c=%d/%d", c.wb, c.bits, n, yfx->s,
+                yfx->cB, yfx->cC);
+        }
+        else
+        {
+            sfx = grns_s_fixed_init(c.bits, c.wb);
+            if (sfx == NULL)
+                return false;
+            nw = sfx->nch; k = sfx->k; maxalpha = sfx->nC + 1;
+            sprintf(name, "small wb=%d %5d bits K=%3d", c.wb, c.bits, sfx->nB);
+        }
+        return true;
+    }
+    // a random odd N of exactly c.bits bits
+    bool init(const Cfg &c, gmp_randstate_t rs)
+    {
+        mpz_t N;
+        if (!fixed(c))
+            return false;
+        mpz_init(N);
+        do
+        {
+            mpz_urandomb(N, rs, (mp_bitcnt_t)c.bits);
+            mpz_setbit(N, (mp_bitcnt_t)(c.bits - 1));
+            mpz_setbit(N, 0);
+            if (yao)
+                yctx = grns_y_ctx_init(yfx, N);
+            else
+                sctx = grns_s_ctx_init(sfx, N);
+        } while (yao ? yctx == NULL : sctx == NULL);
+        mpz_clear(N);
+        return true;
+    }
+    // a given N (<= c.bits bits)
+    bool init_n(const Cfg &c, mpz_t N)
+    {
+        if (!fixed(c))
+            return false;
+        if (yao)
+            yctx = grns_y_ctx_init(yfx, N);
+        else
+            sctx = grns_s_ctx_init(sfx, N);
+        if (yao ? yctx == NULL : sctx == NULL)
+        {
+            done();
+            return false;
+        }
+        return true;
+    }
+    void done()
+    {
+        if (yctx) grns_y_ctx_free(yctx);
+        if (yfx) grns_y_fixed_free(yfx);
+        if (sctx) grns_s_ctx_free(sctx);
+        if (sfx) grns_s_fixed_free(sfx);
+        sfx = NULL; sctx = NULL; yfx = NULL; yctx = NULL;
+    }
+    mpz_srcptr N() { return yao ? yctx->N : sctx->N; }
+    void to_monty(uint32_t *x, mpz_t a) { if (yao) grns_y_to_monty(yctx, x, a); else grns_s_to_monty(sctx, x, a); }
+    void from_monty(mpz_t a, const uint32_t *x) { if (yao) grns_y_from_monty(yctx, a, x); else grns_s_from_monty(sctx, a, x); }
+    int check(const uint32_t *x, int bm) { return yao ? grns_y_check(yctx, x, bm) : grns_s_check(sctx, x, bm); }
+    SEng s_eng() { SEng e; e.P = sctx->P; return e; }
+    YEng y_eng() { YEng e; e.P = yctx->P; return e; }
+};
+
+static inline void lane_put(uint32_t *v, int L, int l, const uint32_t *x, int nw)
+{
+    for (int i = 0; i < nw; i++)
+        v[(size_t)i * L + l] = x[i];
+}
+
+static inline void lane_get(uint32_t *x, const uint32_t *v, int L, int l, int nw)
+{
+    for (int i = 0; i < nw; i++)
+        x[i] = v[(size_t)i * L + l];
+}
+
+#endif

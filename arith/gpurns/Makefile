@@ -22,17 +22,26 @@ endif
 # per-thread local scratch); every file of the GPU program must agree.
 GPU_DEFS = -DGRNS_Y_MAXS=40
 
-HDRS = grns.h grns_core.h
+HDRS = grns.h grns_core.h grns_eng.h grns_edw.h grns_edw_ops.h grns_edw_drv.h
 
-all: grns_test
+all: grns_test grns_edw_test
 
 gpu: grns_gpu
 
 grns_test: grns_test.o grns_setup.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-grns_gpu: grns_gpu.cu grns_setup_gpu.o $(HDRS)
-	$(NVCC) -O3 -arch=sm_$(SM) -lineinfo $(GPU_DEFS) $(CPPFLAGS) -o $@ grns_gpu.cu grns_setup_gpu.o $(LDLIBS)
+grns_edw_test: grns_edw_test.o grns_setup.o grns_edw.o
+	$(CXX) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+grns_edw_test.o: grns_edw_test.cpp $(HDRS)
+	$(CXX) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+
+grns_gpu: grns_gpu.cu grns_setup_gpu.o grns_edw_gpu.o $(HDRS)
+	$(NVCC) -O3 -arch=sm_$(SM) -lineinfo $(GPU_DEFS) $(CPPFLAGS) -o $@ grns_gpu.cu grns_setup_gpu.o grns_edw_gpu.o $(LDLIBS)
+
+grns_edw_gpu.o: grns_edw.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(GPU_DEFS) -O2 -c -o $@ $<
 
 grns_setup_gpu.o: grns_setup.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(GPU_DEFS) -O2 -c -o $@ $<
@@ -41,6 +50,6 @@ grns_setup_gpu.o: grns_setup.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 clean:
-	rm -f *.o grns_test grns_gpu
+	rm -f *.o grns_test grns_edw_test grns_gpu
 
 .PHONY: all gpu clean

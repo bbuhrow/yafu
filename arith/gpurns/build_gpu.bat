@@ -12,7 +12,7 @@ if "%SM%"=="" set SM=86
 set MP=%2
 if "%MP%"=="" set MP=C:\deps\mpir\lib\x64\Release
 
-nvcc -O3 -arch=sm_%SM% -lineinfo -DGRNS_Y_MAXS=40 -I"%MP%" -o grns_gpu.exe grns_gpu.cu grns_setup.c "%MP%\mpir.lib"
+nvcc -O3 -arch=sm_%SM% -lineinfo -DGRNS_Y_MAXS=40 -I"%MP%" -o grns_gpu.exe grns_gpu.cu grns_setup.c grns_edw.c "%MP%\mpir.lib"
 if errorlevel 1 (
     echo build failed
     exit /b 1

@@ -1,0 +1,249 @@
+/*
+ * Host driver for GPU Edwards ECM stage 1 (docs/gpu_ecm_rns_plan.md, Phase 3).
+ * Shared by the CUDA program (grns_gpu.cu, "ecm" mode) and the host test
+ * (grns_edw_test.cpp).
+ *
+ *   EdwJob     per-lane setup (curves, Montgomery-form start points in the
+ *              lane-interleaved buffer), the chunk loop (templated on a
+ *              runner) and the per-lane checks / save lines.
+ *   HostRunner the reference runner: edw_table / edw_chain on the host
+ *              engine for a range of lanes.
+ *
+ * A runner provides  void table(int ntab)  and  void chain(const int16_t *dig,
+ * int top).  Buffer layout: word i of value idx of lane l is at
+ * buf[(idx * nw + i) * L + l].
+ */
+
+#ifndef GRNS_EDW_DRV_H
+#define GRNS_EDW_DRV_H
+
+#include <vector>
+#include <stdio.h>
+#include <stdint.h>
+#include <gmp.h>
+#include "grns_eng.h"
+#include "grns_edw.h"
+#include "grns_edw_ops.h"
+
+struct EdwJob
+{
+    Setup *S;
+    int L, nw, wmax, nval, chunkbits, nchunks;
+    uint64_t b1, m0;
+    mpz_t N, K;
+    mpz_t *chunks;
+    std::vector<uint32_t> buf;      // initial state, EDW_NVAL(1 << (wmax-2)) values per lane
+    std::vector<uint64_t> m;        // curve parameter of each lane
+    std::vector<char> fset;         // lane was set up from a factor
+
+    size_t words() const { return (size_t)nval * nw * L; }
+    EdwView view(uint32_t *b, int l) const
+    {
+        EdwView V;
+        V.b = b + l;
+        V.vs = (size_t)nw * L;
+        V.st = L;
+        return V;
+    }
+
+    // lane l's curve data, rebuilt from m[l]
+    void lane_curve(int l, mpz_t X, mpz_t Y, mpz_t Z, mpz_t T, mpz_t d2, mpz_t a24, int *fac)
+    {
+        mpz_t fg;
+        mpz_init(fg);
+        grns_edw_curve(X, Y, Z, T, d2, a24, m[l], N, fac, fg);
+        mpz_clear(fg);
+    }
+
+    void init(Setup &S_, int L_, int wmax_, uint64_t b1_, int chunkbits_, uint64_t m0_)
+    {
+        S = &S_;
+        L = L_; wmax = wmax_; b1 = b1_; chunkbits = chunkbits_; m0 = m0_;
+        nw = S->nw;
+        nval = EDW_NVAL(1 << (wmax - 2));
+        mpz_init_set(N, S->N());
+        nchunks = grns_edw_chunks(&chunks, b1, chunkbits);
+        mpz_init_set_ui(K, 1);
+        for (int i = 0; i < nchunks; i++)
+            mpz_mul(K, K, chunks[i]);
+        buf.assign(words(), 0);
+        m.resize(L);
+        fset.resize(L);
+
+        mpz_t X, Y, Z, T, d2, a24, fg, one;
+        std::vector<uint32_t> w(nw);
+        mpz_inits(X, Y, Z, T, d2, a24, fg, one, NULL);
+        mpz_set_ui(one, 1);
+        uint64_t mm = m0;
+        size_t vsz = (size_t)nw * L;
+        for (int l = 0; l < L; l++)
+        {
+            int fac;
+            mm = grns_edw_curve(X, Y, Z, T, d2, a24, mm, N, &fac, fg);
+            m[l] = mm;
+            fset[l] = (char)fac;
+            mm++;
+            mpz_ptr pt[4] = { X, Y, Z, T };
+            for (int j = 0; j < 4; j++)
+            {
+                S->to_monty(w.data(), pt[j]);
+                lane_put(buf.data() + (size_t)(EDW_R + j) * vsz, L, l, w.data(), nw);
+            }
+            S->to_monty(w.data(), d2);
+            lane_put(buf.data() + (size_t)EDW_D2 * vsz, L, l, w.data(), nw);
+            S->to_monty(w.data(), one);
+            lane_put(buf.data() + (size_t)EDW_ONE * vsz, L, l, w.data(), nw);
+        }
+        mpz_clears(X, Y, Z, T, d2, a24, fg, one, NULL);
+    }
+
+    void done()
+    {
+        grns_edw_chunks_free(chunks, nchunks);
+        mpz_clear(N);
+        mpz_clear(K);
+    }
+
+    // stage 1: every chunk, a signed-window multiplication of R
+    template <class R>
+    void run(R &r)
+    {
+        std::vector<int16_t> dig;
+        for (int c = 0; c < nchunks; c++)
+        {
+            int w = grns_edw_choose_w(chunks[c], wmax);
+            dig.assign((size_t)mpz_sizeinbase(chunks[c], 2) + 2, 0);
+            int top = grns_edw_wnaf(dig.data(), (int)dig.size(), chunks[c], w);
+            r.table(1 << (w - 2));
+            r.chain(dig.data(), top);
+        }
+    }
+
+    void get_val(mpz_t a, const uint32_t *b, int idx, int l)
+    {
+        std::vector<uint32_t> w(nw);
+        lane_get(w.data(), b + (size_t)idx * nw * L, L, l, nw);
+        S->from_monty(a, w.data());
+    }
+
+    // R of lane l against the affine oracle [K](x, y) mod n (n = N or a prime
+    // factor p of N).  Returns 1 match, 0 mismatch, -1 no verdict (an
+    // inversion failed), -2 lane skipped (set up from a factor).  *xzero = the
+    // oracle's x is 0 mod n.
+    int check_oracle(const uint32_t *b, int l, mpz_t n, int *xzero)
+    {
+        mpz_t X, Y, Z, T, d2, a24, d, x0, y0, xo, yo, g, a, c, e;
+        int fac, res;
+        mpz_inits(X, Y, Z, T, d2, a24, d, x0, y0, xo, yo, g, a, c, e, NULL);
+        lane_curve(l, x0, y0, Z, T, d2, a24, &fac);
+        if (fac)
+        {
+            mpz_clears(X, Y, Z, T, d2, a24, d, x0, y0, xo, yo, g, a, c, e, NULL);
+            return -2;
+        }
+        if (mpz_odd_p(d2))
+            mpz_add(d2, d2, N);
+        mpz_divexact_ui(d, d2, 2);          // d = d2 / 2 mod N
+        mpz_mod(d, d, n);
+        mpz_mod(x0, x0, n);
+        mpz_mod(y0, y0, n);
+        if (!grns_edw_oracle(xo, yo, x0, y0, d, K, n, g))
+        {
+            mpz_clears(X, Y, Z, T, d2, a24, d, x0, y0, xo, yo, g, a, c, e, NULL);
+            return -1;
+        }
+        get_val(X, b, EDW_R + EDW_X, l);
+        get_val(Y, b, EDW_R + EDW_Y, l);
+        get_val(Z, b, EDW_R + EDW_Z, l);
+        get_val(T, b, EDW_R + EDW_T, l);
+        res = 1;
+        mpz_mul(a, xo, Z); mpz_sub(a, a, X); mpz_mod(a, a, n);
+        if (mpz_sgn(a)) res = 0;
+        mpz_mul(a, yo, Z); mpz_sub(a, a, Y); mpz_mod(a, a, n);
+        if (mpz_sgn(a)) res = 0;
+        mpz_mul(a, T, Z); mpz_mul(c, X, Y); mpz_sub(a, a, c); mpz_mod(a, a, n);
+        if (mpz_sgn(a)) res = 0;
+        if (xzero)
+            *xzero = (mpz_sgn(xo) == 0);
+        mpz_clears(X, Y, Z, T, d2, a24, d, x0, y0, xo, yo, g, a, c, e, NULL);
+        return res;
+    }
+
+    // gcd(X, N) of lane l into g
+    void lane_factor(mpz_t g, const uint32_t *b, int l)
+    {
+        mpz_t X;
+        mpz_init(X);
+        get_val(X, b, EDW_R + EDW_X, l);
+        mpz_gcd(g, X, N);
+        mpz_clear(X);
+    }
+
+    // The factor test for a known prime p | N: gcd(X, N) is divisible by p
+    // exactly when the oracle mod p says x = 0.  Returns 1 agree, 0 disagree,
+    // -1 no verdict, -2 skipped; *found = p divides gcd.
+    int check_factor(const uint32_t *b, int l, mpz_t p, int *found)
+    {
+        mpz_t g;
+        int xz = 0, r;
+        mpz_init(g);
+        r = check_oracle(b, l, p, &xz);
+        lane_factor(g, b, l);
+        *found = mpz_divisible_p(g, p) != 0;
+        mpz_clear(g);
+        if (r != 1)
+            return r;
+        return (xz == *found) ? 1 : 0;
+    }
+
+    void save_line(FILE *f, const uint32_t *b, int l)
+    {
+        mpz_t X, Y, Z, T, d2, a24, y, z;
+        int fac;
+        mpz_inits(X, Y, Z, T, d2, a24, y, z, NULL);
+        lane_curve(l, X, Y, Z, T, d2, a24, &fac);
+        get_val(y, b, EDW_R + EDW_Y, l);
+        get_val(z, b, EDW_R + EDW_Z, l);
+        grns_edw_save_line(f, a24, b1, N, y, z);
+        mpz_clears(X, Y, Z, T, d2, a24, y, z, NULL);
+    }
+};
+
+// reference runner: the host engine on lanes [l0, l1) of a buffer
+template <class E>
+struct HostRunner
+{
+    const E &e;
+    EdwJob &job;
+    uint32_t *buf;
+    int l0, l1;
+    HostRunner(const E &e_, EdwJob &j, uint32_t *b, int a, int z) : e(e_), job(j), buf(b), l0(a), l1(z) {}
+    void table(int ntab)
+    {
+        for (int l = l0; l < l1; l++)
+            edw_table(e, job.view(buf, l), ntab);
+    }
+    void chain(const int16_t *dig, int top)
+    {
+        for (int l = l0; l < l1; l++)
+            edw_chain(e, job.view(buf, l), dig, top, 0, top);
+    }
+};
+
+// N = p q with p a prime of about pbits bits and q a prime filling up to
+// `bits` bits (N < 2^bits)
+static inline void edw_make_pq(mpz_t N, mpz_t p, int bits, int pbits, gmp_randstate_t rs)
+{
+    mpz_t q;
+    mpz_init(q);
+    mpz_urandomb(p, rs, (mp_bitcnt_t)(pbits - 1));
+    mpz_setbit(p, (mp_bitcnt_t)(pbits - 1));
+    mpz_nextprime(p, p);
+    mpz_urandomb(q, rs, (mp_bitcnt_t)(bits - pbits - 2));
+    mpz_setbit(q, (mp_bitcnt_t)(bits - pbits - 2));
+    mpz_nextprime(q, q);
+    mpz_mul(N, p, q);
+    mpz_clear(q);
+}
+
+#endif
