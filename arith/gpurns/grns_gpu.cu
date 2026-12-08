@@ -15,8 +15,9 @@
  *                                   (GPU vs host runner vs affine oracle vs
  *                                   a planted factor), then curves/s timing
  *   grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q]
- *                                   factor a given N: option-C stage 1 on
- *                                   `curves` Edwards curves, report any
+ *                                   factor a given N: option-C stage 1 on a
+ *                                   full wave of Edwards curves (-c default,
+ *                                   or rounded up to a wave), report any
  *                                   stage-1 factor, write a GMP-ECM resume
  *                                   line per surviving curve (default
  *                                   gpu_save_b1.txt) for an FFT stage 2
@@ -1205,7 +1206,32 @@ static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
         return 0;
     *ran = 1;
 
-    int L = (o.ncurves + 31) / 32 * 32, wmax = 7;
+    // one wave = SMs x (resident blocks/SM) x 32 curves fills every SM; below a
+    // wave most SMs idle, above it us/curve is flat, so run whole waves
+    size_t smem = R::shwords() * 4;
+    CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    int bpsm = 0;
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_edwc_chain<R>, 32 * R::T, smem));
+    if (bpsm < 1) bpsm = 1;
+    int wave = g_sms * bpsm * 32, L;
+    if (o.ncurves <= 0)
+    {
+        L = wave;
+        if (o.verbose >= 0)
+            printf("  %s T=%d: %d SMs x %d block(s)/SM x 32 = %d curves/wave; running 1 wave\n",
+                S.name, (int)R::T, g_sms, bpsm, wave);
+    }
+    else
+    {
+        L = (o.ncurves + wave - 1) / wave * wave;
+        if (o.verbose >= 0 && L != o.ncurves)
+            printf("  %s T=%d: rounded %d up to %d curves (%d wave(s) x %d/wave = %d SMs x %d blk/SM x 32)\n",
+                S.name, (int)R::T, o.ncurves, L, L / wave, wave, g_sms, bpsm);
+        else if (o.verbose >= 0)
+            printf("  %s T=%d: %d curves (%d wave(s) of %d)\n", S.name, (int)R::T, L, L / wave, wave);
+    }
+
+    int wmax = 7;
     while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * (size_t)L * 4 > (size_t)1500 << 20)
         wmax--;
 
@@ -1383,7 +1409,7 @@ int main(int argc, char **argv)
     {
         DrvOpts o;
         const char *nstr = NULL;
-        o.b1 = 1000000; o.m0 = 2; o.ncurves = 32; o.out = "gpu_save_b1.txt"; o.verbose = 0;
+        o.b1 = 1000000; o.m0 = 2; o.ncurves = 0; o.out = "gpu_save_b1.txt"; o.verbose = 0;
         for (int i = 2; i < argc; i++)
         {
             if (!strcmp(argv[i], "-b1") && i + 1 < argc) o.b1 = (uint64_t)atoll(argv[++i]);
@@ -1396,7 +1422,8 @@ int main(int argc, char **argv)
         if (nstr == NULL)
         {
             printf("usage: grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev]\n"
-                "  N <= 2048-bit odd modulus; writes a GMP-ECM resume line per surviving curve\n");
+                "  N <= 2048-bit odd modulus; writes a GMP-ECM resume line per surviving curve\n"
+                "  -c default/rounds to a full wave (SMs x blocks/SM x 32) for peak efficiency\n");
             return 2;
         }
         bad += do_run(nstr, o);

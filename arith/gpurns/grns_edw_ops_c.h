@@ -364,10 +364,66 @@ GRNS_FN void cw_shl(uint32_t (&dig)[LEN], int z, int wb, uint32_t mask)
     }
 }
 
-// iterated fold mod 2^(wb S) - d; the result is dig[0..S)
+// 96-bit rolling (comba) accumulator for the Yao path: value = a0 + a1 2^32 + a2 2^64
+// at the weight of the current output digit.  mac = PTX mad.lo.cc / madc.hi.cc / addc
+// chain on the device (wb = 32 only).  Same exact integers as the 64-bit column sums,
+// so the digits produced by emit() equal cw_norm() of those sums.
+struct CAcc
+{
+    uint32_t a0, a1, a2;
+};
+
+GRNS_FN void ca_clear(CAcc &r) { r.a0 = r.a1 = r.a2 = 0; }
+
+GRNS_FN void ca_mac(CAcc &r, uint32_t a, uint32_t b)
+{
+#if defined(__CUDA_ARCH__)
+    asm("mad.lo.cc.u32 %0, %3, %4, %0;\n\t"
+        "madc.hi.cc.u32 %1, %3, %4, %1;\n\t"
+        "addc.u32 %2, %2, 0;"
+        : "+r"(r.a0), "+r"(r.a1), "+r"(r.a2) : "r"(a), "r"(b));
+#else
+    uint64_t p = (uint64_t)a * b;
+    uint64_t t = (uint64_t)r.a0 + (uint32_t)p;
+    r.a0 = (uint32_t)t;
+    t = (t >> 32) + r.a1 + (p >> 32);
+    r.a1 = (uint32_t)t;
+    r.a2 += (uint32_t)(t >> 32);
+#endif
+}
+
+GRNS_FN void ca_add(CAcc &r, uint32_t d)
+{
+#if defined(__CUDA_ARCH__)
+    asm("add.cc.u32 %0, %0, %3;\n\t"
+        "addc.cc.u32 %1, %1, 0;\n\t"
+        "addc.u32 %2, %2, 0;"
+        : "+r"(r.a0), "+r"(r.a1), "+r"(r.a2) : "r"(d));
+#else
+    uint64_t t = (uint64_t)r.a0 + d;
+    r.a0 = (uint32_t)t;
+    t = (t >> 32) + r.a1;
+    r.a1 = (uint32_t)t;
+    r.a2 += (uint32_t)(t >> 32);
+#endif
+}
+
+// take the lowest digit and shift the accumulator down one digit
+GRNS_FN uint32_t ca_emit(CAcc &r)
+{
+    uint32_t d = r.a0;
+    r.a0 = r.a1;
+    r.a1 = r.a2;
+    r.a2 = 0;
+    return d;
+}
+
+// iterated fold mod 2^(32 S) - d; the result is dig[0..S).  One fold pass is a
+// comba: new[p] = dig[p] (p < S) + dig[p + S] d, with the carries rolled through.
 template <int LEN, int S>
 GRNS_FN void cw_fold(uint32_t (&dig)[LEN], uint32_t d, int wb, uint32_t mask)
 {
+    (void)wb; (void)mask;
     for (;;)
     {
         uint32_t top = 0;
@@ -376,50 +432,89 @@ GRNS_FN void cw_fold(uint32_t (&dig)[LEN], uint32_t d, int wb, uint32_t mask)
             top |= dig[t];
         if (!top)
             return;
-        uint64_t c[LEN];
+        CAcc a;
+        ca_clear(a);
         GRNS_UNROLL
-        for (int t = 0; t < LEN; t++)
-            c[t] = (t < S) ? dig[t] : 0;
-        GRNS_UNROLL
-        for (int t = S; t < LEN; t++)
-            cw_madd(c, t - S, dig[t], d, wb, mask);
-        cw_norm(dig, c, wb, mask);
+        for (int p = 0; p < LEN; p++)
+        {
+            if (p < S)
+                ca_add(a, dig[p]);
+            if (p + S < LEN)
+                ca_mac(a, dig[p + S], d);
+            dig[p] = ca_emit(a);
+        }
     }
 }
 
-// out = fold(x y), S-word operands
+// out = fold(x y), S-word operands (product-scanning)
 template <int S>
 GRNS_FN void cw_chmul(uint32_t *out, const uint32_t *x, const uint32_t *y, uint32_t d, int wb,
     uint32_t mask)
 {
-    uint64_t c[2 * S + 1];
     uint32_t dig[2 * S + 1];
-    cw_clear(c);
+    CAcc a;
+    ca_clear(a);
     GRNS_UNROLL
-    for (int u = 0; u < S; u++)
+    for (int p = 0; p < 2 * S + 1; p++)
     {
         GRNS_UNROLL
-        for (int v = 0; v < S; v++)
-            cw_madd(c, u + v, x[u], y[v], wb, mask);
+        for (int u = 0; u < S; u++)
+        {
+            const int v = p - u;
+            if (v >= 0 && v < S)
+                ca_mac(a, x[u], y[v]);
+        }
+        dig[p] = ca_emit(a);
     }
-    cw_norm(dig, c, wb, mask);
     cw_fold<2 * S + 1, S>(dig, d, wb, mask);
     GRNS_UNROLL
     for (int u = 0; u < S; u++)
         out[u] = dig[u];
 }
 
-// c[0..S+2) += a (S words) * constant through its rotations tab[k][0..S)
-template <int S>
-GRNS_FN void cw_cmul_acc(uint64_t (&c)[S + 2], const uint32_t *a, const uint32_t *tab, int wb,
-    uint32_t mask)
+// dig[0..S+2) = normalized sum_k a[k] tab[k*S + t] 2^(32 t) (+ the same for a2/tab2 if NT == 2)
+template <int S, int NT>
+GRNS_FN void cw_cmul_dig(uint32_t (&dg)[S + 2], const uint32_t *a, const uint32_t *tab,
+    const uint32_t *a2, const uint32_t *tab2)
 {
+    CAcc r;
+    ca_clear(r);
     GRNS_UNROLL
-    for (int k = 0; k < S; k++)
+    for (int t = 0; t < S + 2; t++)
+    {
+        if (t < S)
+        {
+            GRNS_UNROLL
+            for (int k = 0; k < S; k++)
+                ca_mac(r, a[k], tab[k * S + t]);
+            if (NT == 2)
+            {
+                GRNS_UNROLL
+                for (int k = 0; k < S; k++)
+                    ca_mac(r, a2[k], tab2[k * S + t]);
+            }
+        }
+        dg[t] = ca_emit(r);
+    }
+}
+
+// c[0..S+L) += x (S words) * y (L words), added as normalized digits
+template <int S, int L, int LEN>
+GRNS_FN void cw_row_acc(uint64_t (&c)[LEN], const uint32_t (&x)[S], const uint32_t (&y)[L])
+{
+    CAcc r;
+    ca_clear(r);
+    GRNS_UNROLL
+    for (int p = 0; p < S + L; p++)
     {
         GRNS_UNROLL
-        for (int t = 0; t < S; t++)
-            cw_madd(c, t, a[k], tab[k * S + t], wb, mask);
+        for (int kk = 0; kk < L; kk++)
+        {
+            const int t = p - kk;
+            if (t >= 0 && t < S)
+                ca_mac(r, x[t], y[kk]);
+        }
+        c[p] += ca_emit(r);
     }
 }
 
@@ -538,12 +633,9 @@ struct CYao
                 {
                     const int ch = g * GC + c;
                     uint32_t a[S];
-                    uint64_t cc[S + 2];
                     uint32_t dg[S + 2];
                     cw_chmul<S>(a, &x.w[sl][c * S], &y.w[sl][c * S], P.db[ch], wb, mask);
-                    cw_clear(cc);
-                    cw_cmul_acc<S>(cc, a, P.F1 + ch * S * S, wb, mask);
-                    cw_norm(dg, cc, wb, mask);
+                    cw_cmul_dig<S, 1>(dg, a, P.F1 + ch * S * S, nullptr, nullptr);
                     cw_fold<S + 2, S>(dg, P.db[ch], wb, mask);
                     GRNS_UNROLL
                     for (int t = 0; t < S; t++)
@@ -574,30 +666,23 @@ struct CYao
                     cw_clear(q);
                     for (int i = 0; i < N; i++)
                     {
+                        uint32_t xw[S], bt[CB];
+                        GRNS_UNROLL
+                        for (int t = 0; t < S; t++)
+                            xw[t] = s1[(k * N * S + i * S + t) * 32 + ln];
                         GRNS_UNROLL
                         for (int kk = 0; kk < CB; kk++)
-                        {
-                            const uint32_t bt = P.Bt[(i * N + j) * CB + kk];
-                            GRNS_UNROLL
-                            for (int t = 0; t < S; t++)
-                            {
-                                const uint32_t xw = s1[(k * N * S + i * S + t) * 32 + ln];
-                                if (c == 0 && kk == 0 && t == 0)
-                                    ur += xw * P.BrN[i];
-                                cw_madd(q, t + kk, xw, bt, wb, mask);
-                            }
-                        }
+                            bt[kk] = P.Bt[(i * N + j) * CB + kk];
+                        if (c == 0)
+                            ur += xw[0] * P.BrN[i];
+                        cw_row_acc<S, CB>(q, xw, bt);
                     }
                     cw_norm(qd, q, wb, mask);
                     cw_shl(qd, (int)P.zB[j], wb, mask);
                     cw_fold<LENQ, S>(qd, P.dc[j], wb, mask);
 
-                    uint64_t cc[S + 2];
                     uint32_t dg[S + 2];
-                    cw_clear(cc);
-                    cw_cmul_acc<S>(cc, tC[sl][k][c], P.G1 + j * S * S, wb, mask);
-                    cw_cmul_acc<S>(cc, qd, P.G2 + j * S * S, wb, mask);
-                    cw_norm(dg, cc, wb, mask);
+                    cw_cmul_dig<S, 2>(dg, tC[sl][k][c], P.G1 + j * S * S, qd, P.G2 + j * S * S);
                     cw_fold<S + 2, S>(dg, P.dc[j], wb, mask);
                     GRNS_UNROLL
                     for (int t = 0; t < S; t++)
@@ -632,14 +717,14 @@ struct CYao
                     cw_clear(u);
                     for (int j = 0; j < N; j++)
                     {
+                        uint32_t sw[S], ct[CC];
+                        GRNS_UNROLL
+                        for (int t = 0; t < S; t++)
+                            sw[t] = s2[(k * N * S + j * S + t) * 32 + ln];
                         GRNS_UNROLL
                         for (int kk = 0; kk < CC; kk++)
-                        {
-                            const uint32_t ct = P.Ct[(j * N + i) * CC + kk];
-                            GRNS_UNROLL
-                            for (int t = 0; t < S; t++)
-                                cw_madd(u, t + kk, s2[(k * N * S + j * S + t) * 32 + ln], ct, wb, mask);
-                        }
+                            ct[kk] = P.Ct[(j * N + i) * CC + kk];
+                        cw_row_acc<S, CC>(u, sw, ct);
                     }
                     cw_norm(dig, u, wb, mask);
                     cw_shl(dig, (int)P.zC[i], wb, mask);
@@ -654,13 +739,18 @@ struct CYao
                             dig[t] = (uint32_t)((uint64_t)v & mask);
                         }
                     }
-                    GRNS_UNROLL
-                    for (int t = 0; t < LENU; t++)
-                        u[t] = dig[t];
-                    GRNS_UNROLL
-                    for (int t = 0; t < S; t++)
-                        cw_madd(u, t, alpha, P.negMC[i * S + t], wb, mask);
-                    cw_norm(dig, u, wb, mask);
+                    {
+                        CAcc r;
+                        ca_clear(r);
+                        GRNS_UNROLL
+                        for (int t = 0; t < LENU; t++)
+                        {
+                            ca_add(r, dig[t]);
+                            if (t < S)
+                                ca_mac(r, alpha, P.negMC[i * S + t]);
+                            dig[t] = ca_emit(r);
+                        }
+                    }
                     cw_fold<LENU, S>(dig, P.db[i], wb, mask);
                     GRNS_UNROLL
                     for (int t = 0; t < S; t++)

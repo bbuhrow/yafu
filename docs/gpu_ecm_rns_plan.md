@@ -863,9 +863,16 @@ grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev]
   the config: <= 1024 -> Yao n=7, <= 2048 -> Yao n=6; larger needs a new
   instantiation in `do_run`). If `N` shares a factor with the RNS moduli it is
   rejected (remove small factors first).
-* `-b1` B1 (default 1e6), `-c` curve count (rounded up to a multiple of 32,
-  default 32), `-m0` first GKL family index (default 2), `-o` output file
-  (default `gpu_save_b1.txt`), `-q` quiet, `-d` CUDA device.
+* `-b1` B1 (default 1e6), `-c` curve count, `-m0` first GKL family index
+  (default 2), `-o` output file (default `gpu_save_b1.txt`), `-q` quiet, `-d`
+  CUDA device.
+* **Curve count defaults to one wave** and an explicit `-c` is rounded up to a
+  whole wave, with a message. A wave = SMs x (resident blocks/SM) x 32 curves:
+  it fills every SM. Below a wave most SMs sit idle; at or above a wave
+  us/curve is flat, so whole waves are the efficient unit (A100: 1 block/SM, so
+  3456 curves/wave; an explicit `-c 5000` runs 6912). The startup line already
+  prints the card, SMs, memory and clock; the run prints the chosen config,
+  blocks/SM and wave size.
 * Each curve: after stage 1 the point is brought back to integers (CRT) and
   `gcd(X, N)` is taken. A lane with `1 < g < N` prints the stage-1 factor and
   its sigma; the rest get a resume line.
