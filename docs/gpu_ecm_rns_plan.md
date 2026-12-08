@@ -844,10 +844,34 @@ Reading them:
   to fit 2 blocks/SM, but the win is already there with nothing in shared
   memory beyond the gather.
 
-**Still open** (future work, not blocking): the PTX column chain and parking
-the constant tables in shared memory (§12.7); HIP; and the 2-wide-round
-fallback for Turing's 64 KB shared cap (Yao 2048 needs 67.6 KB, so sm_75 would
-need it). The option-C win is established; these are further tuning.
+**Still open** (future work, not blocking): parking the constant tables in
+shared memory (§12.7); HIP; and the 2-wide-round fallback for Turing's 64 KB
+shared cap (Yao 2048 needs 67.6 KB, so sm_75 would need it). The option-C win
+is established; these are further tuning.
+
+### 12.9 PTX column chain (comba accumulation) -- measured
+
+The Yao accumulation was moved from operand-scanning into 64-bit columns
+(`cw_madd` -> `c[LEN]`, then `cw_norm`) to product-scanning (comba) with a
+rolling 96-bit accumulator `CAcc{a0,a1,a2}` on the PTX carry chain
+(`mad.lo.cc` / `madc.hi.cc` / `addc`), with an exactly-matching host fallback.
+Bit-identical: every pass preserves the exact integer and the unique base-2^32
+digits (wb = 32, gated by `CYao::match`); `a2` cannot overflow (<= 1 carry per
+MAC, <= ~22 MACs per column). Register cost: Yao 1024 168 -> 198 (no spill);
+Yao 2048 stays 255 with a tiny hot-loop spill (16 B store / 24 B load), stack
+88 -> 8 B.
+
+**Measured (A100, `run` mode, real B1, 3456 curves = one wave at T = 7):**
+Yao 1024 **27 -> 15 ms/curve, 1.8x**. This is well short of the ~3x raw-MAC
+ceiling (Phase 0: PTX ~30 vs portable ~9.8 MAC/clk/SM) by design -- a point op
+is MACs *plus* the shared-memory xi gather, two uniform-matrix extensions, and
+4 `__syncthreads` per op, none of which the chain touches. 1.8x says the inner
+MAC was a bit over half the op. With the multiply now ~1.8x cheaper, the
+barriers and extension-matrix work are a larger share of what remains, so the
+next gains come from cutting *ops/barriers* (table-once-per-curve, mixed Z = 1
+addition) rather than further MAC tuning. The 198-reg Yao 1024 kernel still ran
+at one block/SM with time dropping, so the register growth did not cost
+occupancy.
 
 ## 13. Driver: factor a given N, hand off to an FFT stage 2
 
@@ -859,9 +883,10 @@ continue on the CPU. Host-validated; awaiting a GPU run.
 grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev]
 ```
 
-* `N`: an odd modulus, decimal or `0x...` hex, up to 2048 bits (the size picks
-  the config: <= 1024 -> Yao n=7, <= 2048 -> Yao n=6; larger needs a new
-  instantiation in `do_run`). If `N` shares a factor with the RNS moduli it is
+* `N`: an odd modulus, decimal or `0x...` hex, up to 2048 bits. The size is
+  rounded up to a **256-bit band** (256 / 512 / 768 / 1024 / 1280 / 1536 /
+  1792 / 2048) and the cost model picks the Yao basis for that band; larger
+  needs a new band (see 13.1). If `N` shares a factor with the RNS moduli it is
   rejected (remove small factors first).
 * `-b1` B1 (default 1e6), `-c` curve count, `-m0` first GKL family index
   (default 2), `-o` output file (default `gpu_save_b1.txt`), `-q` quiet, `-d`
@@ -903,3 +928,47 @@ option-C kernels.
 **To do on the GPU box:** `grns_gpu run <N> -b1 <B1> -c <curves>`, then
 `gmp-ecm -resume gpu_save_b1.txt <B1> <B2>` for stage 2; confirm the round-trip
 finds a known factor. Then: throughput optimization (section 12.7 levers).
+
+### 13.1 Size bands (one config per 256 bits)
+
+Within a single Yao config the per-curve cost is **flat for every N up to that
+config's bit ceiling**: the RNS basis (n channels of s words) is sized for the
+top of the band and used in full regardless of N, so a 400-bit and a 1000-bit N
+both paid the 1024-bit kernel's cost. Runtime is a function of B1 (the scalar
+length) and the basis, not of N. To stop small inputs paying the big-basis
+cost, `run` and `ecmc` now carry a config per band (256-bit steps, with 640 and
+896 filling in where the kernels are still cheap); the cost-model n and the
+exact basis tuple per band (`grns_y_fixed_init_n`, wb = 32):
+
+| band (bits) |  n |  s | cB/cC | kw | cneg | zw | T (=n) |
+|------------:|---:|---:|:-----:|---:|:----:|:--:|-------:|
+|         256 |  3 |  3 |  1/1  |  4 |  0   |  0 |  3 |
+|         512 |  6 |  3 |  1/1  |  5 |  1   |  0 |  6 |
+|         640 |  7 |  3 |  1/1  |  5 |  0   |  1 |  7 |
+|         768 |  5 |  5 |  1/1  |  6 |  0   |  0 |  5 |
+|         896 |  6 |  5 |  1/1  |  6 |  1   |  0 |  6 |
+|        1024 |  7 |  5 |  1/1  |  7 |  0   |  1 |  7 |
+|        1280 |  7 |  6 |  1/1  |  8 |  0   |  1 |  7 |
+|        1536 |  7 |  7 |  1/1  |  9 |  0   |  1 |  7 |
+|        1792 |  6 | 10 |  1/1  | 11 |  1   |  0 |  6 |
+|        2048 |  6 | 11 |  1/1  | 12 |  1   |  0 |  6 |
+
+The list lives once in `grns_edw_drv.h` as the `GRNS_YAO_CONFIGS(X)` X-macro;
+`grns_gpu.cu` (run / ecmc dispatch) and `grns_edwc_test.cpp` (all-band host
+check) both expand it, so a band is added or dropped in one place. `do_run`
+rounds N's bit size up to a band (`bandtab`), lets the cost model pick n
+(`c.n = 0`), and `match()` selects the single CYao instantiation for the basis
+that produces.
+
+**Compile time is the cost.** Each band is a distinct pair of device kernels
+(chain + table), so this is the main price of the extra bands -- dominated by
+the `s >= 7` configs (1536 s=7, 1792 s=10, 2048 s=11); the <= 896-bit bands
+(s <= 5) are cheap, which is why 640 and 896 are worth having.
+Binary size grows too, but 12.8 showed code size does not bind runtime. To trim
+a slow build, comment out a band's line in `GRNS_YAO_CONFIGS`; `run` then
+reports "no option-C instantiation matched" for inputs in that band.
+
+**Host-verified (no GPU):** `grns_edwc_test` instantiates all eight bands
+(compile-checking each on the host) and confirms every band is bit-identical to
+option A, finding its planted factor -- all PASS. The GPU build + `ecmc` (which
+now sweeps all bands) is the device-side check.

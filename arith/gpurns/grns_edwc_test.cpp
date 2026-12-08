@@ -163,6 +163,45 @@ int main(int argc, char **argv)
         S.done();
         mpz_clears(N, p, NULL);
     }
+
+    // every option-C Yao band (design point GC=1, cost-model n) bit-identical to
+    // option A -- the same set the run / ecmc dispatch builds (GRNS_YAO_CONFIGS).
+    // Instantiating all of them here also compile-checks each new band on the
+    // host before the (slow) GPU build.
+    {
+        static const int bands[] = { 256, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048 };
+        printf("\nall option-C Yao bands vs option A:\n");
+        for (size_t bi = 0; bi < sizeof(bands) / sizeof(bands[0]); bi++)
+        {
+            Cfg c; c.yao = 1; c.wb = 32; c.bits = bands[bi]; c.n = 0;
+            Setup S;
+            mpz_t N, p;
+            mpz_inits(N, p, NULL);
+            edw_make_pq(N, p, c.bits, 25, rs);
+            if (!S.init_n(c, N))
+            {
+                printf("no setup for %d bits\n", c.bits);
+                bad++;
+                mpz_clears(N, p, NULL);
+                continue;
+            }
+            EdwJob job;
+            job.init(S, L, 6, 400, 512, 2);
+            std::vector<uint32_t> abuf = job.buf;
+            YEng e = S.y_eng();
+            HostRunner<YEng> hr(e, job, abuf.data(), 0, L);
+            job.run(hr);
+            const grns_y_t &P = S.yctx->P;
+            printf("%s:\n", S.name);
+#define X(...) if (CYao<__VA_ARGS__>::match(P)) bad += run_c<CYao<__VA_ARGS__> >(job, S, P, abuf, p);
+            GRNS_YAO_CONFIGS(X)
+#undef X
+            job.done();
+            S.done();
+            mpz_clears(N, p, NULL);
+        }
+    }
+
     printf("grns_edwc_test: %s\n", bad ? "FAILED" : "PASSED");
     return bad != 0;
 }

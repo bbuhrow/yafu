@@ -319,4 +319,26 @@ static inline void edw_make_pq(mpz_t N, mpz_t p, int bits, int pbits, gmp_randst
     mpz_clear(q);
 }
 
+// The option-C Yao configs, one per 256-bit band, with the cost-model n and the
+// exact basis tuple grns_y_fixed_init_n produces for that band (wb = 32).  This
+// is the single source of truth, expanded wherever the full set of CYao<...>
+// instantiations is needed (grns_gpu.cu's run / ecmc dispatch, grns_edwc_test's
+// all-band host check): a band is added or dropped here alone.  Each line is a
+// distinct pair of device kernels (chain + table); the s >= 7 lines
+// (1536/1792/2048) dominate compile time, so comment one out to trim the build
+// if you do not need that size.  To expand, #define X(...) to use CYao<__VA_ARGS__>,
+// call GRNS_YAO_CONFIGS(X), then #undef X.
+//   args: N  S  GC CB CC KW CNEG ZW                               band
+#define GRNS_YAO_CONFIGS(X)            \
+    X(3,  3, 1, 1, 1,  4, 0, 0)  /* <=  256 */ \
+    X(6,  3, 1, 1, 1,  5, 1, 0)  /* <=  512 */ \
+    X(7,  3, 1, 1, 1,  5, 0, 1)  /* <=  640 */ \
+    X(5,  5, 1, 1, 1,  6, 0, 0)  /* <=  768 */ \
+    X(6,  5, 1, 1, 1,  6, 1, 0)  /* <=  896 */ \
+    X(7,  5, 1, 1, 1,  7, 0, 1)  /* <= 1024 */ \
+    X(7,  6, 1, 1, 1,  8, 0, 1)  /* <= 1280 */ \
+    X(7,  7, 1, 1, 1,  9, 0, 1)  /* <= 1536 */ \
+    X(6, 10, 1, 1, 1, 11, 1, 0)  /* <= 1792 */ \
+    X(6, 11, 1, 1, 1, 12, 1, 0)  /* <= 2048 */
+
 #endif

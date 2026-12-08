@@ -1190,6 +1190,9 @@ static int ecmc_one(Setup &S, int mode, mpz_t p, int L, uint64_t b1, int *ran)
     return bad;
 }
 
+// GRNS_YAO_CONFIGS (the per-256-bit-band option-C config list) is defined in
+// grns_edw_drv.h, so grns_gpu.cu and grns_edwc_test share one source of truth.
+
 static int ecmc_cfg(Setup &S, int mode, mpz_t p, int L, uint64_t b1)
 {
     int bad = 0, ran = 0;
@@ -1200,8 +1203,9 @@ static int ecmc_cfg(Setup &S, int mode, mpz_t p, int L, uint64_t b1)
     }
     else
     {
-        bad += ecmc_one<CYao<7, 5, 1, 1, 1, 7, 0, 1> >(S, mode, p, L, b1, &ran);
-        bad += ecmc_one<CYao<6, 11, 1, 1, 1, 12, 1, 0> >(S, mode, p, L, b1, &ran);
+#define X(...) bad += ecmc_one<CYao<__VA_ARGS__> >(S, mode, p, L, b1, &ran);
+        GRNS_YAO_CONFIGS(X)
+#undef X
     }
     if (!ran)
         printf("%s: no option-C instantiation for this configuration\n", S.name);
@@ -1210,7 +1214,14 @@ static int ecmc_cfg(Setup &S, int mode, mpz_t p, int L, uint64_t b1)
 
 static int do_ecmc(int L, int tL, uint64_t b1)
 {
-    static const Cfg cfgs[] = { { 0, 32, 1024, 0 }, { 1, 32, 1024, 0 }, { 1, 32, 2048, 0 } };
+    static const Cfg cfgs[] = {
+        { 0, 32, 1024, 0 },                     // small regime, 1024-bit
+        { 1, 32,  256, 0 }, { 1, 32,  512, 0 }, // Yao, one per 128/256-bit band
+        { 1, 32,  640, 0 }, { 1, 32,  768, 0 },
+        { 1, 32,  896, 0 }, { 1, 32, 1024, 0 },
+        { 1, 32, 1280, 0 }, { 1, 32, 1536, 0 },
+        { 1, 32, 1792, 0 }, { 1, 32, 2048, 0 },
+    };
     gmp_randstate_t rs;
     int bad = 0;
     tL = (tL + 31) / 32 * 32;
@@ -1368,14 +1379,17 @@ static int do_run(const char *nstr, DrvOpts &o)
         return 2;
     }
     int bits = (int)mpz_sizeinbase(N, 2);
+    // round the modulus size up to a 256-bit band and let the cost model pick n
+    // (c.n = 0); the basis that produces is matched by exactly one CYao below
+    static const int bandtab[] = { 256, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048 };
     Cfg c;
-    c.wb = 32; c.yao = 1;
-    if (bits <= 1024) { c.bits = 1024; c.n = 7; }
-    else if (bits <= 2048) { c.bits = 2048; c.n = 6; }
-    else
+    c.wb = 32; c.yao = 1; c.n = 0; c.bits = 0;
+    for (size_t i = 0; i < sizeof(bandtab) / sizeof(bandtab[0]); i++)
+        if (bits <= bandtab[i]) { c.bits = bandtab[i]; break; }
+    if (!c.bits)
     {
         printf("run: N is %d bits; option-C kernels are built for <= 2048 bits "
-            "(add an instantiation to do_run / ecmc_cfg)\n", bits);
+            "(add a band to GRNS_YAO_CONFIGS and bandtab)\n", bits);
         mpz_clear(N);
         return 2;
     }
@@ -1393,8 +1407,9 @@ static int do_run(const char *nstr, DrvOpts &o)
             (o.ncurves + 31) / 32 * 32, (unsigned long long)o.m0);
 
     int ran = 0, saved = 0, nfac = 0;
-    nfac += drv_one<CYao<7, 5, 1, 1, 1, 7, 0, 1> >(S, o, &ran, &saved);
-    nfac += drv_one<CYao<6, 11, 1, 1, 1, 12, 1, 0> >(S, o, &ran, &saved);
+#define X(...) nfac += drv_one<CYao<__VA_ARGS__> >(S, o, &ran, &saved);
+    GRNS_YAO_CONFIGS(X)
+#undef X
     if (!ran)
         printf("run: no option-C instantiation matched the %d-bit setup\n", bits);
     else if (o.verbose >= 0 && nfac == 0)
