@@ -1,0 +1,16 @@
+device: NVIDIA A100 80GB PCIe, cc 8.0, 108 SMs, 1.410 GHz, 85.1 GB
+limits: GRNS_S_MAXK 512, GRNS_Y_MAXN 16, GRNS_Y_MAXS 40, GRNS_Y_MAXC 4
+
+== ecm: Edwards stage 1; correctness (1024 lanes, B1=2000, 512-bit chunks) ==
+  7 chunks, 36 launches, final step 117 digits
+small wb=32  1024 bits K= 33                     1024 lanes B1=2000: ok  (word-for-word 8 lanes, oracle mod N 2 ok/2 no verdict, p found 392, factor test ok 701 disagree 0)
+  7 chunks, 79 launches, final step 41 digits
+yao   wb=32  1024 bits n= 7 s= 5 c=1/1           1024 lanes B1=2000: ok  (word-for-word 8 lanes, oracle mod N 2 ok/2 no verdict, p found 422, factor test ok 648 disagree 0)
+  7 chunks, 149 launches, final step 17 digits
+yao   wb=32  2048 bits n= 6 s=11 c=1/1           1024 lanes B1=2000: ok  (word-for-word 8 lanes, oracle mod N 2 ok/2 no verdict, p found 361, factor test ok 724 disagree 0)
+ecm correctness: PASSED (0 failures)
+
+== ecm: timing, 6912 lanes, B1=3000, chunk 65536 bits ==
+small wb=32  1024 bits K= 33                     6912 lanes B1=3000 w<=7:    1828.9 curves/s      546.8 us/curve  (3.78 s, 42 launches, 1 chunks)
+yao   wb=32  1024 bits n= 7 s= 5 c=1/1           6912 lanes B1=3000 w<=7:     674.0 curves/s     1483.7 us/curve  (10.26 s, 107 launches, 1 chunks)
+yao   wb=32  2048 bits n= 6 s=11 c=1/1           6912 lanes B1=3000 w<=7:     317.8 curves/s     3146.8 us/curve  (21.75 s, 224 launches, 1 chunks)

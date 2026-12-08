@@ -609,7 +609,7 @@ The Yao kernels reserve 12.5 KB/thread of stack (vs 2 KB small), because the
 Yao mulmod is inlined into both dbl and add. That caps occupancy and is a
 Phase 4 target (`__noinline__`, or the register-resident rewrite).
 
-## 12. Phase 4: option C (warp = 32 curves, register-resident) -- implemented, awaiting a GPU run
+## 12. Phase 4: option C (warp = 32 curves, register-resident) -- done, 4-18x over option A
 
 Goal: raise throughput from option A's overhead-bound floor toward the MAC
 peak measured in Phase 0 (W32 PTX ~30 MAC/clk/SM). Plan below; subsections are
@@ -784,7 +784,7 @@ Findings:
   chain and moving those tables to shared memory (loaded once per launch) are
   the obvious next speedups, not done here.
 
-**GPU run (next):**
+**GPU run:**
 
 ```
 make gpu SM=80 GMP_PREFIX=...           (or build_gpu.bat 80 <mpir_dir>)
@@ -800,3 +800,51 @@ followed by a line with regs / stack / smem / blocks-per-SM for that kernel.
 Compare the `us/curve` with §11a (option A, same L, B1, chunk and window): small
 1024 546.8, Yao 1024 1483.7, Yao 2048 3146.8 us/curve; the header line of the
 timing section repeats these. Send back the whole output.
+
+### 12.8 Phase 4 results (A100 80GB PCIe, cc 8.0, 108 SMs, 1.41 GHz)
+
+`./grns_gpu ecmc` (full output in `arith/gpurns/phase4_output.txt`).
+
+**Correctness PASSED, 0 failures**, and the full-batch lane counts are
+*identical* to option A's Phase 3 run (p found 392 / 422 / 361, factor test
+701 / 648 / 724 over 1024 lanes) -- so option C agrees with option A on every
+lane, not only the 8 compared word for word. Verified at both T values for
+small 1024.
+
+Timing, 6912 lanes, B1 = 3000, one 65536-bit chunk, window w <= 7:
+
+| config          | T  | us/curve | curves/s | vs option A (§11a) | kernel (chain)                  |
+|-----------------|----|---------:|---------:|-------------------:|---------------------------------|
+| small 1024 K=33 | 3  |    140.4 |   7121.1 |              3.9x  | 255 reg, 296 B stack, 2 blk/SM  |
+| small 1024 K=33 | 11 |  **90.0**|  11114.4 |            **6.1x**| 125 reg, 0 stack, 1 blk/SM      |
+| Yao 1024 n=7    | 7  |   **82.7**| 12090.9 |          **17.9x** | 168 reg, 0 stack, 1 blk/SM      |
+| Yao 2048 n=6    | 6  |    229.3 |   4362.0 |             13.7x  | 255 reg, 88 B stack, 1 blk/SM   |
+
+(option A, same run: small 1024 546.8, Yao 1024 1483.7, Yao 2048 3146.8 us/curve.)
+
+Reading them:
+
+* **4-18x over option A**, biggest where option A was worst (the Yao cases):
+  register residency plus uniform-constant MACs remove option A's
+  overhead-bound floor. Launches for Yao 2048 fell from 224 (option A) to 14,
+  the point staying in registers across the whole chain within a launch.
+* **The small/Yao ranking flipped.** Option A: small 1024 ~2.7x faster than
+  Yao 1024. Option C: Yao 1024 (82.7) is the fastest config, just ahead of
+  small (90.0) -- the n = 7 multi-word channels now run across 7 warps.
+* **T = 11 beats T = 3 for small 1024** (90.0 vs 140.4): T = 11 is
+  register-clean (125 reg, no spill); T = 3 is pinned at the 255 cap with a
+  296 B stack spill, and the spill outweighs its 2 blocks/SM. Register-clean
+  partition wins -- as §12.7 predicted. Use T = 11 for small 1024.
+* **Code size did not bind.** The ~2.4 MB Yao-2048 chain kernel (the slow
+  compile is this) runs at 229 us/curve, ~2.8x Yao 1024, which just tracks the
+  word count (s = 11 vs 5); not fetch-bound. The §12.7 remedy (non-inlined
+  round body / rolled loops) is optional tuning, not a needed fix.
+* Occupancy is low by design (6-11 warps/SM, 1 block/SM except small T = 3),
+  carried by ILP. Headroom likely remains if registers/code size are trimmed
+  to fit 2 blocks/SM, but the win is already there with nothing in shared
+  memory beyond the gather.
+
+**Still open** (future work, not blocking): the PTX column chain and parking
+the constant tables in shared memory (§12.7); HIP; and the 2-wide-round
+fallback for Turing's 64 KB shared cap (Yao 2048 needs 67.6 KB, so sm_75 would
+need it). The option-C win is established; these are further tuning.

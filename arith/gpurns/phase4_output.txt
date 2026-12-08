@@ -1,0 +1,24 @@
+device 0 of 1: NVIDIA A100 80GB PCIe, cc 8.0, 108 SMs, 1.410 GHz, 85.1 GB (84.6 GB free)
+limits: GRNS_S_MAXK 512, GRNS_Y_MAXN 16, GRNS_Y_MAXS 40, GRNS_Y_MAXC 4
+
+== ecmc: Edwards stage 1, warp = 32 curves; correctness (1024 lanes, B1=2000, 512-bit chunks) ==
+  7 chunks, 18 launches, final step 1322 digits
+small wb=32  1024 bits K= 33                   T=3    1024 lanes B1=2000: ok  (word-for-word 8 lanes, oracle mod N 2 ok/2 no verdict, p found 392, factor test ok 701 disagree 0)
+  7 chunks, 18 launches, final step 2693 digits
+small wb=32  1024 bits K= 33                   T=11   1024 lanes B1=2000: ok  (word-for-word 8 lanes, oracle mod N 2 ok/2 no verdict, p found 392, factor test ok 701 disagree 0)
+  7 chunks, 18 launches, final step 2942 digits
+yao   wb=32  1024 bits n= 7 s= 5 c=1/1         T=7    1024 lanes B1=2000: ok  (word-for-word 8 lanes, oracle mod N 2 ok/2 no verdict, p found 422, factor test ok 648 disagree 0)
+  7 chunks, 18 launches, final step 1050 digits
+yao   wb=32  2048 bits n= 6 s=11 c=1/1         T=6    1024 lanes B1=2000: ok  (word-for-word 8 lanes, oracle mod N 2 ok/2 no verdict, p found 361, factor test ok 724 disagree 0)
+ecmc correctness: PASSED (0 failures)
+
+== ecmc: timing, 6912 lanes, B1=3000, chunk 65536 bits ==
+(option A, A100, 6912 lanes, B1=3000: small 1024 546.8, Yao 1024 1483.7, Yao 2048 3146.8 us/curve)
+small wb=32  1024 bits K= 33                   T=3    6912 lanes B1=3000 w<=7:    7121.1 curves/s      140.4 us/curve  (0.97 s, 11 launches, 1 chunks)
+      T=3 (96 threads/block): chain 255 regs, 296 B stack, 0 B static + 33792 B dynamic smem; table 255 regs, 1104 B stack; 2 blocks/SM
+small wb=32  1024 bits K= 33                   T=11   6912 lanes B1=3000 w<=7:   11114.4 curves/s       90.0 us/curve  (0.62 s, 10 launches, 1 chunks)
+      T=11 (352 threads/block): chain 125 regs, 0 B stack, 0 B static + 33792 B dynamic smem; table 168 regs, 0 B stack; 1 blocks/SM
+yao   wb=32  1024 bits n= 7 s= 5 c=1/1         T=7    6912 lanes B1=3000 w<=7:   12090.9 curves/s       82.7 us/curve  (0.57 s, 10 launches, 1 chunks)
+      T=7 (224 threads/block): chain 168 regs, 0 B stack, 0 B static + 35840 B dynamic smem; table 255 regs, 0 B stack; 1 blocks/SM
+yao   wb=32  2048 bits n= 6 s=11 c=1/1         T=6    6912 lanes B1=3000 w<=7:    4362.0 curves/s      229.3 us/curve  (1.58 s, 14 launches, 1 chunks)
+      T=6 (192 threads/block): chain 255 regs, 88 B stack, 0 B static + 67584 B dynamic smem; table 255 regs, 744 B stack; 1 blocks/SM
