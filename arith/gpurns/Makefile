@@ -1,0 +1,46 @@
+# Word-generic (GPU-oriented) RNS reference, tests, and the CUDA program.
+#   make [GMP_PREFIX=/path/to/gmp]      builds grns_test (C99 + GMP, no SIMD)
+#   ./grns_test [iters] [seed]          tests against GMP
+#   ./grns_test consts                  Yao constant widths / MAC counts
+#   make gpu SM=86 [GMP_PREFIX=...]     builds grns_gpu with nvcc for sm_86
+#                                       (75 Turing, 86 Ampere, 89 Ada, 120 Blackwell)
+#   ./grns_gpu [all|test|bench|micro]   see grns_gpu.cu
+# With no GMP_PREFIX the system GMP is used.  Windows: build_gpu.bat.
+
+CC ?= gcc
+NVCC ?= nvcc
+SM ?= 86
+CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-function
+ifdef GMP_PREFIX
+CPPFLAGS += -I$(GMP_PREFIX)/include
+LDLIBS = $(GMP_PREFIX)/lib/libgmp.a -lm
+else
+LDLIBS = -lgmp -lm
+endif
+
+# The device build lowers the Yao words-per-channel limit (it sizes the
+# per-thread local scratch); every file of the GPU program must agree.
+GPU_DEFS = -DGRNS_Y_MAXS=40
+
+HDRS = grns.h grns_core.h
+
+all: grns_test
+
+gpu: grns_gpu
+
+grns_test: grns_test.o grns_setup.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+grns_gpu: grns_gpu.cu grns_setup_gpu.o $(HDRS)
+	$(NVCC) -O3 -arch=sm_$(SM) -lineinfo $(GPU_DEFS) $(CPPFLAGS) -o $@ grns_gpu.cu grns_setup_gpu.o $(LDLIBS)
+
+grns_setup_gpu.o: grns_setup.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(GPU_DEFS) -O2 -c -o $@ $<
+
+%.o: %.c $(HDRS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
+
+clean:
+	rm -f *.o grns_test grns_gpu
+
+.PHONY: all gpu clean
