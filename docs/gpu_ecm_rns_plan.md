@@ -873,6 +873,42 @@ addition) rather than further MAC tuning. The 198-reg Yao 1024 kernel still ran
 at one block/SM with time dropping, so the register growth did not cost
 occupancy.
 
+### 12.10 Chunk / constant / mixed-addition -- measured
+
+Three more levers landed after the PTX chain:
+
+* **Table-once (`once`, default).** Build R0's window table one time and run
+  `[K] R0` as a single wNAF stream, instead of rebuilding the running point's
+  table every ~65 Kbit chunk (~22 builds over a 1.4 Mbit K). `GRNS_EDW_CHUNKED`
+  keeps the old per-chunk schedule. Same result; the saving is the table builds.
+* **`__constant__` tables.** The per-modulus tables (identical for every curve)
+  move from global memory to the constant bank; `up()` stages them into one
+  blob, `commit()` uploads once, and the kernel prologue `ct_rebase` turns the
+  stored offsets into constant-space addresses so ptxas emits `LDC`.
+  `-DGRNS_CONST_TABS=0` restores global. Costs registers (Yao 1024 chain
+  198 -> 250, still 1 block/SM, no spill; Yao 2048 255 -> 255).
+* **Mixed Z = 1 addition** (B1 >= 20000, auto). Table odd multiples built on the
+  host in affine form (Z = 1), so each chain addition drops one product
+  (`D = Z * 2Z2` becomes `D = Z + Z`).
+
+Together these took Yao 1024 from ~15 to **~12.7 ms/curve** at the real B1
+(3456 curves, one wave), on top of the PTX chain's 27 -> 15. The one-launch mode
+(`GRNS_TARGET_MS=1e6`, safe on the A100's no-watchdog GPU) was not used in that
+run, so it is still on the table.
+
+Mixed addition alone, measured per kernel: **~4% on 640-bit, ~1.5% on 2048-bit**
+-- small and positive, as expected for a one-product-per-addition saving on the
+~1/8 of chain ops that are additions. The smaller kernel gains a little more:
+the big-`s` 2048 kernel spends a larger share in the extension matrices and
+barriers, which mixed does not touch, so a single dropped product is diluted
+more there. The gap is within config-specific op mix at these magnitudes.
+
+A factor that turns up *before* the chain -- a failed curve build, or a failed
+affine-table inversion in mixed mode -- is now captured and reported by `run`
+(`EdwJob::set_setup_factor` / `lane_setup_factor`), where mixed mode previously
+discarded it (and the projective path would only have caught it via the
+end-of-chain gcd).
+
 ## 13. Driver: factor a given N, hand off to an FFT stage 2
 
 `grns_gpu run <N>` runs option-C stage 1 on real curves against a supplied
