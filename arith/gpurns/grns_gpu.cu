@@ -61,11 +61,46 @@ static double g_clock_ghz = 0;
 // ---------------------------------------------------------------------------
 
 // device copies of the tables a parameter block points at
+// Option-C kernels read the per-modulus tables (identical for every curve) from the
+// __constant__ bank (GRNS_CONST_TABS, default on): up() then stages a table and returns
+// its word offset disguised as a pointer, commit() uploads the staging area, and the
+// kernel prologue (ct_rebase) turns the offsets back into c_rnstab + offset so that ptxas
+// sees a constant-space address and emits LDC.  -DGRNS_CONST_TABS=0 keeps global tables.
+#ifndef GRNS_CONST_TABS
+#define GRNS_CONST_TABS 1
+#endif
+#define GRNS_CT_WORDS 15360         // 60 KB of the 64 KB bank (kernel params live in bank 0)
+#if GRNS_CONST_TABS
+__constant__ uint32_t c_rnstab[GRNS_CT_WORDS];
+#endif
+
 struct DevTabs
 {
     std::vector<void *> keep;
+    bool cmode = false;                 // stage into the constant bank instead of global memory
+    std::vector<uint32_t> stage;
+    void commit()
+    {
+#if GRNS_CONST_TABS
+        if (stage.size() > GRNS_CT_WORDS)
+        {
+            fprintf(stderr, "constant tables need %d words (> %d): rebuild with -DGRNS_CONST_TABS=0\n",
+                (int)stage.size(), GRNS_CT_WORDS);
+            exit(1);
+        }
+        CK(cudaMemcpyToSymbol(c_rnstab, stage.data(), stage.size() * sizeof(uint32_t)));
+#endif
+    }
     const uint32_t *up(const uint32_t *h, size_t n)
     {
+#if GRNS_CONST_TABS
+        if (cmode)
+        {
+            size_t off = stage.size();
+            stage.insert(stage.end(), h, h + n);
+            return (const uint32_t *)(uintptr_t)off;
+        }
+#endif
         void *d;
         CK(cudaMalloc(&d, (n ? n : 1) * sizeof(uint32_t)));
         CK(cudaMemcpy(d, h, n * sizeof(uint32_t), cudaMemcpyHostToDevice));
@@ -923,12 +958,31 @@ static int do_ecm(int L, int tL, uint64_t b1)
 // ecmc: Edwards stage 1, warp = 32 curves, register-resident (Phase 4, option C)
 // ---------------------------------------------------------------------------
 
+#if GRNS_CONST_TABS
+#define CT_FIX(p, f) (p).f = c_rnstab + (size_t)(uintptr_t)(p).f
+__device__ __forceinline__ void ct_rebase(grns_s_t &p)
+{
+    CT_FIX(p, db); CT_FIX(p, dc); CT_FIX(p, f1); CT_FIX(p, cmb); CT_FIX(p, BtoCN);
+    CT_FIX(p, CtoB); CT_FIX(p, negMC); CT_FIX(p, subc);
+}
+__device__ __forceinline__ void ct_rebase(grns_y_t &p)
+{
+    CT_FIX(p, db); CT_FIX(p, dc); CT_FIX(p, zB); CT_FIX(p, zC); CT_FIX(p, Bt); CT_FIX(p, Ct);
+    CT_FIX(p, F1); CT_FIX(p, G1); CT_FIX(p, G2); CT_FIX(p, negMC); CT_FIX(p, Kb);
+    CT_FIX(p, Eb); CT_FIX(p, Ec); CT_FIX(p, BrN); CT_FIX(p, Cr);
+}
+#define CT_REBASE(p) ct_rebase(p)
+#else
+#define CT_REBASE(p) ((void)0)
+#endif
+
 // one block = 32 curves x R::T warps; the gather buffer is dynamic shared
 // memory (R::shwords() words)
 template <class R>
 __global__ void k_edwc_table(typename R::Par par, uint32_t *buf, int nval, int ntab)
 {
     extern __shared__ uint32_t smem[];
+    CT_REBASE(par);
     R r(par, smem);
     edw_table_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, ntab);
 }
@@ -938,6 +992,7 @@ __global__ void k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *
     int hi, int lo, int top)
 {
     extern __shared__ uint32_t smem[];
+    CT_REBASE(par);
     R r(par, smem);
     edw_chain_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, dig, hi, lo, top);
 }
@@ -1050,7 +1105,9 @@ static int ecmc_one(Setup &S, int mode, mpz_t p, int L, uint64_t b1, int *ran)
         return 0;
     *ran = 1;
     DevTabs t;
+    t.cmode = true;
     Par dp = dpar_of(S, t, (const Par *)0);
+    t.commit();
     typename R::Eng he;
     he.P = hp;
     int bad = 0;
@@ -1249,7 +1306,9 @@ static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
         wmax--;
 
     DevTabs t;
+    t.cmode = true;
     Par dp = dpar_of(S, t, (const Par *)0);
+    t.commit();
     EdwJob job;
     job.init(S, L, wmax, o.b1, 65536, o.m0);
     std::vector<uint32_t> buf;
