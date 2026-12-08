@@ -1342,6 +1342,19 @@ static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
     mpz_init(g);
     for (int l = 0; l < L; l++)
     {
+        // a factor found before the GPU chain (curve build, or a failed table
+        // inversion in mixed mode): report it and skip the lane's gcd / save
+        if (job.lane_setup_factor(g, l))
+        {
+            if (mpz_cmp_ui(g, 1) > 0 && mpz_cmp(g, job.N) < 0)
+            {
+                nfac++;
+                if (o.verbose >= 0)
+                    gmp_printf("  stage-1 factor %Zd  (curve sigma=%llu, setup)\n", g,
+                        (unsigned long long)job.m[l]);
+            }
+            continue;
+        }
         job.lane_factor(g, buf.data(), l);
         if (mpz_cmp_ui(g, 1) > 0 && mpz_cmp(g, job.N) < 0)
         {

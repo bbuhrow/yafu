@@ -18,6 +18,7 @@
 #define GRNS_EDW_DRV_H
 
 #include <vector>
+#include <string>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -38,6 +39,23 @@ struct EdwJob
     std::vector<uint32_t> buf;      // initial state, EDW_NVAL(1 << (wmax-2)) values per lane
     std::vector<uint64_t> m;        // curve parameter of each lane
     std::vector<char> fset;         // lane was set up from a factor
+    std::vector<std::string> gfac;  // that factor (decimal), captured from curve or table setup
+
+    // record a factor of N found before the GPU chain (empty string = none)
+    void set_setup_factor(int l, mpz_t g)
+    {
+        std::vector<char> s(mpz_sizeinbase(g, 10) + 2);
+        mpz_get_str(s.data(), 10, g);
+        gfac[l] = s.data();
+    }
+    // g = lane l's setup/table factor; returns false (g untouched) if none
+    bool lane_setup_factor(mpz_t g, int l) const
+    {
+        if (gfac[l].empty())
+            return false;
+        mpz_set_str(g, gfac[l].c_str(), 10);
+        return true;
+    }
 
     // digits the runner must hold for one chain() call
     size_t digcap() const { return (once ? mpz_sizeinbase(K, 2) : (size_t)chunkbits) + 4096; }
@@ -76,6 +94,7 @@ struct EdwJob
         buf.assign(words(), 0);
         m.resize(L);
         fset.resize(L);
+        gfac.assign(L, std::string());
 
         mpz_t X, Y, Z, T, d2, a24, fg, one;
         std::vector<uint32_t> w(nw);
@@ -89,6 +108,8 @@ struct EdwJob
             mm = grns_edw_curve(X, Y, Z, T, d2, a24, mm, N, &fac, fg);
             m[l] = mm;
             fset[l] = (char)fac;
+            if (fac)
+                set_setup_factor(l, fg);        // factor found building the curve
             mm++;
             mpz_ptr pt[4] = { X, Y, Z, T };
             for (int j = 0; j < 4; j++)
@@ -139,6 +160,7 @@ struct EdwJob
             if (!grns_edw_affine_table(xs, ys, ntab, X, Y, d, N, g))
             {
                 fset[l] = 1;
+                set_setup_factor(l, g);         // inversion failed: g is a factor of N
                 continue;
             }
             for (int j = 0; j < ntab; j++)
