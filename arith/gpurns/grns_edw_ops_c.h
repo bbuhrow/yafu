@@ -1,0 +1,840 @@
+/*
+ * Edwards-curve ECM stage-1 point arithmetic, "option C" (docs/gpu_ecm_rns_plan.md
+ * section 12): a block is 32 curves x t warps.  Lane l of every warp is curve l;
+ * warp g owns channel group g, so a thread holds only its group's slice of each
+ * value (registers), and the point stays in registers for a whole launch.
+ *
+ * A mulmod is split over the t warps (grns_core.h's mulmod, same arithmetic):
+ *   phase 1  channel-local: products + first reduction -> xi (B channels), the
+ *            C channel products; xi goes to shared memory           [barrier]
+ *   phase 2  first extension (uniform matrix x gathered xi) + ur; the new
+ *            C-channel words go to shared memory                    [barrier]
+ *   phase 3  alpha' from the gathered C words, second extension -> B channels
+ * so a "round" of up to MAXR independent products costs 2 barriers, and one
+ * point op (dbl or add) is 2 rounds = 4 barriers.  Regrouping the MACs across
+ * warps is bit-exact (the exactness rule in grns_core.h): results match the
+ * option-A host runner word for word.
+ *
+ * Host-compilable: off the device (no __CUDA_ARCH__) a "thread" is a slot
+ * s = g*32 + lane, all T*32 slots of a block are walked sequentially inside
+ * every phase and the barrier is a no-op, so the host runs exactly the code
+ * the device runs (with all T groups, not just one).
+ *
+ * Bounds (units of kN) are those of grns_edw_ops.h: the same operations in the
+ * same order, only the grouping of the MACs differs.
+ *   dbl: mul inputs max F < 5; subtrahends S, B are mul outputs.
+ *   add: mul inputs max 3; subtrahends X, A, C are mul outputs.
+ *
+ * Value storage in memory (block-major, channel-slice-major): word w of the
+ * slice of group g of value idx of lane l of block b is at
+ *   buf[(((b * nval + idx) * T + g) * NW + w) * 32 + l]
+ * (EdwJob::pack_c / unpack_c); NW = words per thread's slice of a value:
+ *   small: [0,CPT) B channels g*CPT+a, [CPT,2CPT) C channels g*CPT+a, then r
+ *   Yao:   [0,GC*S) B channel g*GC+c word t at c*S+t, [GC*S,2GC*S) the same
+ *          for C, then r
+ * r (= X mod 2^wb) is kept redundantly by every group.
+ */
+
+#ifndef GRNS_EDW_OPS_C_H
+#define GRNS_EDW_OPS_C_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "grns_eng.h"
+#include "grns_edw_ops.h"       // EDW_* value indices
+
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#define GRNS_UNROLL _Pragma("unroll")
+#else
+#define GRNS_UNROLL
+#endif
+
+#define GRNS_MAXR 4             // products per round (gather buffer width)
+
+// ---------------------------------------------------------------------------
+// thread context: device = one slot; host = all T*32 slots of a block
+// ---------------------------------------------------------------------------
+
+template <int T>
+struct Cx
+{
+#ifdef __CUDA_ARCH__
+    enum { LN = 1 };
+    static __device__ __forceinline__ int lane(int) { return threadIdx.x & 31; }
+    static __device__ __forceinline__ int grp(int) { return threadIdx.x >> 5; }
+    static __device__ __forceinline__ void sync() { __syncthreads(); }
+#else
+    enum { LN = 32 * T };
+    static inline int lane(int s) { return s & 31; }
+    static inline int grp(int s) { return s >> 5; }
+    static inline void sync() {}
+#endif
+};
+
+// a value's slice: NW words per slot
+template <int NW, int LN>
+struct CV
+{
+    uint32_t w[LN][NW];
+};
+
+template <class V>
+struct CMulOp
+{
+    V *z;
+    const V *x;
+    const V *y;
+};
+
+// ---------------------------------------------------------------------------
+// memory access shared by both regimes
+// ---------------------------------------------------------------------------
+
+template <class R>
+GRNS_HD void cm_load(const R &, typename R::V &v, const uint32_t *blk, int idx)
+{
+    typedef Cx<R::T> X;
+    for (int sl = 0; sl < X::LN; sl++)
+    {
+        const uint32_t *p = blk + (((size_t)idx * R::T + X::grp(sl)) * R::NW) * 32 + X::lane(sl);
+        GRNS_UNROLL
+        for (int w = 0; w < R::NW; w++)
+            v.w[sl][w] = p[(size_t)w * 32];
+    }
+}
+
+template <class R>
+GRNS_HD void cm_store(const R &, const typename R::V &v, uint32_t *blk, int idx)
+{
+    typedef Cx<R::T> X;
+    for (int sl = 0; sl < X::LN; sl++)
+    {
+        uint32_t *p = blk + (((size_t)idx * R::T + X::grp(sl)) * R::NW) * 32 + X::lane(sl);
+        GRNS_UNROLL
+        for (int w = 0; w < R::NW; w++)
+            p[(size_t)w * 32] = v.w[sl][w];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// small regime: K channels per base, T warps, CPT = K / T channels each
+// ---------------------------------------------------------------------------
+
+template <int K, int T_>
+struct CSmall
+{
+    enum { T = T_, CPT = K / T_, NW = 2 * (K / T_) + 1 };
+    typedef Cx<T_> X;
+    typedef CV<NW, X::LN> V;
+    typedef grns_s_t Par;
+    typedef SEng Eng;
+
+    const grns_s_t &P;
+    uint32_t *sh;           // shwords() words of shared memory
+
+    GRNS_HD CSmall(const grns_s_t &p, uint32_t *s) : P(p), sh(s) {}
+    static size_t shwords() { return (size_t)2 * GRNS_MAXR * K * 32; }
+    static bool match(const grns_s_t &p) { return p.nB == K && p.nC == K && (K % T_) == 0; }
+    static const char *kind() { return "small"; }
+
+    GRNS_HD void add(V &z, const V &x, const V &y) const
+    {
+        const int wb = P.wb;
+        const uint32_t mask = P.mask;
+        for (int sl = 0; sl < X::LN; sl++)
+        {
+            const int g = X::grp(sl);
+            GRNS_UNROLL
+            for (int a = 0; a < CPT; a++)
+            {
+                const int i = g * CPT + a;
+                z.w[sl][a] = grns_red64((uint64_t)x.w[sl][a] + y.w[sl][a], P.db[i], wb, mask);
+                z.w[sl][CPT + a] = grns_red64((uint64_t)x.w[sl][CPT + a] + y.w[sl][CPT + a],
+                    P.dc[i], wb, mask);
+            }
+            z.w[sl][NW - 1] = (x.w[sl][NW - 1] + y.w[sl][NW - 1]) & mask;
+        }
+    }
+
+    // x - y + SUBMULT k N
+    GRNS_HD void sub(V &z, const V &x, const V &y) const
+    {
+        const int wb = P.wb;
+        const uint32_t mask = P.mask;
+        const uint64_t two_w1 = (uint64_t)1 << (wb + 1);
+        for (int sl = 0; sl < X::LN; sl++)
+        {
+            const int g = X::grp(sl);
+            GRNS_UNROLL
+            for (int a = 0; a < CPT; a++)
+            {
+                const int i = g * CPT + a;
+                z.w[sl][a] = grns_red64((uint64_t)x.w[sl][a] + P.subc[i] + two_w1
+                    - 2 * (uint64_t)P.db[i] - y.w[sl][a], P.db[i], wb, mask);
+                z.w[sl][CPT + a] = grns_red64((uint64_t)x.w[sl][CPT + a] + P.subc[K + i] + two_w1
+                    - 2 * (uint64_t)P.dc[i] - y.w[sl][CPT + a], P.dc[i], wb, mask);
+            }
+            z.w[sl][NW - 1] = (x.w[sl][NW - 1] + P.subc[2 * K] - y.w[sl][NW - 1]) & mask;
+        }
+    }
+
+    // CNT independent products z_k = x_k * y_k (z may alias an operand)
+    template <int CNT>
+    GRNS_HD void mul(const CMulOp<V> (&op)[CNT]) const
+    {
+        const int wb = P.wb;
+        const uint32_t mask = P.mask;
+        uint32_t *s1 = sh, *s2 = sh + GRNS_MAXR * K * 32;
+        uint32_t tC[X::LN][CNT][CPT], urb[X::LN][CNT], ur2[X::LN][CNT];
+
+        // phase 1: channel products, xi -> shared
+        for (int sl = 0; sl < X::LN; sl++)
+        {
+            const int g = X::grp(sl), ln = X::lane(sl);
+            GRNS_UNROLL
+            for (int k = 0; k < CNT; k++)
+            {
+                const V &x = *op[k].x, &y = *op[k].y;
+                GRNS_UNROLL
+                for (int a = 0; a < CPT; a++)
+                {
+                    const int i = g * CPT + a;
+                    s1[(k * K + i) * 32 + ln] = grns_mulred(grns_mulred(x.w[sl][a], y.w[sl][a],
+                        P.db[i], wb, mask), P.f1[i], P.db[i], wb, mask);
+                    tC[sl][k][a] = grns_mulred(x.w[sl][CPT + a], y.w[sl][CPT + a], P.dc[i], wb, mask);
+                }
+                urb[sl][k] = x.w[sl][NW - 1] * y.w[sl][NW - 1] * P.MBinv_r;
+            }
+        }
+        X::sync();
+
+        // phase 2: first extension + ur; C-channel words -> shared
+        for (int sl = 0; sl < X::LN; sl++)
+        {
+            const int g = X::grp(sl), ln = X::lane(sl);
+            uint32_t ur[CNT], hi[CNT][CPT];
+            uint64_t lo[CNT][CPT];
+            const uint32_t *rowr = P.BtoCN + K * K;
+            GRNS_UNROLL
+            for (int k = 0; k < CNT; k++)
+            {
+                ur[k] = urb[sl][k];
+                GRNS_UNROLL
+                for (int a = 0; a < CPT; a++)
+                {
+                    lo[k][a] = (uint64_t)tC[sl][k][a] * P.cmb[g * CPT + a];
+                    hi[k][a] = 0;
+                }
+            }
+            for (int i = 0; i < K; i++)
+            {
+                uint32_t bv[CPT];
+                const uint32_t rr = rowr[i];
+                GRNS_UNROLL
+                for (int a = 0; a < CPT; a++)
+                    bv[a] = P.BtoCN[(g * CPT + a) * K + i];
+                GRNS_UNROLL
+                for (int k = 0; k < CNT; k++)
+                {
+                    const uint32_t xi = s1[(k * K + i) * 32 + ln];
+                    ur[k] += xi * rr;
+                    GRNS_UNROLL
+                    for (int a = 0; a < CPT; a++)
+                        GRNS_ACC(hi[k][a], lo[k][a], xi, bv[a]);
+                }
+            }
+            GRNS_UNROLL
+            for (int k = 0; k < CNT; k++)
+            {
+                ur2[sl][k] = ur[k] & mask;
+                GRNS_UNROLL
+                for (int a = 0; a < CPT; a++)
+                {
+                    const int j = g * CPT + a;
+                    const uint32_t zc = grns_red96(hi[k][a], lo[k][a], P.dc[j], wb, mask);
+                    op[k].z->w[sl][CPT + a] = zc;
+                    s2[(k * K + j) * 32 + ln] = zc;
+                }
+            }
+        }
+        X::sync();
+
+        // phase 3: alpha' and the second extension to the B channels
+        for (int sl = 0; sl < X::LN; sl++)
+        {
+            const int g = X::grp(sl), ln = X::lane(sl);
+            uint32_t sr[CNT], hi[CNT][CPT];
+            uint64_t lo[CNT][CPT];
+            const uint32_t *rowr = P.CtoB + K * K;
+            GRNS_UNROLL
+            for (int k = 0; k < CNT; k++)
+            {
+                sr[k] = 0;
+                GRNS_UNROLL
+                for (int a = 0; a < CPT; a++)
+                {
+                    lo[k][a] = 0;
+                    hi[k][a] = 0;
+                }
+            }
+            for (int j = 0; j < K; j++)
+            {
+                uint32_t bv[CPT];
+                const uint32_t cr = rowr[j];
+                GRNS_UNROLL
+                for (int a = 0; a < CPT; a++)
+                    bv[a] = P.CtoB[(g * CPT + a) * K + j];
+                GRNS_UNROLL
+                for (int k = 0; k < CNT; k++)
+                {
+                    const uint32_t zc = s2[(k * K + j) * 32 + ln];
+                    sr[k] += zc * cr;
+                    GRNS_UNROLL
+                    for (int a = 0; a < CPT; a++)
+                        GRNS_ACC(hi[k][a], lo[k][a], zc, bv[a]);
+                }
+            }
+            GRNS_UNROLL
+            for (int k = 0; k < CNT; k++)
+            {
+                const uint32_t alpha = ((sr[k] - ur2[sl][k]) * P.MCinv_r) & mask;
+                GRNS_UNROLL
+                for (int a = 0; a < CPT; a++)
+                {
+                    const int i = g * CPT + a;
+                    GRNS_ACC(hi[k][a], lo[k][a], alpha, P.negMC[i]);
+                    op[k].z->w[sl][a] = grns_red96(hi[k][a], lo[k][a], P.db[i], wb, mask);
+                }
+                op[k].z->w[sl][NW - 1] = ur2[sl][k];
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Yao regime: N channels per base of S words, GC channels per warp (device
+// T = N / GC warps; GC = 1 is the design point), constants of CB / CC words.
+// Fixed word size 32 (the setups used here); shifts < 32 bits (ws = 0).
+// ---------------------------------------------------------------------------
+
+// multi-word helpers on register arrays with compile-time lengths (the same
+// integers as grns_mw_* in grns_core.h)
+template <int LEN>
+GRNS_FN void cw_clear(uint64_t (&c)[LEN])
+{
+    GRNS_UNROLL
+    for (int t = 0; t < LEN; t++)
+        c[t] = 0;
+}
+
+template <int LEN>
+GRNS_FN void cw_madd(uint64_t (&c)[LEN], int pos, uint32_t a, uint32_t b, int wb, uint32_t mask)
+{
+    uint64_t p = (uint64_t)a * b;
+    c[pos] += p & mask;
+    c[pos + 1] += p >> wb;
+}
+
+template <int LEN>
+GRNS_FN void cw_norm(uint32_t (&dig)[LEN], const uint64_t (&c)[LEN], int wb, uint32_t mask)
+{
+    uint64_t carry = 0;
+    GRNS_UNROLL
+    for (int t = 0; t < LEN; t++)
+    {
+        uint64_t v = c[t] + carry;
+        dig[t] = (uint32_t)(v & mask);
+        carry = v >> wb;
+    }
+}
+
+// dig <<= z bits, 0 <= z < wb
+template <int LEN>
+GRNS_FN void cw_shl(uint32_t (&dig)[LEN], int z, int wb, uint32_t mask)
+{
+    if (z == 0)
+        return;
+    GRNS_UNROLL
+    for (int t = LEN - 1; t >= 0; t--)
+    {
+        uint64_t v = (uint64_t)dig[t] << z;
+        if (t > 0)
+            v |= (uint64_t)dig[t - 1] >> (wb - z);
+        dig[t] = (uint32_t)(v & mask);
+    }
+}
+
+// iterated fold mod 2^(wb S) - d; the result is dig[0..S)
+template <int LEN, int S>
+GRNS_FN void cw_fold(uint32_t (&dig)[LEN], uint32_t d, int wb, uint32_t mask)
+{
+    for (;;)
+    {
+        uint32_t top = 0;
+        GRNS_UNROLL
+        for (int t = S; t < LEN; t++)
+            top |= dig[t];
+        if (!top)
+            return;
+        uint64_t c[LEN];
+        GRNS_UNROLL
+        for (int t = 0; t < LEN; t++)
+            c[t] = (t < S) ? dig[t] : 0;
+        GRNS_UNROLL
+        for (int t = S; t < LEN; t++)
+            cw_madd(c, t - S, dig[t], d, wb, mask);
+        cw_norm(dig, c, wb, mask);
+    }
+}
+
+// out = fold(x y), S-word operands
+template <int S>
+GRNS_FN void cw_chmul(uint32_t *out, const uint32_t *x, const uint32_t *y, uint32_t d, int wb,
+    uint32_t mask)
+{
+    uint64_t c[2 * S + 1];
+    uint32_t dig[2 * S + 1];
+    cw_clear(c);
+    GRNS_UNROLL
+    for (int u = 0; u < S; u++)
+    {
+        GRNS_UNROLL
+        for (int v = 0; v < S; v++)
+            cw_madd(c, u + v, x[u], y[v], wb, mask);
+    }
+    cw_norm(dig, c, wb, mask);
+    cw_fold<2 * S + 1, S>(dig, d, wb, mask);
+    GRNS_UNROLL
+    for (int u = 0; u < S; u++)
+        out[u] = dig[u];
+}
+
+// c[0..S+2) += a (S words) * constant through its rotations tab[k][0..S)
+template <int S>
+GRNS_FN void cw_cmul_acc(uint64_t (&c)[S + 2], const uint32_t *a, const uint32_t *tab, int wb,
+    uint32_t mask)
+{
+    GRNS_UNROLL
+    for (int k = 0; k < S; k++)
+    {
+        GRNS_UNROLL
+        for (int t = 0; t < S; t++)
+            cw_madd(c, t, a[k], tab[k * S + t], wb, mask);
+    }
+}
+
+template <int N, int S, int GC_, int CB, int CC, int KW, int CNEG, int ZW>
+struct CYao
+{
+    enum {
+        T = N / GC_, GC = GC_, NW = 2 * GC_ * S + 1,
+        LENQ = S + CB + 2 + ZW,
+        LENS = S + CC + 2 + ZW,
+        LENU = (KW > S + CC + 2 + ZW ? KW : S + CC + 2 + ZW) + 1
+    };
+    typedef Cx<N / GC_> X;
+    typedef CV<NW, X::LN> V;
+    typedef grns_y_t Par;
+    typedef YEng Eng;
+
+    const grns_y_t &P;
+    uint32_t *sh;
+
+    GRNS_HD CYao(const grns_y_t &p, uint32_t *s) : P(p), sh(s) {}
+    static size_t shwords() { return (size_t)2 * GRNS_MAXR * N * S * 32; }
+    static const char *kind() { return "yao"; }
+    static bool match(const grns_y_t &p)
+    {
+        if (p.n != N || p.s != S || p.cB != CB || p.cC != CC || p.kw != KW || p.cneg != CNEG ||
+            p.wb != 32 || (N % GC_) != 0)
+            return false;
+        int zmax = 0;
+        for (int i = 0; i < N; i++)
+        {
+            if (p.zB[i] >= 32 || p.zC[i] >= 32)
+                return false;
+            if (p.zB[i] || p.zC[i])
+                zmax = 1;
+        }
+        return zmax == ZW;
+    }
+
+    // z = x + y (sub = 0) or x + E - y (sub = 1), per local channel (grns_y_addsub)
+    template <int SUB>
+    GRNS_HD void addsub(V &z, const V &x, const V &y) const
+    {
+        const int wb = P.wb;
+        const uint32_t mask = P.mask;
+        for (int sl = 0; sl < X::LN; sl++)
+        {
+            const int g = X::grp(sl);
+            GRNS_UNROLL
+            for (int base = 0; base < 2; base++)
+            {
+                GRNS_UNROLL
+                for (int c = 0; c < GC; c++)
+                {
+                    const int ch = g * GC + c, off = base * GC * S + c * S;
+                    const uint32_t d = base ? P.dc[ch] : P.db[ch];
+                    uint32_t dig[S + 2];
+                    if (SUB)
+                    {
+                        const uint32_t *E = (base ? P.Ec : P.Eb) + ch * (S + 1);
+                        int64_t carry = 0;
+                        GRNS_UNROLL
+                        for (int t = 0; t < S + 2; t++)
+                        {
+                            int64_t v = carry + ((t <= S) ? (int64_t)E[t] : 0);
+                            if (t < S)
+                                v += (int64_t)x.w[sl][off + t] - (int64_t)y.w[sl][off + t];
+                            dig[t] = (uint32_t)((uint64_t)v & mask);
+                            carry = v >> wb;
+                        }
+                    }
+                    else
+                    {
+                        uint64_t carry = 0;
+                        GRNS_UNROLL
+                        for (int t = 0; t < S + 2; t++)
+                        {
+                            uint64_t v = carry;
+                            if (t < S)
+                                v += (uint64_t)x.w[sl][off + t] + y.w[sl][off + t];
+                            dig[t] = (uint32_t)(v & mask);
+                            carry = v >> wb;
+                        }
+                    }
+                    cw_fold<S + 2, S>(dig, d, wb, mask);
+                    GRNS_UNROLL
+                    for (int t = 0; t < S; t++)
+                        z.w[sl][off + t] = dig[t];
+                }
+            }
+            z.w[sl][NW - 1] = SUB ? ((x.w[sl][NW - 1] + P.subr - y.w[sl][NW - 1]) & mask)
+                                  : ((x.w[sl][NW - 1] + y.w[sl][NW - 1]) & mask);
+        }
+    }
+    GRNS_HD void add(V &z, const V &x, const V &y) const { addsub<0>(z, x, y); }
+    GRNS_HD void sub(V &z, const V &x, const V &y) const { addsub<1>(z, x, y); }
+
+    template <int CNT>
+    GRNS_HD void mul(const CMulOp<V> (&op)[CNT]) const
+    {
+        const int wb = P.wb;
+        const uint32_t mask = P.mask;
+        uint32_t *s1 = sh, *s2 = sh + GRNS_MAXR * N * S * 32;
+        uint32_t tC[X::LN][CNT][GC][S], urb[X::LN][CNT], ur2[X::LN][CNT];
+
+        // phase 1: xi_i = fold(fold(x_i y_i) f1_i) -> shared; C channel products kept
+        for (int sl = 0; sl < X::LN; sl++)
+        {
+            const int g = X::grp(sl), ln = X::lane(sl);
+            GRNS_UNROLL
+            for (int k = 0; k < CNT; k++)
+            {
+                const V &x = *op[k].x, &y = *op[k].y;
+                GRNS_UNROLL
+                for (int c = 0; c < GC; c++)
+                {
+                    const int ch = g * GC + c;
+                    uint32_t a[S];
+                    uint64_t cc[S + 2];
+                    uint32_t dg[S + 2];
+                    cw_chmul<S>(a, &x.w[sl][c * S], &y.w[sl][c * S], P.db[ch], wb, mask);
+                    cw_clear(cc);
+                    cw_cmul_acc<S>(cc, a, P.F1 + ch * S * S, wb, mask);
+                    cw_norm(dg, cc, wb, mask);
+                    cw_fold<S + 2, S>(dg, P.db[ch], wb, mask);
+                    GRNS_UNROLL
+                    for (int t = 0; t < S; t++)
+                        s1[(k * N * S + ch * S + t) * 32 + ln] = dg[t];
+                    cw_chmul<S>(tC[sl][k][c], &x.w[sl][GC * S + c * S], &y.w[sl][GC * S + c * S],
+                        P.dc[ch], wb, mask);
+                }
+                urb[sl][k] = x.w[sl][NW - 1] * y.w[sl][NW - 1] * P.MBinv_r;
+            }
+        }
+        X::sync();
+
+        // phase 2: Q_j = fold((sum_i xi_i |B_i|~) << zB_j);
+        //          xi'_j = fold(fold(x'_j y'_j) g1_j + Q_j g2_j) -> shared
+        for (int sl = 0; sl < X::LN; sl++)
+        {
+            const int g = X::grp(sl), ln = X::lane(sl);
+            GRNS_UNROLL
+            for (int k = 0; k < CNT; k++)
+            {
+                uint32_t ur = urb[sl][k];
+                GRNS_UNROLL
+                for (int c = 0; c < GC; c++)
+                {
+                    const int j = g * GC + c;
+                    uint64_t q[LENQ];
+                    uint32_t qd[LENQ];
+                    cw_clear(q);
+                    for (int i = 0; i < N; i++)
+                    {
+                        GRNS_UNROLL
+                        for (int kk = 0; kk < CB; kk++)
+                        {
+                            const uint32_t bt = P.Bt[(i * N + j) * CB + kk];
+                            GRNS_UNROLL
+                            for (int t = 0; t < S; t++)
+                            {
+                                const uint32_t xw = s1[(k * N * S + i * S + t) * 32 + ln];
+                                if (c == 0 && kk == 0 && t == 0)
+                                    ur += xw * P.BrN[i];
+                                cw_madd(q, t + kk, xw, bt, wb, mask);
+                            }
+                        }
+                    }
+                    cw_norm(qd, q, wb, mask);
+                    cw_shl(qd, (int)P.zB[j], wb, mask);
+                    cw_fold<LENQ, S>(qd, P.dc[j], wb, mask);
+
+                    uint64_t cc[S + 2];
+                    uint32_t dg[S + 2];
+                    cw_clear(cc);
+                    cw_cmul_acc<S>(cc, tC[sl][k][c], P.G1 + j * S * S, wb, mask);
+                    cw_cmul_acc<S>(cc, qd, P.G2 + j * S * S, wb, mask);
+                    cw_norm(dg, cc, wb, mask);
+                    cw_fold<S + 2, S>(dg, P.dc[j], wb, mask);
+                    GRNS_UNROLL
+                    for (int t = 0; t < S; t++)
+                    {
+                        op[k].z->w[sl][GC * S + c * S + t] = dg[t];
+                        s2[(k * N * S + j * S + t) * 32 + ln] = dg[t];
+                    }
+                }
+                ur2[sl][k] = ur & mask;
+            }
+        }
+        X::sync();
+
+        // phase 3: alpha' = (sum_j |xi'_j|_r |C_j|_r - U_r) M_C^{-1};
+        //          U_i = fold(+-(sum_j xi'_j |C_j|~ << zC_i) + alpha' |-M_C|_{b_i})
+        for (int sl = 0; sl < X::LN; sl++)
+        {
+            const int g = X::grp(sl), ln = X::lane(sl);
+            GRNS_UNROLL
+            for (int k = 0; k < CNT; k++)
+            {
+                uint32_t sr = 0;
+                for (int j = 0; j < N; j++)
+                    sr += s2[(k * N * S + j * S) * 32 + ln] * P.Cr[j];
+                const uint32_t alpha = ((sr - ur2[sl][k]) * P.MCinv_r) & mask;
+                GRNS_UNROLL
+                for (int c = 0; c < GC; c++)
+                {
+                    const int i = g * GC + c;
+                    uint64_t u[LENU];
+                    uint32_t dig[LENU];
+                    cw_clear(u);
+                    for (int j = 0; j < N; j++)
+                    {
+                        GRNS_UNROLL
+                        for (int kk = 0; kk < CC; kk++)
+                        {
+                            const uint32_t ct = P.Ct[(j * N + i) * CC + kk];
+                            GRNS_UNROLL
+                            for (int t = 0; t < S; t++)
+                                cw_madd(u, t + kk, s2[(k * N * S + j * S + t) * 32 + ln], ct, wb, mask);
+                        }
+                    }
+                    cw_norm(dig, u, wb, mask);
+                    cw_shl(dig, (int)P.zC[i], wb, mask);
+                    if (CNEG)
+                    {
+                        int64_t borrow = 0;     // dig = K_i - dig (a borrow = setup bug, ignored)
+                        GRNS_UNROLL
+                        for (int t = 0; t < LENU; t++)
+                        {
+                            int64_t v = (int64_t)((t < KW) ? P.Kb[i * KW + t] : 0) - dig[t] - borrow;
+                            borrow = (v < 0);
+                            dig[t] = (uint32_t)((uint64_t)v & mask);
+                        }
+                    }
+                    GRNS_UNROLL
+                    for (int t = 0; t < LENU; t++)
+                        u[t] = dig[t];
+                    GRNS_UNROLL
+                    for (int t = 0; t < S; t++)
+                        cw_madd(u, t, alpha, P.negMC[i * S + t], wb, mask);
+                    cw_norm(dig, u, wb, mask);
+                    cw_fold<LENU, S>(dig, P.db[i], wb, mask);
+                    GRNS_UNROLL
+                    for (int t = 0; t < S; t++)
+                        op[k].z->w[sl][c * S + t] = dig[t];
+                }
+                op[k].z->w[sl][NW - 1] = ur2[sl][k];
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// point operations (mirror grns_edw_ops.h, one 32-curve block, round structure)
+// ---------------------------------------------------------------------------
+
+// Q (4 values X Y Z T) = 2 Q, in place.  Round 1 {X^2, Y^2, Z^2, (X+Y)^2},
+// channel-local add/sub, round 2 {E F, G H, F G, [E H]}.  Bounds as edw_dbl.
+template <class R>
+GRNS_HD void edw_dbl_c(const R &r, typename R::V *Q, int want_t)
+{
+    typedef typename R::V V;
+    V A, B, zz, Sq, u, C, H, Ev, G, F;
+    r.add(u, Q[EDW_X], Q[EDW_Y]);
+    {
+        CMulOp<V> o[4] = { { &A, &Q[EDW_X], &Q[EDW_X] }, { &B, &Q[EDW_Y], &Q[EDW_Y] },
+            { &zz, &Q[EDW_Z], &Q[EDW_Z] }, { &Sq, &u, &u } };
+        r.template mul<4>(o);
+    }
+    r.add(C, zz, zz);
+    r.add(H, A, B);
+    r.sub(Ev, H, Sq);
+    r.sub(G, A, B);
+    r.add(F, C, G);
+    if (want_t)
+    {
+        CMulOp<V> o[4] = { { &Q[EDW_X], &Ev, &F }, { &Q[EDW_Y], &G, &H }, { &Q[EDW_Z], &F, &G },
+            { &Q[EDW_T], &Ev, &H } };
+        r.template mul<4>(o);
+    }
+    else
+    {
+        CMulOp<V> o[3] = { { &Q[EDW_X], &Ev, &F }, { &Q[EDW_Y], &G, &H }, { &Q[EDW_Z], &F, &G } };
+        r.template mul<3>(o);
+    }
+}
+
+// Q += cq, in place.  cq[0] and cq[1] are the cached (Y-X, Y+X) in the order
+// they multiply (u, v): swapped by the caller for a negated entry (neg).
+// cq[2] = 2d T, cq[3] = 2 Z.  Bounds as edw_add_c.
+template <class R>
+GRNS_HD void edw_add_cq(const R &r, typename R::V *Q, const typename R::V *cq, int neg, int want_t)
+{
+    typedef typename R::V V;
+    V u, v, A, B, C, D, Ev, F, G, H;
+    r.sub(u, Q[EDW_Y], Q[EDW_X]);
+    r.add(v, Q[EDW_Y], Q[EDW_X]);
+    {
+        CMulOp<V> o[4] = { { &A, &u, &cq[0] }, { &B, &v, &cq[1] }, { &C, &Q[EDW_T], &cq[2] },
+            { &D, &Q[EDW_Z], &cq[3] } };
+        r.template mul<4>(o);
+    }
+    r.sub(Ev, B, A);
+    r.add(H, B, A);
+    if (neg)
+    {
+        r.add(F, D, C);
+        r.sub(G, D, C);
+    }
+    else
+    {
+        r.sub(F, D, C);
+        r.add(G, D, C);
+    }
+    if (want_t)
+    {
+        CMulOp<V> o[4] = { { &Q[EDW_X], &Ev, &F }, { &Q[EDW_Y], &G, &H }, { &Q[EDW_Z], &F, &G },
+            { &Q[EDW_T], &Ev, &H } };
+        r.template mul<4>(o);
+    }
+    else
+    {
+        CMulOp<V> o[3] = { { &Q[EDW_X], &Ev, &F }, { &Q[EDW_Y], &G, &H }, { &Q[EDW_Z], &F, &G } };
+        r.template mul<3>(o);
+    }
+}
+
+// dst = cached form of src (needs T): (Y-X, Y+X, 2d T, 2Z)
+template <class R>
+GRNS_HD void edw_cache_c(const R &r, typename R::V *dst, const typename R::V *src,
+    const typename R::V &d2)
+{
+    typedef typename R::V V;
+    r.sub(dst[EDW_YMX], src[EDW_Y], src[EDW_X]);
+    r.add(dst[EDW_YPX], src[EDW_Y], src[EDW_X]);
+    r.add(dst[EDW_Z2], src[EDW_Z], src[EDW_Z]);
+    CMulOp<V> o[1] = { { &dst[EDW_T2D], &src[EDW_T], &d2 } };
+    r.template mul<1>(o);
+}
+
+// Q = (0 : 1 : 1 : 0).  Zero is mul(sub(1,1) = 2kN, 1), as in edw_identity.
+template <class R>
+GRNS_HD void edw_identity_c(const R &r, typename R::V *Q, const typename R::V &one)
+{
+    typedef typename R::V V;
+    V t;
+    r.sub(t, one, one);
+    CMulOp<V> o[4] = { { &Q[EDW_X], &t, &one }, { &Q[EDW_T], &t, &one }, { &Q[EDW_Y], &one, &one },
+        { &Q[EDW_Z], &one, &one } };
+    r.template mul<4>(o);
+}
+
+// One block (32 curves) of state at blk.  Table of cached odd multiples at
+// EDW_TAB + 4j, then R = identity; also stores 2R (EDW_P2) and its cached
+// form (EDW_C2), so the state can be compared with the option-A runner
+// (the EDW_TMP values are not kept).
+template <class R>
+GRNS_HD void edw_table_c(const R &r, uint32_t *blk, int ntab)
+{
+    typedef typename R::V V;
+    V Q[4], P2[4], C2[4], cq[4], d2, one;
+    for (int j = 0; j < 4; j++)
+        cm_load(r, Q[j], blk, EDW_R + j);
+    cm_load(r, d2, blk, EDW_D2);
+    cm_load(r, one, blk, EDW_ONE);
+
+    edw_cache_c(r, cq, Q, d2);
+    for (int j = 0; j < 4; j++)
+        cm_store(r, cq[j], blk, EDW_TAB + j);
+    for (int j = 0; j < 4; j++)
+        P2[j] = Q[j];
+    edw_dbl_c(r, P2, 1);
+    edw_cache_c(r, C2, P2, d2);
+    for (int j = 0; j < 4; j++)
+    {
+        cm_store(r, P2[j], blk, EDW_P2 + j);
+        cm_store(r, C2[j], blk, EDW_C2 + j);
+    }
+    for (int i = 1; i < ntab; i++)
+    {
+        edw_add_cq(r, Q, C2, 0, 1);
+        edw_cache_c(r, cq, Q, d2);
+        for (int j = 0; j < 4; j++)
+            cm_store(r, cq[j], blk, EDW_TAB + 4 * i + j);
+    }
+    edw_identity_c(r, Q, one);
+    for (int j = 0; j < 4; j++)
+        cm_store(r, Q[j], blk, EDW_R + j);
+}
+
+// digit loop for i = hi down to lo (see edw_chain); R is loaded and stored once
+template <class R>
+GRNS_HD void edw_chain_c(const R &r, uint32_t *blk, const int16_t *dig, int hi, int lo, int top)
+{
+    typedef typename R::V V;
+    V Q[4], cq[4];
+    for (int j = 0; j < 4; j++)
+        cm_load(r, Q[j], blk, EDW_R + j);
+    for (int i = hi; i >= lo; i--)
+    {
+        const int v = dig[i];
+        if (i < top)
+            edw_dbl_c(r, Q, (v != 0) || (i == 0));
+        if (v != 0)
+        {
+            const int e = EDW_TAB + 4 * ((v < 0 ? -v : v) >> 1), neg = v < 0;
+            cm_load(r, cq[0], blk, e + (neg ? EDW_YPX : EDW_YMX));
+            cm_load(r, cq[1], blk, e + (neg ? EDW_YMX : EDW_YPX));
+            cm_load(r, cq[2], blk, e + EDW_T2D);
+            cm_load(r, cq[3], blk, e + EDW_Z2);
+            edw_add_cq(r, Q, cq, neg, i == 0);
+        }
+    }
+    for (int j = 0; j < 4; j++)
+        cm_store(r, Q[j], blk, EDW_R + j);
+}
+
+#endif

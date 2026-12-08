@@ -554,7 +554,12 @@ transfer to the consumer-NVIDIA target, so it stays deferred.
 make gpu SM=80 GMP_PREFIX=...        (or build_gpu.bat 80 <mpir_dir>)
 ./grns_gpu ecm [L] [B1]              L = timing lanes (default SMs*64), B1 default 3000
 ./grns_gpu all                       now includes ecm
+./grns_gpu -d 2 ecm                  -d N: run on CUDA device N (default 0)
 ```
+
+On a machine with several GPUs, `-d N` (or `CUDA_VISIBLE_DEVICES=N`) picks the
+device; with `CUDA_DEVICE_ORDER=PCI_BUS_ID` CUDA numbers devices as `nvidia-smi`
+does. The first output line shows the device chosen and its free memory.
 
 `ecm` first checks correctness (1024 lanes, B1 = 2000, 512-bit chunks, N = p q)
 for small 1024, Yao 1024 and Yao 2048: the first 8 lanes are compared word for
@@ -567,3 +572,231 @@ the value buffer would exceed 1.5 GB) for the same three configurations.
 if the default L looks too small): the correctness lines with PASSED/FAILED,
 and the curves/s and us/curve lines. Stage 1 here is option A (not tuned);
 compare with the CPU Edwards stage 1 per curve.
+
+### 11a. Phase 3 results (A100 80GB PCIe, cc 8.0, 108 SMs, 1.41 GHz)
+
+Correctness **PASSED, 0 failures** for small 1024, Yao 1024 (n=7) and Yao 2048
+(n=6): the first 8 lanes bit-identical to the host runner (table included), the
+oracle mod N agreeing where it has a verdict (2 ok / 2 no verdict per config),
+and the factor test agreeing on every lane (648-724 lanes), with 361-422 of
+1024 lanes finding the planted 25-bit p.
+
+Timing, option A (one curve per thread, untuned), 6912 lanes, B1 = 3000, one
+65536-bit chunk, window w <= 7:
+
+| config         | curves/s | us/curve | wall  | chain launches |
+|----------------|---------:|---------:|------:|---------------:|
+| small 1024     |   1828.9 |    546.8 | 3.78s |             42 |
+| Yao 1024 (n=7) |    674.0 |   1483.7 | 10.26s|            107 |
+| Yao 2048 (n=6) |    317.8 |   3146.8 | 21.75s|            224 |
+
+Reading these:
+
+* This is a floor, not the target. Option A is overhead-bound (Phase 2:
+  2.5-14% of MAC peak); option C (warp = 32 curves, register-resident) is where
+  throughput comes from.
+* Small beats Yao ~2.7x at 1024 bits, as in Phase 2: at this size the
+  single-word regime moves fewer words per mulmod, and Yao's multi-word
+  per-mulmod overhead dominates with only one curve per thread.
+* The Yao runs are launch-bound (107 / 224 `edw_chain` slices, each held near
+  the ~100 ms target). For a single ~4300-bit chunk that is expected overhead;
+  the option-C kernel runs the whole chain in one launch and removes it.
+* Ballpark CPU comparison: yafu AVX-ECM does a 1024-bit curve at order 1 ms per
+  curve per core at B1=3000, so small-1024 at 547 us across 6912 concurrent
+  curves is already competitive with one core; option C should pull ahead.
+
+The Yao kernels reserve 12.5 KB/thread of stack (vs 2 KB small), because the
+Yao mulmod is inlined into both dbl and add. That caps occupancy and is a
+Phase 4 target (`__noinline__`, or the register-resident rewrite).
+
+## 12. Phase 4: option C (warp = 32 curves, register-resident) -- implemented, awaiting a GPU run
+
+Goal: raise throughput from option A's overhead-bound floor toward the MAC
+peak measured in Phase 0 (W32 PTX ~30 MAC/clk/SM). Plan below; subsections are
+filled in as the work lands.
+
+### 12.1 Mapping (recap of §3C, made concrete)
+
+* A **block** handles 32 curves and has `t` warps. **Lane l (0..31) of every
+  warp is curve l.** Warp g owns channel group g.
+* **Small regime:** K = nB = nC channels per base. Warp g owns channels
+  `[g*K/t, (g+1)*K/t)` of both B and C. Pick t | K.
+* **Yao regime:** t = n warps; warp g owns Yao channel g of both B and C
+  (s words each). This balances the B and C halves, as the CPU batch kernel's
+  channel split does.
+* **Per-thread register state** (words of one value): small `(2K+1)/t`
+  rounded up; Yao `2s + 1`. The running Edwards point (X Y Z T), plus the
+  scratch a round needs, stays in registers across the whole launch. Only
+  table reads (on additions) and the final state write touch global memory.
+
+### 12.2 One mulmod under option C
+
+Each thread holds its group's slice of `x` and `y` (channel-local words).
+
+1. **Channel products + first reduction** are entirely channel-local: thread
+   computes `|x*y|` reduced in each of its own channels (the `grns_*_mulred`
+   /`grns_y_chmul` path), giving its slice of the B-residues and the scaled
+   C-residues. No communication.
+2. **xi gather.** Each thread writes its `K/t` (small) or `s` (Yao) B-residue
+   words of all 32 curves to shared memory: layout `xi[word][lane]`, so the
+   read is conflict-free with lane = curve. One `__syncthreads`.
+3. **First (inexact) extension** to base C via the folded `BtoCN` matrix: each
+   thread, for each of its C channels, does a K-term (small) / n-term (Yao) MAC
+   over the gathered xi, every matrix entry **warp-uniform** (constant bank or
+   uniform LDS). It also forms `ur` and the `alpha'` correction locally from
+   the same gathered vector -- no extra barrier.
+4. **Second (exact) extension** back to base B through r = 2^wb: symmetric,
+   gather the C-slice, one `__syncthreads`, uniform-matrix MAC.
+
+Cost: **2 barriers per mulmod**, LDS/MAC = `t/K` (small) or `1/n`-ish (Yao),
+all matrix operands uniform. Shared memory for the gather at 2048 bits is
+`K x 32 x 4 B` per base ~ 8.4 KB; double-buffering B and C ~ 17 KB.
+
+### 12.3 Rounds (batch independent mulmods to amortize barriers)
+
+The point formulas have independent mulmods that share a barrier if issued
+together (the gather for all of them is one `__syncthreads`):
+
+* **dbl:** round 1 `{X^2, Y^2, Z^2, (X+Y)^2}`; channel-local add/sub to form
+  E F G H; round 2 `{E*F, G*H, F*G, [E*H]}`.
+* **add:** round 1 `{A, B, C, D}`; channel-local; round 2 `{E*F, G*H, F*G,
+  [E*H]}`.
+
+So **4 barriers per point op** (2 rounds x 2 extensions). At 32 curves,
+batching 4 mulmods also lifts ILP (4 x K/t independent accumulators) to hide
+latency at the low occupancy option C runs at (~16 warps/SM).
+
+A round is a small fixed-size batch: the gather buffer becomes
+`xi[which][word][lane]`, `which` in 0..3.
+
+### 12.4 Files and interfaces
+
+* **`grns_edw_ops_c.h`** (new): the round-structured point ops as
+  `__device__` templates on a `WarpCtx` describing (t, g, this thread's channel
+  slice, the shared gather buffer, the engine `P`). `edw_dbl_c`, `edw_add_c`,
+  `edw_cache_c`; a `grns_round_mul<E>` doing steps 1-4 of 12.2 for a batch of
+  up to 4 products. Host-compilable too (t = 1, 32 "lanes" sequential) so the
+  WSL test can run it as a reference.
+* **`grns_gpu.cu`**: kernels `k_edwc_table` / `k_edwc_chain` (block = 32
+  curves, `t` warps), and an `ecmc` mode / `-c` flag reusing `EdwJob` for setup
+  and the oracle/factor checks. `EdwJob` already owns the lane buffer and
+  chunk loop; option C needs a different in/out state layout (channel-major per
+  block) -- add `EdwJob::pack_c` / `unpack_c` next to the existing lane
+  packing, leaving option A untouched.
+* The host oracle, curve setup, wNAF, chunks and save lines are unchanged.
+
+### 12.5 Correctness strategy
+
+Same ladder as Phase 3: the option-C result must be **bit-identical** to the
+option-A host runner for the first 8 curves (whole point, table included),
+then oracle mod N and the planted-factor test on the full batch. Because the
+RNS value of a residue is a function of the exact sums only (the exactness
+rule, grns_core.h), regrouping the MACs across warps stays bit-exact -- the
+same property Phase 2 relied on.
+
+### 12.6 Risks / open tuning
+
+* **Register pressure** is the binding constraint (§3C). Yao n=8 s=9 is ~19
+  words/value, tight at ~150 regs with 10-12 live values; fallback is parking
+  T or the cached table operand in shared memory.
+* **t | K** for the small regime; K = nB varies with size, so t is chosen per
+  config (and the kernel templated or switched on t).
+* **Barrier count vs round width**: 4 barriers/point op assumes the 4-wide
+  gather fits shared memory at the target size; if not, fall back to 2-wide
+  rounds (8 barriers) -- still far below option A's per-mulmod launch overhead.
+* Measure against option A (§11a) and the Phase 0 MAC peak; the win must show
+  at Yao 2048, where option A is worst (3147 us/curve).
+
+### 12.7 What landed (2026-12-07)
+
+Files (option A and the `test`/`bench`/`micro`/`ecm` modes untouched):
+
+* `grns_edw_ops_c.h`: `Cx<T>` thread context, `CV` (a value's per-thread slice),
+  the regimes `CSmall<K,T>` and `CYao<N,S,GC,CB,CC,KW,CNEG,ZW>` (each with
+  `add`/`sub` channel-local and `mul<CNT>` = one round of up to 4 products, 2
+  barriers), and `edw_dbl_c`, `edw_add_cq`, `edw_cache_c`, `edw_identity_c`,
+  `edw_table_c`, `edw_chain_c`. Same operations/bounds/T-skipping as
+  `grns_edw_ops.h`; dbl/add are 2 rounds (4 barriers), the cached-table
+  operand is loaded from global memory per add (swapped to YPX/YMX order for a
+  negated digit, so no register array is ever selected by a runtime pointer).
+* Partition: small: warp g owns channels `[g*K/T, (g+1)*K/T)` of both bases;
+  Yao: GC channels per warp (GC = 1, T = n is the design point). r is kept
+  redundantly by every warp (one word), so alpha' needs no extra barrier.
+  Shared memory is two gather buffers (xi, then the new C words) of
+  `MAXR(4) * K * 32` words each, i.e. dynamic smem: small 1024 33.8 KB, Yao
+  1024 35.8 KB, Yao 2048 67.6 KB (opt-in above 48 KB, done with
+  `cudaFuncSetAttribute`). Two buffers and two barriers per round are enough
+  for hazard freedom (reads of buffer 1 end before barrier 2; writes of
+  buffer 2 start after barrier 1 of the next round).
+* Yao constants are compile-time (N, S, CB, CC, KW, CNEG, shift-word ZW);
+  `match()` checks them against the runtime setup (wb = 32, shifts < 32 bits).
+  Small needs only K and T. Instantiated for small K=33 (T=3, 11), Yao n=7 s=5
+  and n=6 s=11 (T = n); add others to `ecmc_cfg()` / `grns_edwc_test.cpp`.
+* Host path: off the device a "thread" is a slot `g*32 + lane`; the host walks
+  all T*32 slots of a block in every phase and the barrier is a no-op, so the
+  host test exercises the real t-warp partition, not only t = 1.
+* `EdwJob::pack_c / unpack_c / cmap / nwt` (`grns_edw_drv.h`): block-major
+  layout `c[(((b*nval + idx)*T + g)*NW + w)*32 + lane]`, coalesced per warp.
+  `EdwJob::c_kept(idx)`: option C stores R, 2R, cached 2R, D2, ONE and the
+  table, not the EDW_TMP temporaries, so those are excluded from comparisons.
+* `grns_gpu.cu`: `k_edwc_table<R>` / `k_edwc_chain<R>` (grid = L/32 blocks,
+  `32*T` threads, the whole point R in registers for a launch, the chain still
+  split over digit ranges of ~200 ms), `GpuCRunner<R>`, mode `ecmc`
+  (also part of `all`), and `-Xptxas`-independent kernel info printed at run time.
+
+**Host test (WSL, no GPU): `make grns_edwc_test GMP_PREFIX=../../../gmp-install/wsl/6.2.1 && ./grns_edwc_test`**
+PASSED: the full state (R, 2R, cached 2R, table, every lane, several chunks incl.
+negated digits) is bit-identical to the option-A `HostRunner` for small 512
+(K=17, T=1 and 17), small 1024 (K=33, T=3 and 11), Yao 1024 (n=7 s=5 shifted,
+T=1 and 7), Yao 2048 (n=6 s=11, T=1 and 6); the factor test agrees on every
+lane and p is found.
+
+**nvcc compile check (sm_80, no GPU), `-Xptxas -v`, per kernel:**
+
+| kernel (chain / table)        | threads | regs      | stack (chain / table) | spill st/ld (chain)  |
+|-------------------------------|--------:|-----------|-----------------------|----------------------|
+| small 1024 K=33 **T=11**      | 352     | 121 / 168 | 0 / 0 B               | 0 / 0                |
+| small 1024 K=33 T=3           | 96      | 255 / 255 | 232 / 1152 B          | 1008 / 1488 B        |
+| Yao 1024 n=7 s=5 **T=7**      | 224     | 255 / 255 | 8 / 80 B              | 8 / 8 B              |
+| Yao 2048 n=6 s=11 **T=6**     | 192     | 255 / 255 | 64 / 880 B            | 156 / 144 B          |
+
+Findings:
+
+* Registers did what §3C predicted: stack falls from option A's 12.5 KB to 8-64
+  B for the Yao chain kernels (the table kernels, which run once per chunk, spill
+  more: 80-880 B). Small T=11 (7 words/value) fits in 121 regs with no spill and
+  should be the small-1024 pick; small T=3 (23 words/value) is already at the
+  255 cap. The Yao kernels sit at the 255-register cap (1 block/SM at 192-224
+  threads; with the 67.6 KB smem the Yao-2048 block is also smem-limited to 2).
+  Nothing was parked in shared memory (§12.6 fallback not needed at this point).
+* **Code size is the new risk**: everything is fully unrolled so the register
+  arrays are indexable at compile time. SASS (cuobjdump) is about 150k
+  instructions (~2.4 MB) for the Yao 2048 chain kernel, ~55k (0.9 MB) for Yao
+  1024, ~44k for small T=3 and ~12k for small T=11. Yao 2048 far exceeds the
+  instruction cache, so instruction fetch from L2 may bind before MAC throughput.
+  If `ecmc` shows that, the first remedy is to make the round body a non-inlined
+  function over shared-memory-resident operands, or to roll the `i` (xi) loop of
+  the extensions (runtime-trip-count loops with a fixed accumulator set).
+* The channel-product / extension MACs are still the reference's 64-bit column
+  accumulation (`cw_madd`: two 64-bit adds per MAC) and the per-channel
+  constants (F1, G1, G2, Bt, Ct, the extension matrices) are read from global
+  memory with warp-uniform addresses; a PTX `mad.lo.cc/madc.hi.cc` column
+  chain and moving those tables to shared memory (loaded once per launch) are
+  the obvious next speedups, not done here.
+
+**GPU run (next):**
+
+```
+make gpu SM=80 GMP_PREFIX=...           (or build_gpu.bat 80 <mpir_dir>)
+./grns_gpu ecmc [L] [B1]                L default SMs*64 (rounded up to 32), B1 default 3000
+./grns_gpu all                          includes ecmc
+```
+
+`ecmc` prints, per configuration and per instantiation (T): the correctness
+lines (first 8 lanes word for word vs the option-A host runner on the values
+option C keeps, oracle mod N, factor test; `ecmc correctness: PASSED`), then
+timing lines `... T=<t> <L> lanes B1=3000 w<=7: <curves/s> curves/s <us> us/curve`
+followed by a line with regs / stack / smem / blocks-per-SM for that kernel.
+Compare the `us/curve` with §11a (option A, same L, B1, chunk and window): small
+1024 546.8, Yao 1024 1483.7, Yao 2048 3146.8 us/curve; the header line of the
+timing section repeats these. Send back the whole output.

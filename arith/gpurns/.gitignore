@@ -1,5 +1,6 @@
 grns_test
 grns_edw_test
+grns_edwc_test
 grns_gpu
 grns_gpu.exe
 grns_gpu_out.txt

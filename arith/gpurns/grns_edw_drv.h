@@ -119,6 +119,62 @@ struct EdwJob
         }
     }
 
+    // ---- option C state (grns_edw_ops_c.h): T warps per block of 32 curves ----
+    // word w of group g's slice of value idx of lane l of block b is at
+    //   c[(((b * nval + idx) * T + g) * nwt(T) + w) * 32 + l]
+    // L must be a multiple of 32.  Option A's layout (buf) is not touched.
+    int nwt(int T) const
+    {
+        return S->yao ? 2 * (S->yfx->n / T) * S->yfx->s + 1 : 2 * (S->sfx->nB / T) + 1;
+    }
+    // word idx of the option-A layout that slice word w of group g holds
+    int cmap(int T, int g, int w) const
+    {
+        if (w == nwt(T) - 1)
+            return nw - 1;                                  // r
+        if (S->yao)
+        {
+            int n = S->yfx->n, s = S->yfx->s, gc = n / T, half = gc * s;
+            int base = w >= half, ww = w - base * half, c = ww / s, t = ww % s;
+            return (base * n + g * gc + c) * s + t;
+        }
+        int nB = S->sfx->nB, cpt = nB / T;
+        return (w < cpt) ? g * cpt + w : nB + g * cpt + (w - cpt);
+    }
+    size_t words_c(int T) const { return (size_t)(L / 32) * nval * T * nwt(T) * 32; }
+    void pack_c(std::vector<uint32_t> &c, const uint32_t *a, int T) const
+    {
+        int nt = nwt(T);
+        c.assign(words_c(T), 0);
+        for (int b = 0; b < L / 32; b++)
+            for (int idx = 0; idx < nval; idx++)
+                for (int g = 0; g < T; g++)
+                    for (int w = 0; w < nt; w++)
+                    {
+                        const uint32_t *src = a + ((size_t)idx * nw + cmap(T, g, w)) * L + b * 32;
+                        uint32_t *dst = c.data() + ((((size_t)b * nval + idx) * T + g) * nt + w) * 32;
+                        for (int l = 0; l < 32; l++)
+                            dst[l] = src[l];
+                    }
+    }
+    void unpack_c(uint32_t *a, const uint32_t *c, int T) const
+    {
+        int nt = nwt(T);
+        for (int b = 0; b < L / 32; b++)
+            for (int idx = 0; idx < nval; idx++)
+                for (int g = 0; g < T; g++)
+                    for (int w = 0; w < nt; w++)
+                    {
+                        uint32_t *dst = a + ((size_t)idx * nw + cmap(T, g, w)) * L + b * 32;
+                        const uint32_t *src = c + ((((size_t)b * nval + idx) * T + g) * nt + w) * 32;
+                        for (int l = 0; l < 32; l++)
+                            dst[l] = src[l];
+                    }
+    }
+    // values the option-C kernels keep, for comparing with option A (the
+    // EDW_TMP temporaries are not stored): R, P2, C2, D2, ONE and the table
+    static bool c_kept(int idx) { return idx < EDW_TMP || idx >= EDW_D2; }
+
     void get_val(mpz_t a, const uint32_t *b, int idx, int l)
     {
         std::vector<uint32_t> w(nw);
