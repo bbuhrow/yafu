@@ -848,3 +848,51 @@ Reading them:
 the constant tables in shared memory (§12.7); HIP; and the 2-wide-round
 fallback for Turing's 64 KB shared cap (Yao 2048 needs 67.6 KB, so sm_75 would
 need it). The option-C win is established; these are further tuning.
+
+## 13. Driver: factor a given N, hand off to an FFT stage 2
+
+`grns_gpu run <N>` runs option-C stage 1 on real curves against a supplied
+modulus and writes a GMP-ECM resume line per surviving curve, so stage 2 can
+continue on the CPU. Host-validated; awaiting a GPU run.
+
+```
+grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev]
+```
+
+* `N`: an odd modulus, decimal or `0x...` hex, up to 2048 bits (the size picks
+  the config: <= 1024 -> Yao n=7, <= 2048 -> Yao n=6; larger needs a new
+  instantiation in `do_run`). If `N` shares a factor with the RNS moduli it is
+  rejected (remove small factors first).
+* `-b1` B1 (default 1e6), `-c` curve count (rounded up to a multiple of 32,
+  default 32), `-m0` first GKL family index (default 2), `-o` output file
+  (default `gpu_save_b1.txt`), `-q` quiet, `-d` CUDA device.
+* Each curve: after stage 1 the point is brought back to integers (CRT) and
+  `gcd(X, N)` is taken. A lane with `1 < g < N` prints the stage-1 factor and
+  its sigma; the rest get a resume line.
+
+**Save line** (identical to avxecm's own Edwards `save_b1`, which the code at
+`factor/avx-ecm/avxecm.c:2394` documents as GMP-ECM resume format):
+
+```
+METHOD=ECM; A=0x<4*a24 - 2 mod N>; B1=<b1>; N=0x<N>; X=0x<Z+Y>; Z=0x<Z-Y>; PROGRAM=grns_gpu;
+```
+
+`A` is the Montgomery image of the Edwards curve, `(X : Z)` its image point
+`(Z+Y : Z-Y)`. GMP-ECM reads this with `A=` + `X=` and runs its (FFT) stage 2.
+
+**Stage-2 handoff.** The resume file is consumed by `gmp-ecm -resume <file> B1 B2`
+today (its stage 2 is FFT/NTT). avxecm's own FFT stage 2 (`avxecm_s2fft_run`,
+section 12 note) runs in-memory and has no file-resume reader; feeding the GPU
+results into *avxecm's* stage 2 specifically would need a small loader that
+reads `(A, X, Z)` into avxecm's vector backend and calls `avxecm_s2fft_run`.
+Deferred by choice; the save format already serves both.
+
+**Host validation** (no GPU): the driver's post-stage-1 path (CRT-out, gcd
+factor report, resume-line emission) was exercised with the host runner on
+N = p*q (25-bit p): factors found on the expected lanes, survivors written as
+well-formed resume lines. The GPU `run` path wraps exactly this around the
+option-C kernels.
+
+**To do on the GPU box:** `grns_gpu run <N> -b1 <B1> -c <curves>`, then
+`gmp-ecm -resume gpu_save_b1.txt <B1> <B2>` for stage 2; confirm the round-trip
+finds a known factor. Then: throughput optimization (section 12.7 levers).

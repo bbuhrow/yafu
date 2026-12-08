@@ -14,6 +14,12 @@
  *   grns_gpu ecm [lanes] [B1]       Edwards ECM stage 1 (Phase 3): correctness
  *                                   (GPU vs host runner vs affine oracle vs
  *                                   a planted factor), then curves/s timing
+ *   grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q]
+ *                                   factor a given N: option-C stage 1 on
+ *                                   `curves` Edwards curves, report any
+ *                                   stage-1 factor, write a GMP-ECM resume
+ *                                   line per surviving curve (default
+ *                                   gpu_save_b1.txt) for an FFT stage 2
  *   grns_gpu ecmc [lanes] [B1]      the same stage 1 with the warp = 32 curves
  *                                   register-resident kernels (Phase 4, "option
  *                                   C", grns_edw_ops_c.h): correctness against
@@ -1175,6 +1181,133 @@ static int do_ecmc(int L, int tL, uint64_t b1)
 }
 
 // ---------------------------------------------------------------------------
+// run: Edwards ECM stage 1 (option C) on a given modulus N, reporting any
+// stage-1 factor and writing a GMP-ECM resume line per surviving curve for an
+// FFT stage 2 (GMP-ECM -resume, or avxecm's Edwards save format -- identical).
+// ---------------------------------------------------------------------------
+
+struct DrvOpts
+{
+    uint64_t b1, m0;        // B1, first curve parameter (GKL family index)
+    int ncurves;
+    const char *out;        // resume-line file (NULL: none)
+    int verbose;
+};
+
+// one option-C instantiation; *ran set if R matches the setup.  Runs the
+// curves, reports stage-1 factors, saves the rest.  Returns the factor count.
+template <class R>
+static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
+{
+    typedef typename R::Par Par;
+    const Par &hp = hpar_of(S, (const Par *)0);
+    if (!R::match(hp))
+        return 0;
+    *ran = 1;
+
+    int L = (o.ncurves + 31) / 32 * 32, wmax = 7;
+    while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * (size_t)L * 4 > (size_t)1500 << 20)
+        wmax--;
+
+    DevTabs t;
+    Par dp = dpar_of(S, t, (const Par *)0);
+    EdwJob job;
+    job.init(S, L, wmax, o.b1, 65536, o.m0);
+    std::vector<uint32_t> buf;
+    {
+        GpuCRunner<R> gr(dp, job);
+        job.run(gr);
+        gr.download(buf);
+        if (o.verbose >= 0)
+            printf("  %s T=%d: %d curves B1=%llu, %d chunks, %d launches, %.2f s (%.1f us/curve)\n",
+                S.name, (int)R::T, L, (unsigned long long)o.b1, job.nchunks, gr.launches,
+                gr.ms_total * 1e-3, 1000.0 * gr.ms_total / L);
+    }
+
+    FILE *f = o.out ? fopen(o.out, "w") : NULL;
+    if (o.out && !f)
+        printf("  warning: cannot open %s for writing\n", o.out);
+
+    int nfac = 0, nsaved = 0;
+    mpz_t g;
+    mpz_init(g);
+    for (int l = 0; l < L; l++)
+    {
+        job.lane_factor(g, buf.data(), l);
+        if (mpz_cmp_ui(g, 1) > 0 && mpz_cmp(g, job.N) < 0)
+        {
+            nfac++;
+            if (o.verbose >= 0)
+                gmp_printf("  stage-1 factor %Zd  (curve sigma=%llu)\n", g,
+                    (unsigned long long)job.m[l]);
+        }
+        else if (f)
+        {
+            job.save_line(f, buf.data(), l);
+            nsaved++;
+        }
+    }
+    mpz_clear(g);
+    if (f)
+        fclose(f);
+    *saved += nsaved;
+    if (o.verbose >= 0)
+        printf("  %d stage-1 factor(s), %d curve(s) saved%s%s\n", nfac, nsaved,
+            o.out ? " to " : "", o.out ? o.out : "");
+    job.done();
+    return nfac;
+}
+
+// pick the option-C config from the size of N and dispatch
+static int do_run(const char *nstr, DrvOpts &o)
+{
+    mpz_t N;
+    mpz_init(N);
+    if (mpz_set_str(N, nstr, 0) != 0 || mpz_cmp_ui(N, 3) < 0 || mpz_even_p(N))
+    {
+        printf("run: N must be an odd integer > 2 (got '%s')\n", nstr);
+        mpz_clear(N);
+        return 2;
+    }
+    int bits = (int)mpz_sizeinbase(N, 2);
+    Cfg c;
+    c.wb = 32; c.yao = 1;
+    if (bits <= 1024) { c.bits = 1024; c.n = 7; }
+    else if (bits <= 2048) { c.bits = 2048; c.n = 6; }
+    else
+    {
+        printf("run: N is %d bits; option-C kernels are built for <= 2048 bits "
+            "(add an instantiation to do_run / ecmc_cfg)\n", bits);
+        mpz_clear(N);
+        return 2;
+    }
+
+    Setup S;
+    if (!S.init_n(c, N))
+    {
+        printf("run: N shares a factor with the RNS moduli (it has a small prime "
+            "factor); remove small factors first\n");
+        mpz_clear(N);
+        return 2;
+    }
+    if (o.verbose >= 0)
+        gmp_printf("run: N = %Zd\n     %d bits, %s, %d curve(s) from sigma %llu\n", N, bits, S.name,
+            (o.ncurves + 31) / 32 * 32, (unsigned long long)o.m0);
+
+    int ran = 0, saved = 0, nfac = 0;
+    nfac += drv_one<CYao<7, 5, 1, 1, 1, 7, 0, 1> >(S, o, &ran, &saved);
+    nfac += drv_one<CYao<6, 11, 1, 1, 1, 12, 1, 0> >(S, o, &ran, &saved);
+    if (!ran)
+        printf("run: no option-C instantiation matched the %d-bit setup\n", bits);
+    else if (o.verbose >= 0 && nfac == 0)
+        printf("run: no stage-1 factor; %d curve(s) ready for stage 2\n", saved);
+
+    S.done();
+    mpz_clear(N);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 
 int main(int argc, char **argv)
 {
@@ -1245,6 +1378,28 @@ int main(int argc, char **argv)
         int tL = (one && argc > 2) ? atoi(argv[2]) : g_sms * 64;
         uint64_t b1 = (one && argc > 3) ? (uint64_t)atoll(argv[3]) : 3000;
         bad += do_ecmc(1024, tL, b1);
+    }
+    if (!strcmp(mode, "run"))
+    {
+        DrvOpts o;
+        const char *nstr = NULL;
+        o.b1 = 1000000; o.m0 = 2; o.ncurves = 32; o.out = "gpu_save_b1.txt"; o.verbose = 0;
+        for (int i = 2; i < argc; i++)
+        {
+            if (!strcmp(argv[i], "-b1") && i + 1 < argc) o.b1 = (uint64_t)atoll(argv[++i]);
+            else if (!strcmp(argv[i], "-c") && i + 1 < argc) o.ncurves = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "-o") && i + 1 < argc) o.out = argv[++i];
+            else if (!strcmp(argv[i], "-m0") && i + 1 < argc) o.m0 = (uint64_t)atoll(argv[++i]);
+            else if (!strcmp(argv[i], "-q")) o.verbose = -1;
+            else if (argv[i][0] != '-') nstr = argv[i];
+        }
+        if (nstr == NULL)
+        {
+            printf("usage: grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev]\n"
+                "  N <= 2048-bit odd modulus; writes a GMP-ECM resume line per surviving curve\n");
+            return 2;
+        }
+        bad += do_run(nstr, o);
     }
     return bad != 0;
 }
