@@ -714,6 +714,15 @@ __global__ void k_edw_chain(E e, uint32_t *buf, const int16_t *dig, int L, int n
 
 // runner for EdwJob::run: the chain is split into launches over digit
 // ranges, the range length adapted from event timings to about target_ms
+// GRNS_TARGET_MS=<ms> overrides the per-launch time target; >= 1e6 means one launch for the
+// whole chain (compute GPUs without a display watchdog; a display GPU will hit the TDR).
+static double launch_target_ms(double dflt)
+{
+    const char *e = getenv("GRNS_TARGET_MS");
+    return (e && atof(e) > 0) ? atof(e) : dflt;
+}
+#define GRNS_ONE_LAUNCH(t) ((t) >= 1e6)
+
 template <class E>
 struct GpuRunner
 {
@@ -725,11 +734,11 @@ struct GpuRunner
     double ms_total, target_ms;
     cudaEvent_t t0, t1;
 
-    GpuRunner(const E &e, EdwJob &j) : de(e), job(j), step(8), launches(0), ms_total(0), target_ms(100)
+    GpuRunner(const E &e, EdwJob &j) : de(e), job(j), step(8), launches(0), ms_total(0), target_ms(launch_target_ms(100))
     {
         dbuf = dalloc(job.words());
         CK(cudaMemcpy(dbuf, job.buf.data(), job.words() * 4, cudaMemcpyHostToDevice));
-        CK(cudaMalloc(&ddig, ((size_t)job.chunkbits + 4096) * sizeof(int16_t)));
+        CK(cudaMalloc(&ddig, job.digcap() * sizeof(int16_t)));
         CK(cudaEventCreate(&t0)); CK(cudaEventCreate(&t1));
     }
     ~GpuRunner()
@@ -757,6 +766,8 @@ struct GpuRunner
     void chain(const int16_t *dig, int top)
     {
         CK(cudaMemcpy(ddig, dig, (size_t)(top + 1) * sizeof(int16_t), cudaMemcpyHostToDevice));
+        if (GRNS_ONE_LAUNCH(target_ms))
+            step = top + 1;
         for (int hi = top; hi >= 0;)
         {
             int lo = hi - step + 1;
@@ -767,7 +778,7 @@ struct GpuRunner
             // aim at target_ms per launch; grow at most 2x at a time
             double per = ms / (hi - lo + 1);
             int ns = per > 0 ? (int)(target_ms / per) : step * 2;
-            if (ns > 2 * step) ns = 2 * step;
+            if (ns > 2 * step && !GRNS_ONE_LAUNCH(target_ms)) ns = 2 * step;
             step = ns < 1 ? 1 : ns;
             hi = lo - 1;
         }
@@ -945,13 +956,13 @@ struct GpuCRunner
     cudaEvent_t t0, t1;
 
     GpuCRunner(const typename R::Par &p, EdwJob &j) : par(p), job(j), step(16), launches(0),
-        ms_total(0), target_ms(200)
+        ms_total(0), target_ms(launch_target_ms(200))
     {
         std::vector<uint32_t> c;
         job.pack_c(c, job.buf.data(), R::T);
         dbuf = dalloc(c.size());
         CK(cudaMemcpy(dbuf, c.data(), c.size() * 4, cudaMemcpyHostToDevice));
-        CK(cudaMalloc(&ddig, ((size_t)job.chunkbits + 4096) * sizeof(int16_t)));
+        CK(cudaMalloc(&ddig, job.digcap() * sizeof(int16_t)));
         CK(cudaEventCreate(&t0)); CK(cudaEventCreate(&t1));
         smem = R::shwords() * 4;
         CK(cudaFuncSetAttribute(k_edwc_table<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
@@ -982,6 +993,8 @@ struct GpuCRunner
     void chain(const int16_t *dig, int top)
     {
         CK(cudaMemcpy(ddig, dig, (size_t)(top + 1) * sizeof(int16_t), cudaMemcpyHostToDevice));
+        if (GRNS_ONE_LAUNCH(target_ms))
+            step = top + 1;
         for (int hi = top; hi >= 0;)
         {
             int lo = hi - step + 1;
@@ -991,7 +1004,7 @@ struct GpuCRunner
             float ms = done_ms();
             double per = ms / (hi - lo + 1);
             int ns = per > 0 ? (int)(target_ms / per) : step * 2;
-            if (ns > 2 * step) ns = 2 * step;
+            if (ns > 2 * step && !GRNS_ONE_LAUNCH(target_ms)) ns = 2 * step;
             step = ns < 1 ? 1 : ns;
             hi = lo - 1;
         }

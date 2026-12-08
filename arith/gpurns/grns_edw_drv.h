@@ -19,6 +19,7 @@
 
 #include <vector>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <gmp.h>
 #include "grns_eng.h"
@@ -29,6 +30,7 @@ struct EdwJob
 {
     Setup *S;
     int L, nw, wmax, nval, chunkbits, nchunks;
+    bool once;                      // one window table and one wNAF stream for all of K (default)
     uint64_t b1, m0;
     mpz_t N, K;
     mpz_t *chunks;
@@ -36,6 +38,8 @@ struct EdwJob
     std::vector<uint64_t> m;        // curve parameter of each lane
     std::vector<char> fset;         // lane was set up from a factor
 
+    // digits the runner must hold for one chain() call
+    size_t digcap() const { return (once ? mpz_sizeinbase(K, 2) : (size_t)chunkbits) + 4096; }
     size_t words() const { return (size_t)nval * nw * L; }
     EdwView view(uint32_t *b, int l) const
     {
@@ -58,6 +62,7 @@ struct EdwJob
     void init(Setup &S_, int L_, int wmax_, uint64_t b1_, int chunkbits_, uint64_t m0_)
     {
         S = &S_;
+        once = getenv("GRNS_EDW_CHUNKED") == NULL;     // set it to test the per-chunk schedule
         L = L_; wmax = wmax_; b1 = b1_; chunkbits = chunkbits_; m0 = m0_;
         nw = S->nw;
         nval = EDW_NVAL(1 << (wmax - 2));
@@ -104,11 +109,23 @@ struct EdwJob
         mpz_clear(K);
     }
 
-    // stage 1: every chunk, a signed-window multiplication of R
+    // stage 1.  once (default): the window table of R0 is built a single time and
+    // R = [K] R0 is one wNAF stream (the runners split the chain into launches
+    // themselves).  !once: per chunk, a table of the running R and the chunk's
+    // multiplication (the older schedule; chunk sizes bound the digit buffers).
     template <class R>
     void run(R &r)
     {
         std::vector<int16_t> dig;
+        if (once)
+        {
+            int w = grns_edw_choose_w(K, wmax);
+            dig.assign((size_t)mpz_sizeinbase(K, 2) + 2, 0);
+            int top = grns_edw_wnaf(dig.data(), (int)dig.size(), K, w);
+            r.table(1 << (w - 2));
+            r.chain(dig.data(), top);
+            return;
+        }
         for (int c = 0; c < nchunks; c++)
         {
             int w = grns_edw_choose_w(chunks[c], wmax);
