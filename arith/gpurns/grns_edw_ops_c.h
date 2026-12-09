@@ -52,6 +52,42 @@
 #define GRNS_MAXR 4             // products per round (gather buffer width)
 
 // ---------------------------------------------------------------------------
+// optional phase timers (build with -DGRNS_PROF=1; device code only, no code
+// otherwise).  Lane 0 of each warp adds clock64() deltas for the phases of
+// every mul() round into per-warp shared slots; k_edwc_chain zeroes them on
+// entry and flushes them to g_grns_prof (grns_gpu.cu) on exit.  Slots are
+// summed over all warps of all blocks, so each is in warp-cycles.
+//   P1/P2/P3  the three compute phases of a round
+//   S1/S2     the two __syncthreads (wait + barrier latency)
+//   TOTAL     whole chain kernel per warp; TOTAL - sum(P, S) = everything
+//             outside mul(): add/sub, table loads, digit loop, state I/O
+//   ROUNDS / PRODS  counts of mul() calls and of products in them
+// ---------------------------------------------------------------------------
+enum { GP_P1, GP_S1, GP_P2, GP_S2, GP_P3, GP_TOTAL, GP_ROUNDS, GP_PRODS, GP_NSLOT };
+
+#if defined(GRNS_PROF) && GRNS_PROF && defined(__CUDA_ARCH__)
+#define GRNS_PROF_ON 1
+#define GRNS_PROF_MAXW 32
+__shared__ unsigned long long grns_prof_sm[GRNS_PROF_MAXW][GP_NSLOT];
+#define GRNS_PROF_START(t) unsigned long long t = clock64()
+#define GRNS_PROF_MARK(t, k) do {                                           \
+        unsigned long long _gp_n = clock64();                               \
+        if ((threadIdx.x & 31) == 0)                                        \
+            grns_prof_sm[threadIdx.x >> 5][k] += _gp_n - (t);               \
+        (t) = _gp_n;                                                        \
+    } while (0)
+#define GRNS_PROF_COUNT(k, v) do {                                          \
+        if ((threadIdx.x & 31) == 0)                                        \
+            grns_prof_sm[threadIdx.x >> 5][k] += (v);                       \
+    } while (0)
+#else
+#define GRNS_PROF_ON 0
+#define GRNS_PROF_START(t) ((void)0)
+#define GRNS_PROF_MARK(t, k) ((void)0)
+#define GRNS_PROF_COUNT(k, v) ((void)0)
+#endif
+
+// ---------------------------------------------------------------------------
 // thread context: device = one slot; host = all T*32 slots of a block
 // ---------------------------------------------------------------------------
 
@@ -185,6 +221,9 @@ struct CSmall
         const int wb = P.wb;
         const uint32_t mask = P.mask;
         uint32_t *s1 = sh, *s2 = sh + GRNS_MAXR * K * 32;
+        GRNS_PROF_START(gp_t);
+        GRNS_PROF_COUNT(GP_ROUNDS, 1);
+        GRNS_PROF_COUNT(GP_PRODS, CNT);
         uint32_t tC[X::LN][CNT][CPT], urb[X::LN][CNT], ur2[X::LN][CNT];
 
         // phase 1: channel products, xi -> shared
@@ -206,7 +245,9 @@ struct CSmall
                 urb[sl][k] = x.w[sl][NW - 1] * y.w[sl][NW - 1] * P.MBinv_r;
             }
         }
+        GRNS_PROF_MARK(gp_t, GP_P1);
         X::sync();
+        GRNS_PROF_MARK(gp_t, GP_S1);
 
         // phase 2: first extension + ur; C-channel words -> shared
         for (int sl = 0; sl < X::LN; sl++)
@@ -257,7 +298,9 @@ struct CSmall
                 }
             }
         }
+        GRNS_PROF_MARK(gp_t, GP_P2);
         X::sync();
+        GRNS_PROF_MARK(gp_t, GP_S2);
 
         // phase 3: alpha' and the second extension to the B channels
         for (int sl = 0; sl < X::LN; sl++)
@@ -308,6 +351,7 @@ struct CSmall
                 op[k].z->w[sl][NW - 1] = ur2[sl][k];
             }
         }
+        GRNS_PROF_MARK(gp_t, GP_P3);
     }
 };
 
@@ -618,6 +662,9 @@ struct CYao
         const int wb = P.wb;
         const uint32_t mask = P.mask;
         uint32_t *s1 = sh, *s2 = sh + GRNS_MAXR * N * S * 32;
+        GRNS_PROF_START(gp_t);
+        GRNS_PROF_COUNT(GP_ROUNDS, 1);
+        GRNS_PROF_COUNT(GP_PRODS, CNT);
         uint32_t tC[X::LN][CNT][GC][S], urb[X::LN][CNT], ur2[X::LN][CNT];
 
         // phase 1: xi_i = fold(fold(x_i y_i) f1_i) -> shared; C channel products kept
@@ -646,7 +693,9 @@ struct CYao
                 urb[sl][k] = x.w[sl][NW - 1] * y.w[sl][NW - 1] * P.MBinv_r;
             }
         }
+        GRNS_PROF_MARK(gp_t, GP_P1);
         X::sync();
+        GRNS_PROF_MARK(gp_t, GP_S1);
 
         // phase 2: Q_j = fold((sum_i xi_i |B_i|~) << zB_j);
         //          xi'_j = fold(fold(x'_j y'_j) g1_j + Q_j g2_j) -> shared
@@ -694,7 +743,9 @@ struct CYao
                 ur2[sl][k] = ur & mask;
             }
         }
+        GRNS_PROF_MARK(gp_t, GP_P2);
         X::sync();
+        GRNS_PROF_MARK(gp_t, GP_S2);
 
         // phase 3: alpha' = (sum_j |xi'_j|_r |C_j|_r - U_r) M_C^{-1};
         //          U_i = fold(+-(sum_j xi'_j |C_j|~ << zC_i) + alpha' |-M_C|_{b_i})
@@ -759,6 +810,7 @@ struct CYao
                 op[k].z->w[sl][NW - 1] = ur2[sl][k];
             }
         }
+        GRNS_PROF_MARK(gp_t, GP_P3);
     }
 };
 

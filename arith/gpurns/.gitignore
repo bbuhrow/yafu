@@ -7,3 +7,7 @@ grns_gpu_out.txt
 *.obj
 *.exp
 *.lib
+grns_gpu_prof
+grns_gpu_prof.exe
+prof_out_*
+grns_prof_pkg.tar.gz

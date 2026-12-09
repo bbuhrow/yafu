@@ -976,6 +976,10 @@ __device__ __forceinline__ void ct_rebase(grns_y_t &p)
 #define CT_REBASE(p) ((void)0)
 #endif
 
+#if GRNS_PROF_ON || (defined(GRNS_PROF) && GRNS_PROF)
+__device__ unsigned long long g_grns_prof[GP_NSLOT];   // phase timers (grns_edw_ops_c.h)
+#endif
+
 // one block = 32 curves x R::T warps; the gather buffer is dynamic shared
 // memory (R::shwords() words)
 template <class R>
@@ -992,9 +996,21 @@ __global__ void k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *
     int hi, int lo, int top, int mixed)
 {
     extern __shared__ uint32_t smem[];
+#if GRNS_PROF_ON
+    if ((threadIdx.x & 31) == 0)
+        for (int k = 0; k < GP_NSLOT; k++)
+            grns_prof_sm[threadIdx.x >> 5][k] = 0;
+    GRNS_PROF_START(gp_t);
+#endif
     CT_REBASE(par);
     R r(par, smem);
     edw_chain_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, dig, hi, lo, top, mixed);
+#if GRNS_PROF_ON
+    GRNS_PROF_MARK(gp_t, GP_TOTAL);
+    if ((threadIdx.x & 31) == 0)
+        for (int k = 0; k < GP_NSLOT; k++)
+            atomicAdd(&g_grns_prof[k], grns_prof_sm[threadIdx.x >> 5][k]);
+#endif
 }
 
 // runner for EdwJob::run, option C: state packed block-major (EdwJob::pack_c)
@@ -1007,11 +1023,11 @@ struct GpuCRunner
     int16_t *ddig;
     size_t smem;
     int step, launches;
-    double ms_total, target_ms;
+    double ms_total, ms_table, target_ms;
     cudaEvent_t t0, t1;
 
     GpuCRunner(const typename R::Par &p, EdwJob &j) : par(p), job(j), step(16), launches(0),
-        ms_total(0), target_ms(launch_target_ms(200))
+        ms_total(0), ms_table(0), target_ms(launch_target_ms(200))
     {
         std::vector<uint32_t> c;
         job.pack_c(c, job.buf.data(), R::T);
@@ -1043,7 +1059,7 @@ struct GpuCRunner
     {
         CK(cudaEventRecord(t0));
         k_edwc_table<R><<<job.L / 32, 32 * R::T, smem>>>(par, dbuf, job.nval, ntab);
-        done_ms();
+        ms_table += done_ms();
     }
     void chain(const int16_t *dig, int top)
     {
@@ -1380,6 +1396,143 @@ static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
     return nfac;
 }
 
+// ---------------------------------------------------------------------------
+// prof: a short, deterministic option-C run for profiling.  One band, a
+// random N of that size (fixed seed), one wave of curves (or -c), real curves,
+// B1 default 50000 (so mixed additions are on, as in production runs).  Prints
+// table / chain time, kernel resources and, in a -DGRNS_PROF=1 build, the
+// phase-timer breakdown and the achieved MAC rate.  Point ncu at one
+// k_edwc_chain launch after the first few (the launch length ramps up).
+// ---------------------------------------------------------------------------
+
+static const int g_bandtab[] = { 256, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048 };
+
+template <class R>
+static int prof_one(Setup &S, const DrvOpts &o, int *ran)
+{
+    typedef typename R::Par Par;
+    const Par &hp = hpar_of(S, (const Par *)0);
+    if (!R::match(hp))
+        return 0;
+    *ran = 1;
+
+    size_t smem = R::shwords() * 4;
+    CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    int bpsm = 0;
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_edwc_chain<R>, 32 * R::T, smem));
+    if (bpsm < 1) bpsm = 1;
+    const int wave = g_sms * bpsm * 32;
+    const int L = o.ncurves > 0 ? (o.ncurves + 31) / 32 * 32 : wave;
+    int wmax = 7;
+    while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * (size_t)L * 4 > (size_t)1500 << 20)
+        wmax--;
+
+    DevTabs t;
+    t.cmode = true;
+    Par dp = dpar_of(S, t, (const Par *)0);
+    t.commit();
+    EdwJob job;
+    job.init(S, L, wmax, o.b1, 65536, o.m0);
+#if defined(GRNS_PROF) && GRNS_PROF
+    {
+        unsigned long long z[GP_NSLOT] = { 0 };
+        CK(cudaMemcpyToSymbol(g_grns_prof, z, sizeof z));
+    }
+#endif
+    double chain_ms, table_ms;
+    int launches;
+    {
+        GpuCRunner<R> gr(dp, job);
+        job.run(gr);
+        chain_ms = gr.ms_total - gr.ms_table;
+        table_ms = gr.ms_table;
+        launches = gr.launches;
+    }
+    printf("prof %s T=%d: %d curves (wave %d = %d SMs x %d blk/SM x 32), B1=%llu, w<=%d, mixed=%d\n",
+        S.name, (int)R::T, L, wave, g_sms, bpsm, (unsigned long long)o.b1, wmax, job.mixed);
+    printf("  time: chain %.1f ms, table %.1f ms, %d launches; %.2f us/curve total, %.2f us/curve chain\n",
+        chain_ms, table_ms, launches, 1000.0 * (chain_ms + table_ms) / L, 1000.0 * chain_ms / L);
+    print_kernel_info<R>("   ", 32 * R::T);
+
+    // MACs per product per curve (folds and add/sub not counted): channel
+    // products and the F1 / G1 G2 constant products, the two extensions, alpha'
+    const double macs = 5.0 * hp.n * hp.s * hp.s + (double)hp.n * hp.n * hp.s * (hp.cB + hp.cC)
+        + (double)hp.n * hp.s;
+    printf("  MACs/product/curve (no folds) %.0f\n", macs);
+#if defined(GRNS_PROF) && GRNS_PROF
+    {
+        unsigned long long g[GP_NSLOT];
+        CK(cudaMemcpyFromSymbol(g, g_grns_prof, sizeof g));
+        const double nblk = L / 32.0;
+        const double prods = g[GP_PRODS] / ((double)R::T * nblk);     // per curve
+        const double rounds = g[GP_ROUNDS] / ((double)R::T * nblk);
+        const double clk = g_clock_ghz * 1e9;
+        const double tot = (double)g[GP_TOTAL];
+        double inmul = 0;
+        for (int k = GP_P1; k <= GP_P3; k++)
+            inmul += (double)g[k];
+        printf("  products/curve %.0f in %.0f rounds (%.2f/round); %.3g mulmod/s; "
+            "%.2f MAC/clk/SM at the %.3f GHz rated clock\n", prods, rounds, prods / rounds,
+            prods * L / (chain_ms * 1e-3), prods * L * macs / (chain_ms * 1e-3 * clk * g_sms), g_clock_ghz);
+        static const char *nm[] = { "P1 chmul+F1", "S1 barrier", "P2 ext1+G", "S2 barrier", "P3 ext2+alpha" };
+        printf("  phase share of chain-kernel warp time (warp-cycles per round in brackets):\n");
+        for (int k = GP_P1; k <= GP_P3; k++)
+            printf("    %-14s %5.1f%%  (%8.0f)\n", nm[k], 100.0 * g[k] / tot, g[k] / (double)g[GP_ROUNDS]);
+        printf("    %-14s %5.1f%%  (outside mul: add/sub, table loads, digit loop, I/O)\n", "other",
+            100.0 * (tot - inmul) / tot);
+        // with all blocks resident at once (one wave) the mean warp lifetime is the
+        // wall time in SM clocks, so the ratio estimates actual clock / rated clock
+        printf("  mean warp cycles %.4g vs event time x rated clock %.4g (ratio %.3f ~ actual/rated clock)\n",
+            tot / ((double)R::T * nblk), chain_ms * 1e-3 * clk, tot / ((double)R::T * nblk) / (chain_ms * 1e-3 * clk));
+    }
+#else
+    printf("  (phase timers: rebuild with -DGRNS_PROF=1, i.e. make gpu_prof)\n");
+#endif
+    job.done();
+    return 0;
+}
+
+static int do_prof(int argc, char **argv)
+{
+    DrvOpts o;
+    int bits = 0;
+    o.b1 = 50000; o.m0 = 2; o.ncurves = 0; o.out = NULL; o.verbose = 0;
+    for (int i = 2; i < argc; i++)
+    {
+        if (!strcmp(argv[i], "-b1") && i + 1 < argc) o.b1 = (uint64_t)atoll(argv[++i]);
+        else if (!strcmp(argv[i], "-c") && i + 1 < argc) o.ncurves = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-m0") && i + 1 < argc) o.m0 = (uint64_t)atoll(argv[++i]);
+        else if (argv[i][0] != '-') bits = atoi(argv[i]);
+    }
+    Cfg c;
+    c.wb = 32; c.yao = 1; c.n = 0; c.bits = 0;
+    for (size_t i = 0; i < sizeof(g_bandtab) / sizeof(g_bandtab[0]); i++)
+        if (bits > 0 && bits <= g_bandtab[i]) { c.bits = g_bandtab[i]; break; }
+    if (!c.bits)
+    {
+        printf("usage: grns_gpu prof <bits <= 2048> [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0]\n");
+        return 2;
+    }
+    gmp_randstate_t rs;
+    gmp_randinit_default(rs);
+    gmp_randseed_ui(rs, 12345);
+    Setup S;
+    int ran = 0;
+    if (!S.init(c, rs))
+        printf("prof: no setup for %d bits\n", c.bits);
+    else
+    {
+#define X(...) prof_one<CYao<__VA_ARGS__> >(S, o, &ran);
+        GRNS_YAO_CONFIGS(X)
+#undef X
+        if (!ran)
+            printf("prof: no option-C instantiation matched %s\n", S.name);
+        S.done();
+    }
+    gmp_randclear(rs);
+    return ran ? 0 : 1;
+}
+
 // pick the option-C config from the size of N and dispatch
 static int do_run(const char *nstr, DrvOpts &o)
 {
@@ -1505,6 +1658,8 @@ int main(int argc, char **argv)
         uint64_t b1 = (one && argc > 3) ? (uint64_t)atoll(argv[3]) : 3000;
         bad += do_ecmc(1024, tL, b1);
     }
+    if (!strcmp(mode, "prof"))
+        bad += do_prof(argc, argv);
     if (!strcmp(mode, "run"))
     {
         DrvOpts o;

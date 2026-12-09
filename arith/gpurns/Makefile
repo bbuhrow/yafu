@@ -5,6 +5,8 @@
 #   make gpu SM=86 [GMP_PREFIX=...]     builds grns_gpu with nvcc for sm_86
 #                                       (75 Turing, 86 Ampere, 89 Ada, 120 Blackwell)
 #   ./grns_gpu [all|test|bench|micro]   see grns_gpu.cu
+#   make gpu_prof SM=86                 grns_gpu_prof: the same with phase timers
+#   NVXFLAGS="-Xptxas -v"               extra nvcc flags for both (prof_run.sh)
 # With no GMP_PREFIX the system GMP is used.  Windows: build_gpu.bat.
 
 CC ?= gcc
@@ -45,7 +47,13 @@ grns_edwc_test.o: grns_edwc_test.cpp $(HDRS)
 	$(CXX) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 grns_gpu: grns_gpu.cu grns_setup_gpu.o grns_edw_gpu.o $(HDRS)
-	$(NVCC) -O3 -arch=sm_$(SM) -lineinfo $(GPU_DEFS) $(CPPFLAGS) -o $@ grns_gpu.cu grns_setup_gpu.o grns_edw_gpu.o $(LDLIBS)
+	$(NVCC) -O3 -arch=sm_$(SM) -lineinfo $(NVXFLAGS) $(GPU_DEFS) $(CPPFLAGS) -o $@ grns_gpu.cu grns_setup_gpu.o grns_edw_gpu.o $(LDLIBS)
+
+# the same program with the option-C phase timers (grns_edw_ops_c.h, GRNS_PROF)
+gpu_prof: grns_gpu_prof
+
+grns_gpu_prof: grns_gpu.cu grns_setup_gpu.o grns_edw_gpu.o $(HDRS)
+	$(NVCC) -O3 -arch=sm_$(SM) -lineinfo -DGRNS_PROF=1 $(NVXFLAGS) $(GPU_DEFS) $(CPPFLAGS) -o $@ grns_gpu.cu grns_setup_gpu.o grns_edw_gpu.o $(LDLIBS)
 
 grns_edw_gpu.o: grns_edw.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(GPU_DEFS) -O2 -c -o $@ $<
@@ -57,6 +65,6 @@ grns_setup_gpu.o: grns_setup.c $(HDRS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 clean:
-	rm -f *.o grns_test grns_edw_test grns_edwc_test grns_gpu
+	rm -f *.o grns_test grns_edw_test grns_edwc_test grns_gpu grns_gpu_prof
 
-.PHONY: all gpu clean
+.PHONY: all gpu gpu_prof clean
