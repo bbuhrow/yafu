@@ -861,14 +861,6 @@ void do_work(enum factorization_state method, factor_work_t *fwork,
 		break;
 	}
 
-	if (mpz_cmp(b, fobj->N) != 0)
-	{
-		// number has changed as a result of work done.
-		// The balance between ecm/nfs/siqs/snfs could therefore
-		// have change and we need to reevaluate the terminating job type
-		fwork->target_job_type = job_unknown;
-	}
-
 	mpz_set(fobj->N, b);
 
 
@@ -2448,12 +2440,19 @@ static void work_snaps_switch(work_snap_list_t* L, fact_obj_t* fobj,
 	id = work_snaps_find(L, next);
 	if (id >= 0)
 	{
+		enum job_type_e saved_job_type = fwork->target_job_type;
+		int saved_snfs_equiv = fwork->snfs_equiv_size;
+
 		*fwork = L->s[id].fwork;
 		memcpy(fobj->ecm_obj.twork, L->s[id].twork, sizeof(L->s[id].twork));
 		memcpy(fobj->ecm_obj.pm1work, L->s[id].pm1work, sizeof(L->s[id].pm1work));
 		memcpy(fobj->ecm_obj.tlevels, L->s[id].tlevels, sizeof(L->s[id].tlevels));
 		fobj->ecm_obj.total_work = L->s[id].total_work;
 		fobj->autofact_obj.ecm_total_work_performed = L->s[id].total_work;
+
+		/* SNFS detection is performed once (following rho); keep that decision. */
+		fwork->target_job_type = saved_job_type;
+		fwork->snfs_equiv_size = saved_snfs_equiv;
 
 		mpz_clear(L->s[id].n);
 		L->s[id] = L->s[L->num - 1];
@@ -2466,11 +2465,9 @@ static void work_snaps_switch(work_snap_list_t* L, fact_obj_t* fobj,
 		}
 	}
 
-	// the method decision was for a different number
-	fwork->target_job_type = job_unknown;
-	fwork->snfs_equiv_size = 0;
 	return;
 }
+
 
 void factor(fact_obj_t *fobj)
 {
