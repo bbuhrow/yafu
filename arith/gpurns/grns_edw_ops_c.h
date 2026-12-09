@@ -241,7 +241,7 @@ struct CSmall
     }
 
     // CNT independent products z_k = x_k * y_k (z may alias an operand)
-    template <int CNT>
+    template <int CNT, int SQ = 0>
     GRNS_HDI void mul(const CMulOp<V> (&op)[CNT]) const
     {
         const int wb = P.wb;
@@ -619,6 +619,70 @@ GRNS_FN void cw_chmul(uint32_t *out, const uint32_t *x, const uint32_t *y, uint3
         out[u] = dig[u];
 }
 
+// out = fold(x^2) (GRNS_V_SQR): the cross products x_u x_v (u < v) once, then
+// 2 cross + diagonal in a second accumulator, column by column (as GMP's
+// sqr_basecase + sqr_diag_addlsh1).  The same integer x^2 as cw_chmul(x, x),
+// so the folded result is identical.  S (S + 1) / 2 MACs instead of S^2.
+template <int S>
+GRNS_FN void cw_chsqr(uint32_t *out, const uint32_t *x, uint32_t d, int wb, uint32_t mask)
+{
+    uint32_t dig[2 * S + 1];
+    CAcc a, r;
+    ca_clear(a);
+    ca_clear(r);
+    uint32_t prev = 0;
+    GRNS_UNROLL
+    for (int p = 0; p < 2 * S + 1; p++)
+    {
+        GRNS_UNROLL
+        for (int u = 0; u < S; u++)
+        {
+            const int v = p - u;
+            if (u < v && v < S)
+                ca_mac(a, x[u], x[v]);
+        }
+        const uint32_t c = ca_emit(a);      // cross digit p (< 2^(32 (2S - 1)) in all)
+        ca_add(r, (c << 1) | (prev >> 31));
+        prev = c;
+        if ((p & 1) == 0 && p / 2 < S)
+            ca_mac(r, x[p / 2], x[p / 2]);
+        dig[p] = ca_emit(r);
+    }
+    cw_fold<2 * S + 1, S>(dig, d, wb, mask);
+    GRNS_UNROLL
+    for (int u = 0; u < S; u++)
+        out[u] = dig[u];
+}
+
+// GRNS_V_COLSCAN: dig[0..LEN) = normalized sum_i xs_i * tab_i, xs_i = S words of
+// channel i in the gather buffer (stride 32 between words, S * 32 between
+// channels), tab_i = L words at tab + i * TS.  Product-scanning over all N
+// channels at once: one 96-bit accumulator per column and one carry chain,
+// instead of one chain per channel added into 64-bit columns (cw_row_acc +
+// cw_norm).  The same integer, so the same digits.
+template <int N, int S, int L, int LEN>
+GRNS_FN void cw_colscan(uint32_t (&dig)[LEN], const uint32_t *xs, const uint32_t *tab, int TS)
+{
+    CAcc r;
+    ca_clear(r);
+    GRNS_UNROLL
+    for (int p = 0; p < LEN; p++)
+    {
+        GRNS_UNROLL
+        for (int kk = 0; kk < L; kk++)
+        {
+            const int t = p - kk;
+            if (t >= 0 && t < S)
+            {
+                GRNS_UNROLL
+                for (int i = 0; i < N; i++)
+                    ca_mac(r, xs[(i * S + t) * 32], tab[i * TS + kk]);
+            }
+        }
+        dig[p] = ca_emit(r);
+    }
+}
+
 // dig[0..S+2) = normalized sum_k a[k] tab[k*S + t] 2^(32 t) (+ the same for a2/tab2 if NT == 2)
 template <int S, int NT>
 GRNS_FN void cw_cmul_dig(uint32_t (&dg)[S + 2], const uint32_t *a, const uint32_t *tab,
@@ -667,6 +731,12 @@ GRNS_FN void cw_row_acc(uint64_t (&c)[LEN], const uint32_t (&x)[S], const uint32
 
 // experiment variants of the Yao kernel (0 = the measured baseline; each one
 // computes the same integers, so results stay bit-identical)
+#ifndef GRNS_V_COLSCAN
+#define GRNS_V_COLSCAN 0
+#endif
+#ifndef GRNS_V_SQR
+#define GRNS_V_SQR 0
+#endif
 #ifndef GRNS_V_CWB
 #define GRNS_V_CWB 0        // word size 32 / mask as compile-time constants (match() requires wb = 32)
 #endif
@@ -859,7 +929,7 @@ struct CYao
     GRNS_HDI void add(V &z, const V &x, const V &y) const { addsub<0>(z, x, y); }
     GRNS_HDI void sub(V &z, const V &x, const V &y) const { addsub<1>(z, x, y); }
 
-    template <int CNT>
+    template <int CNT, int SQ = 0>
     GRNS_HDI void mul(const CMulOp<V> (&op)[CNT]) const
     {
         GRNS_YWB;
@@ -883,12 +953,22 @@ struct CYao
                     const int ch = g * GC + c;
                     uint32_t a[S];
                     uint32_t dg[S + 2];
+#if GRNS_V_SQR
+                    if (SQ)
+                        cw_chsqr<S>(a, &x.w[sl][c * S], YT(db)[ch], wb, mask);
+                    else
+#endif
                     cw_chmul<S>(a, &x.w[sl][c * S], &y.w[sl][c * S], YT(db)[ch], wb, mask);
                     cw_cmul_dig<S, 1>(dg, a, YT(F1) + ch * S * S, nullptr, nullptr);
                     cw_fold<S + 2, S>(dg, YT(db)[ch], wb, mask);
                     GRNS_UNROLL
                     for (int t = 0; t < S; t++)
                         s1[(k * N * S + ch * S + t) * 32 + ln] = dg[t];
+#if GRNS_V_SQR
+                    if (SQ)
+                        cw_chsqr<S>(tC[sl][k][c], &x.w[sl][GC * S + c * S], YT(dc)[ch], wb, mask);
+                    else
+#endif
                     cw_chmul<S>(tC[sl][k][c], &x.w[sl][GC * S + c * S], &y.w[sl][GC * S + c * S],
                         YT(dc)[ch], wb, mask);
                 }
@@ -912,8 +992,14 @@ struct CYao
                 for (int c = 0; c < GC; c++)
                 {
                     const int j = g * GC + c;
-                    uint64_t q[LENQ];
                     uint32_t qd[LENQ];
+#if GRNS_V_COLSCAN
+                    if (c == 0)
+                        for (int i = 0; i < N; i++)
+                            ur += s1[(k * N * S + i * S) * 32 + ln] * YT(BrN)[i];
+                    cw_colscan<N, S, CB>(qd, s1 + k * N * S * 32 + ln, YT(Bt) + j * CB, N * CB);
+#else
+                    uint64_t q[LENQ];
                     cw_clear(q);
                     for (int i = 0; i < N; i++)
                     {
@@ -929,6 +1015,7 @@ struct CYao
                         cw_row_acc<S, CB>(q, xw, bt);
                     }
                     cw_norm(qd, q, wb, mask);
+#endif
                     cw_shl(qd, (int)YT(zB)[j], wb, mask);
                     cw_fold<LENQ, S>(qd, YT(dc)[j], wb, mask);
 
@@ -965,8 +1052,11 @@ struct CYao
                 for (int c = 0; c < GC; c++)
                 {
                     const int i = g * GC + c;
-                    uint64_t u[LENU];
                     uint32_t dig[LENU];
+#if GRNS_V_COLSCAN
+                    cw_colscan<N, S, CC>(dig, s2 + k * N * S * 32 + ln, YT(Ct) + i * CC, N * CC);
+#else
+                    uint64_t u[LENU];
                     cw_clear(u);
                     for (int j = 0; j < N; j++)
                     {
@@ -980,6 +1070,7 @@ struct CYao
                         cw_row_acc<S, CC>(u, sw, ct);
                     }
                     cw_norm(dig, u, wb, mask);
+#endif
                     cw_shl(dig, (int)YT(zC)[i], wb, mask);
                     if (CNEG)
                     {
@@ -1024,7 +1115,7 @@ struct CYao
 
 // one round of CNT independent products, split into rounds of at most GRNS_MAXR.
 // Indices are compile-time (OFF), so every operand stays a known register array.
-template <class R, int CNT, int OFF = 0, int W = ((CNT - OFF) < GRNS_MAXR ? (CNT - OFF) : GRNS_MAXR)>
+template <class R, int CNT, int SQ, int OFF = 0, int W = ((CNT - OFF) < GRNS_MAXR ? (CNT - OFF) : GRNS_MAXR)>
 struct CMulR
 {
     static GRNS_HDI void run(const R &r, const CMulOp<typename R::V> (&o)[CNT])
@@ -1033,22 +1124,23 @@ struct CMulR
         GRNS_UNROLL
         for (int k = 0; k < W; k++)
             h[k] = o[OFF + k];
-        r.template mul<W>(h);
-        CMulR<R, CNT, OFF + W>::run(r, o);
+        r.template mul<W, SQ>(h);
+        CMulR<R, CNT, SQ, OFF + W>::run(r, o);
     }
 };
-template <class R, int CNT, int OFF>
-struct CMulR<R, CNT, OFF, 0>
+template <class R, int CNT, int SQ, int OFF>
+struct CMulR<R, CNT, SQ, OFF, 0>
 {
     static GRNS_HDI void run(const R &, const CMulOp<typename R::V> (&)[CNT]) {}
 };
-template <class R, int CNT>
+// SQ = 1: every product of the round is a square (x == y); GRNS_V_SQR uses it
+template <class R, int CNT, int SQ = 0>
 GRNS_HDI void cmul_r(const R &r, const CMulOp<typename R::V> (&o)[CNT])
 {
 #if GRNS_MAXR >= 4
-    r.template mul<CNT>(o);         // baseline: one round, as before
+    r.template mul<CNT, SQ>(o);     // baseline: one round, as before
 #else
-    CMulR<R, CNT>::run(r, o);
+    CMulR<R, CNT, SQ>::run(r, o);
 #endif
 }
 
@@ -1063,7 +1155,7 @@ GRNS_HDI void edw_dbl_c(const R &r, typename R::V *Q, int want_t)
     {
         CMulOp<V> o[4] = { { &A, &Q[EDW_X], &Q[EDW_X] }, { &B, &Q[EDW_Y], &Q[EDW_Y] },
             { &zz, &Q[EDW_Z], &Q[EDW_Z] }, { &Sq, &u, &u } };
-        cmul_r(r, o);
+        cmul_r<R, 4, 1>(r, o);
     }
     r.add(C, zz, zz);
     r.add(H, A, B);

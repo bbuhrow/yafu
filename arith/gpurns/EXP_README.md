@@ -8,9 +8,11 @@ runs a GPU correctness check and a timing, and packs everything into one
     ./exp_run.sh 80 /path/to/gmp        # SM (80 = A100), GMP_PREFIX (omit for system GMP)
 
 Knobs (environment): `JOBS=4` parallel builds (each nvcc process needs a few GB
-of RAM), `B1=50000`, `ONLY="base c3"` to run a subset, `DEV=0`.
+of RAM), `B1=50000`, `REPS=3` timed runs per variant and band (summary shows min and max), `ONLY="base c3"` to run a subset, `DEV=0`.
 
-Time: the 15 variant builds dominate. Each compiles only the bands it needs
+**Run it with nothing else on the GPU.** The first package ran next to another job and every time came out ~2.1x too long. The runner now records, per run, the GPU utilization and the number of other compute processes (counts only) and warns if the GPU is busy.
+
+Time: the 12 variant builds dominate. Each compiles only the bands it needs
 (`-DGRNS_BANDSEL`); a variant with the 2048 band takes about as long as one
 normal `make gpu`. The GSPEC variants are the slowest (one code copy per warp:
 about 18 minutes for the 1024 band alone on the dev box), so they build only
@@ -41,6 +43,8 @@ all 18 configurations.
 | `GRNS_V_GSPEC=1` | with CTAB: the chain kernel is specialized per warp, so each warp's channel is a compile-time constant and table entries become constant-bank operands. One code copy per warp, so only the 512 and 1024 bands are built |
 | `GRNS_CONST_TABS=0` | (existing switch) tables in global memory, read through L1, instead of the constant bank: for the 2048 band, whose ~9 KB of per-channel tables thrash the constant cache (profile: phase 2 = 73% of the time) |
 | `GRNS_V_RW=2` | at most 2 products per barrier round instead of 4: twice the barriers, half the gather buffers and live accumulators |
+| `GRNS_V_COLSCAN=1` | base-extension sums (phases 2 and 3) scanned by column across all channels: one carry chain per output channel instead of one per input channel added into 64-bit columns |
+| `GRNS_V_SQR=1` | the doubling's square round uses a squaring channel product: cross products once, then doubled with the diagonal added (S(S+1)/2 MACs instead of S^2; only the channel products benefit) |
 | `GRNS_LB_MINB=k` | `__launch_bounds__(32 T, k)`: ask ptxas to fit k blocks per SM (it may spill) |
 
 `C3` in the variant names = CWB + FOLD + ADDSUB (the pure instruction cleanups).

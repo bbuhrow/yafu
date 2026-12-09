@@ -1087,3 +1087,42 @@ One wave (3456 curves), B1 = 50000, phase timers (`-DGRNS_PROF=1`):
 * CUDA 13.1 compiles differently from the local 11.1 (e.g. many SEL, 2048
   spills), so register counts measured here are only indicative; the experiment
   package records the box's own ptxas reports.
+
+### 14.2 First experiment package (A100, shared GPU)
+
+All 15 variants passed the GPU check (`prof -check`: word for word vs host,
+oracle mod N, planted factor). The GPU was shared with another job during the
+runs (4 GB more memory in use; baseline uniformly ~2.1x slower than in 14.1),
+so only large within-run ratios are trusted (µs/curve, same run):
+
+| variant | 512 | 1024 | 2048 |
+|---|---:|---:|---:|
+| base | 772 | 1341 | 10875 |
+| C3 | 678 | 1192 | 8782 |
+| global tables (`CONST_TABS=0`) | | 740 (?) | 4065 |
+| C3 + global tables | 515 (2 blk/SM) | 1284 | **3953** |
+| C3 + 2 blocks/SM | **494** | 1282 | 8496 |
+| C3 + GSPEC | 1059 | 5265 | |
+
+* Global tables: 2.7x at 2048 (the constant cache was thrashing). The 1024
+  glob/c3glob pair disagrees (740 vs 1284) and needs a clean rerun.
+* GSPEC is dropped: 7 code copies (~2.6 MB SASS) overflow the instruction
+  cache; 4x slower despite 148 registers.
+* RW = 2: no gain (barriers were already free, 14.1).
+
+### 14.3 Column-scan base extension and squaring (added after 14.2)
+
+* `GRNS_V_COLSCAN`: the base-extension sums of phases 2 and 3 scan by column
+  across all N channels (one 96-bit accumulator, one carry chain per output
+  channel), instead of one carry chain per input channel added into 64-bit
+  columns and normalized. Static sm_80 count at 1024: 25200 -> 21080
+  instructions in the chain kernel (4.46 -> 3.73 per IMAD.WIDE), registers
+  unchanged.
+* `GRNS_V_SQR`: the doubling's square round uses a squaring channel product
+  (cross products once, then doubled with the diagonal added, as GMP's
+  sqr_basecase + sqr_diag_addlsh1): S(S+1)/2 MACs instead of S^2 in the two
+  channel products only. Expected gain is small (MACs: ~5% at 1024, ~7.5% at
+  2048 before the doubling overhead).
+
+Both are bit-identical (host test, all 18 configurations). Second package:
+12 variants, 3 timed repeats each (min/max), GPU idle check.
