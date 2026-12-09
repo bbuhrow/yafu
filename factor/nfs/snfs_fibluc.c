@@ -992,14 +992,8 @@ static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, mpz_t search_n,
 			mpz_addmul(relation_norm, row[i], row[i]);
 		if (mpz_sgn(relation_norm) == 0)
 			continue;
-		{
-			// Exact integer equivalent of relation_norm < N^(1/2/degree).
-			int exact_root = mpz_root(norm_limit, search_n,
-				(unsigned long)(2 * degree));
-			int norm_cmp = mpz_cmp(relation_norm, norm_limit);
-			if (norm_cmp > 0 || (exact_root && norm_cmp == 0))
-				continue;
-		}
+		if (mpz_cmp_ui(relation_norm, (degree + 1) * (uint64_t)pow(mpz_sizeinbase(form->n, 2), 2)) > 0)
+			continue;
 		if (!luc_lll_irreducible(row + 1, degree) ||
 			!mpz_invert(inverse, b, search_n))
 			continue;
@@ -1057,15 +1051,24 @@ static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
 	snfs_t* polys;
 	mpz_t best_norm[25], norm;
 	mpz_t degree4_relation;
+	mpz_t scan_n;
 	int kept[5] = { 0, 0, 0, 0, 0 };
 	int degree, slot, out_count = 0, i;
 	double index_estimate;
 
 	*npolys = 0;
-	index_estimate = (double)mpz_sizeinbase(search_n, 2) * log(2.0) /
+	mpz_init(scan_n);
+	if (allow_rerun && fobj->autofact_obj.autofact_active)
+		mpz_set(scan_n, fobj->input_N);
+	else
+		mpz_set(scan_n, search_n);
+	index_estimate = (double)mpz_sizeinbase(scan_n, 2) * log(2.0) /
 		log((1.0 + sqrt(5.0)) / 2.0);
 	if (index_estimate / 3.0 > (double)INT_MAX - 4.0)
+	{
+		mpz_clear(scan_n);
 		return NULL;
+	}
 
 	candidates = (snfs_t*)malloc(25 * sizeof(snfs_t));
 	polys = (snfs_t*)malloc(10 * sizeof(snfs_t));
@@ -1088,9 +1091,21 @@ static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
 	for (degree = 4; degree <= 8 &&
 		(!allow_rerun || mpz_sgn(degree4_relation) == 0); degree++)
 	{
-		int first = (int)llround(index_estimate / (double)degree) - 2;
-		int last = (int)llround(index_estimate / (double)(degree - 1)) + 2;
+		int first;
+		int last;
 		int degree_slot = degree - 4;
+		int center = (int)llround(index_estimate / (double)degree);
+
+		if (allow_rerun && degree == 4)
+		{
+			first = (int)floor(index_estimate / (double)degree);
+			last = (int)ceil(index_estimate / (double)(degree - 1)) + 1;
+		}
+		else
+		{
+			first = center - 2;
+			last = center + 3;
+		}
 
 		for (slot = first; slot < last &&
 			(!allow_rerun || mpz_sgn(degree4_relation) == 0); slot++)
@@ -1104,7 +1119,7 @@ static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
 				continue;
 			snfs_init(&candidate);
 			mpz_init(relation_coeff);
-			if (!luc_lll_candidate(fobj, form, search_n, degree, slot, &candidate,
+			if (!luc_lll_candidate(fobj, form, scan_n, degree, slot, &candidate,
 				norm, relation_coeff))
 			{
 				mpz_clear(relation_coeff);
@@ -1138,6 +1153,24 @@ static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
 			}
 			snfs_clear(&candidate);
 		}
+
+		if (allow_rerun && degree == 4 && kept[0] == 0)
+		{
+			for (i = 0; i < 25; i++)
+			{
+				snfs_clear(&candidates[i]);
+				mpz_clear(best_norm[i]);
+			}
+			for (i = 0; i < 10; i++)
+				snfs_clear(&polys[i]);
+			free(candidates);
+			free(polys);
+			mpz_clear(norm);
+			mpz_clear(degree4_relation);
+			mpz_clear(scan_n);
+			*npolys = 0;
+			return NULL;
+		}
 	}
 
 	if (allow_rerun && mpz_cmp_ui(degree4_relation, 1) > 0)
@@ -1146,7 +1179,7 @@ static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
 		mpz_t rerun_n;
 
 		mpz_init(rerun_n);
-		mpz_mul(rerun_n, form->n, degree4_relation);
+		mpz_mul(rerun_n, scan_n, degree4_relation);
 		if (fobj->VFLAG > 0)
 			gmp_printf("gen: rerunning Fibonacci LLL with non-unit N coefficient %Zd\n",
 				degree4_relation);
@@ -1162,6 +1195,7 @@ static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
 		free(polys);
 		mpz_clear(norm);
 		mpz_clear(degree4_relation);
+		mpz_clear(scan_n);
 
 		rerun_polys = gen_lucas_lll_poly_internal(fobj, form, rerun_n,
 			npolys, 0);
@@ -1213,6 +1247,7 @@ static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
 	free(candidates);
 	mpz_clear(norm);
 	mpz_clear(degree4_relation);
+	mpz_clear(scan_n);
 	*npolys = out_count;
 	if (out_count == 0)
 	{
