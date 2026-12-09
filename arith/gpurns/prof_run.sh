@@ -27,7 +27,7 @@ DEV=${DEV:-0}
 JOBS=${JOBS:-2}
 
 cd "$(dirname "$0")"
-OUT=prof_out_$(hostname -s 2>/dev/null || echo host)_$(date +%Y%m%d_%H%M)
+OUT=prof_out_$(date +%Y%m%d_%H%M)
 mkdir -p "$OUT"
 LOG="$OUT/run_log.txt"
 note() { echo "== $*" | tee -a "$LOG"; }
@@ -36,13 +36,9 @@ note "start $(date)  SM=$SM BANDS=$BANDS B1=$B1 DEV=$DEV"
 
 # ---- environment ---------------------------------------------------------
 {
-    echo "### uname"; uname -a
-    echo "### nvidia-smi"; nvidia-smi
-    echo "### clocks"; nvidia-smi -q -d CLOCK,PERFORMANCE -i "$DEV"
-    echo "### nvcc"; nvcc --version
-    echo "### ncu"; if [ "$NCU" != none ] && command -v "$NCU" >/dev/null 2>&1; then "$NCU" --version; else echo "ncu not found ($NCU)"; fi
-    echo "### profiling permission (Linux: 0 or absent = anyone may profile)"
-    cat /proc/driver/nvidia/params 2>/dev/null | grep -i RmProfilingAdminOnly || echo "n/a"
+    # card specs and the CUDA release only (no host name or system details)
+    nvidia-smi -i "$DEV" --query-gpu=name,compute_cap,memory.total,clocks.max.sm,clocks.sm,power.limit --format=csv
+    echo "CUDA toolkit $(nvcc --version | grep -o "release [0-9.]*")"
 } > "$OUT/env.txt" 2>&1
 
 # ---- build: normal and phase-timer binaries, with ptxas resource reports --

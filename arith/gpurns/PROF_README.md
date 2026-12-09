@@ -1,7 +1,7 @@
 # Option-C kernel profiling package
 
 One script builds everything, runs the measurements and packs the results into
-a single `prof_out_<host>_<date>.tar.gz` to send back. Steps that the machine
+a single `prof_out_<date>.tar.gz` to send back. Steps that the machine
 cannot do (no Nsight Compute, no counter permission) are skipped and noted in
 `run_log.txt`; the rest still runs.
 
@@ -45,8 +45,9 @@ Performance Counters". The rest of the package is still useful without ncu.
   the `.ncu-rep` report and text/CSV exports (details, raw metrics, and per-SASS
   stall samples where the ncu version supports that).
 * `build_*.txt`: ptxas resource usage for every kernel; `grns_gpu.sass.gz`:
-  the SASS, for counting instructions between barriers; `env.txt`: GPU,
-  clocks, driver, toolkit.
+  the SASS, for counting instructions between barriers; `env.txt`: card
+  specs (name, compute capability, memory, clocks, power limit) and the CUDA
+  release; no host name or other system details.
 
 New in the program for this: the `prof` mode (`grns_gpu prof <bits> [-b1 B1]
 [-c curves] [-m0 sigma0]`), the `gpu_prof` make target (also `build_gpu.bat

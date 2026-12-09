@@ -19,16 +19,14 @@ if "%DEV%"=="" set DEV=0
 
 cd /d "%~dp0"
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmm"') do set TS=%%i
-set OUT=prof_out_%COMPUTERNAME%_%TS%
+set OUT=prof_out_%TS%
 mkdir %OUT%
 set LOG=%OUT%\run_log.txt
 echo start SM=%SM% BANDS=%BANDS% B1=%B1% DEV=%DEV% > %LOG%
 
 (
-  echo ### nvidia-smi & nvidia-smi
-  echo ### clocks & nvidia-smi -q -d CLOCK,PERFORMANCE -i %DEV%
-  echo ### nvcc & nvcc --version
-  echo ### ncu & %NCU% --version
+  nvidia-smi -i %DEV% --query-gpu=name,compute_cap,memory.total,clocks.max.sm,clocks.sm,power.limit --format=csv
+  nvcc --version | findstr /c:"release"
 ) > %OUT%\env.txt 2>&1
 
 echo building grns_gpu.exe and grns_gpu_prof.exe (slow)

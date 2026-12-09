@@ -11,3 +11,6 @@ grns_gpu_prof
 grns_gpu_prof.exe
 prof_out_*
 grns_prof_pkg.tar.gz
+exp_out_*
+bin/
+grns_exp_pkg.tar.gz

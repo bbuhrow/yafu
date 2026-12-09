@@ -1008,3 +1008,82 @@ reports "no option-C instantiation matched" for inputs in that band.
 (compile-checking each on the host) and confirms every band is bit-identical to
 option A, finding its planted factor -- all PASS. The GPU build + `ecmc` (which
 now sweeps all bands) is the device-side check.
+
+## 14. Closing the gap to gmp-ecm's GPU stage 1 (2026-12-08)
+
+Comparison target: gchilders/gmp-ecm `gpu-stage1-dynamic` (CIOS Montgomery,
+x-only ladder; a number over 1-32 lanes of a warp, solo up to ~892 bits;
+128-thread blocks; even/odd aligned accumulators so each MAC is one
+`IMAD.WIDE.U32.X`; run-time timing of the (TPI, L) shapes). It is ~4x faster
+per curve than option C. Estimated all-in rates: ours ~8 MAC/clk/SM (Yao
+1024, A100), theirs ~31 (their own T4 note, 768-bit arithmetic). The gap is
+not the MAC instruction (comba 1.55 vs their form 1.25-1.36 SASS per MAC at
+s = 8) but everything around it, and occupancy.
+
+**Static SASS of the chain kernels (sm_80, CUDA 11.1):** 4.8 (1024) and 5.1
+(2048) instructions per `IMAD.WIDE`, against ~1.3 ideal. Sources:
+* constants: at s = 5 the warp's whole table set (F1, G1, G2, Bt, Ct, ...,
+  ~100 words) is hoisted into registers (only 138 `LDC` in the kernel), so
+  ~110 of the 254 registers hold constants; at s = 11 they do not fit and each
+  use is an `LDC` with address arithmetic (8.6k `LDC` + 5.4k `IMAD.SHL`);
+* `wb` / `mask` read from the parameter block: variable shifts and masks;
+* `cw_fold`'s data-dependent loop: 230 divergent regions per kernel;
+* comba accumulator shifts (`IMAD.MOV`, 0.6 per MAC at s = 5).
+
+**Profiling package** (`prof_run.sh`, `PROF_README.md`): `grns_gpu prof
+<bits>`, `-DGRNS_PROF=1` phase timers (per mul phase, per barrier, outside
+mul), ncu if available.
+
+**Experiment package** (`exp_run.sh`, `EXP_README.md`): compile-time variant
+switches, all bit-identical to the baseline by construction (host test
+`grns_edwc_test` passes for every host-visible combination; `prof -check`
+verifies on the GPU), band-selectable builds (`-DGRNS_BANDSEL
+-DGRNS_BAND_<bits>=1`). Local sm_80 compile, 1024 band:
+
+| variant | regs | stack | instr / IMAD.WIDE |
+|---|---:|---:|---:|
+| base | 254 | 0 | 4.81 |
+| C3 = CWB + FOLD + ADDSUB | 247 | 0 | 4.53 |
+| C3 + CTAB | 255 | 0 | 4.45 |
+| C3 + RW = 2 | 249 | 0 | 4.45 |
+| C3 + CTAB + GSPEC | **143** | 0 | 4.61 |
+| C3 + launch bounds (2 blk/SM) | 128 | 3 KB spill | |
+
+GSPEC (one code copy per warp, channel group compile-time, constants as bank
+operands) confirms the constants-in-registers diagnosis: 255 -> 143 registers,
+which fits 2 blocks per SM. Its cost is code size (7 copies, ~165k
+instructions) and build time (~18 min for one band here). Two pitfalls found
+on the way: a pointer-walking round split and non-inlined helpers put point
+values in local memory and turned `LDS` into generic `LD.E`; all option-C
+functions are now `__forceinline__` and the gather buffer is named as
+`extern __shared__` directly.
+
+Not in the first package (low expected value next to the overheads above):
+channel squaring (the doubling and diagonal pass cost about what the halved
+products save; ~2% at s = 11) and even/odd row accumulators (~0.25
+instructions per MAC).
+
+### 14.1 Profile on the A100 (`prof_run.sh`, CUDA 13.1, no ncu permission)
+
+One wave (3456 curves), B1 = 50000, phase timers (`-DGRNS_PROF=1`):
+
+| band | us/curve | MAC/clk/SM | P1 chmul+F1 | S1 | P2 ext1+G | S2 | P3 ext2+alpha | outside mul |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 512 (n=6 s=3) | 363 | 5.1 | 28.2% | 0.5% | 31.1% | 0.5% | 27.4% | 12.4% |
+| 1024 (n=7 s=5) | 617 | 8.0 | 27.9% | 0.3% | 35.1% | 0.3% | 26.2% | 10.1% |
+| 2048 (n=6 s=11) | 5109 | 3.2 | 15.9% | 0.0% | 72.8% | 0.0% | 7.8% | 3.4% |
+
+* **Barriers cost nothing measurable** (< 0.5%) even at one block per SM, so
+  split arrive/wait barriers and narrower rounds have no barrier upside; RW = 2
+  stays in the package only as a register experiment.
+* The compute phases are latency-bound, not issue-bound: at 1024, 8 MAC/clk/SM
+  x ~4.9 instructions per MAC is ~1.2 warp-instructions per clock of the 4 an SM
+  can issue, with 7 warps per SM. More resident warps (GSPEC: 143 registers,
+  2 blocks/SM) is the main lever there, with fewer instructions second.
+* **2048 is pathological**: phase 2 alone takes 107k cycles per round. The 13.1
+  build of that kernel has a 2.1 KB stack with 3137 LDL/STL (hot-loop spills)
+  and 6830 LDC; its per-channel tables (F1/G1/G2, ~9 KB) exceed the constant
+  cache. Added experiment variants with global tables (`GRNS_CONST_TABS=0`).
+* CUDA 13.1 compiles differently from the local 11.1 (e.g. many SEL, 2048
+  spills), so register counts measured here are only indicative; the experiment
+  package records the box's own ptxas reports.

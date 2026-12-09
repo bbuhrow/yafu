@@ -69,9 +69,14 @@ static double g_clock_ghz = 0;
 #ifndef GRNS_CONST_TABS
 #define GRNS_CONST_TABS 1
 #endif
+#ifndef GRNS_CT_WORDS
 #define GRNS_CT_WORDS 15360         // 60 KB of the 64 KB bank (kernel params live in bank 0)
-#if GRNS_CONST_TABS
-__constant__ uint32_t c_rnstab[GRNS_CT_WORDS];
+#endif
+#if GRNS_CONST_TABS && !defined(GRNS_CT_DECLARED)
+__constant__ uint32_t c_rnstab[GRNS_CT_WORDS];     // (GRNS_V_CTAB declares it in grns_edw_ops_c.h)
+#endif
+#if GRNS_V_CTAB && !GRNS_CONST_TABS
+#error "GRNS_V_CTAB needs GRNS_CONST_TABS"
 #endif
 
 struct DevTabs
@@ -991,8 +996,68 @@ __global__ void k_edwc_table(typename R::Par par, uint32_t *buf, int nval, int n
     edw_table_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, ntab);
 }
 
+// GRNS_V_GSPEC: warp g runs a copy of the chain with g a compile-time constant
+// (R::WithG<g>), so table addresses (with GRNS_V_CTAB) become constant-bank
+// immediates.  Different warps then execute different (but matching) barriers,
+// which bar.sync allows.  Only for the Yao configs (CSmall has no WithG).
+template <class R, int G, bool END = (G >= (int)R::T)>
+struct GDisp
+{
+    static __device__ __forceinline__ void chain(const typename R::Par &par, uint32_t *smem, uint32_t *blk,
+        const int16_t *dig, int hi, int lo, int top, int mixed)
+    {
+        if ((int)(threadIdx.x >> 5) == G)
+        {
+            typename R::template WithG<G> r(par, smem);
+            edw_chain_c(r, blk, dig, hi, lo, top, mixed);
+        }
+        else
+            GDisp<R, G + 1>::chain(par, smem, blk, dig, hi, lo, top, mixed);
+    }
+};
+template <class R, int G>
+struct GDisp<R, G, true>
+{
+    static __device__ __forceinline__ void chain(const typename R::Par &, uint32_t *, uint32_t *,
+        const int16_t *, int, int, int, int) {}
+};
+
+template <class R> struct IsYao { enum { v = 0 }; };
+template <int N, int S, int GC, int CB, int CC, int KW, int CNEG, int ZW, int GF>
+struct IsYao<CYao<N, S, GC, CB, CC, KW, CNEG, ZW, GF> > { enum { v = 1 }; };
+
+template <class R, int Y = IsYao<R>::v>
+struct GRun
+{
+    static __device__ __forceinline__ void chain(const typename R::Par &par, uint32_t *smem, uint32_t *blk,
+        const int16_t *dig, int hi, int lo, int top, int mixed)
+    {
+        R r(par, smem);
+        edw_chain_c(r, blk, dig, hi, lo, top, mixed);
+    }
+};
+#if GRNS_V_GSPEC
 template <class R>
-__global__ void k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *dig, int nval,
+struct GRun<R, 1>
+{
+    static __device__ __forceinline__ void chain(const typename R::Par &par, uint32_t *smem, uint32_t *blk,
+        const int16_t *dig, int hi, int lo, int top, int mixed)
+    {
+        GDisp<R, 0>::chain(par, smem, blk, dig, hi, lo, top, mixed);
+    }
+};
+#endif
+
+#ifndef GRNS_LB_MINB
+#define GRNS_LB_MINB 0              // > 0: __launch_bounds__(32 T, GRNS_LB_MINB) on the chain kernel
+#endif
+
+template <class R>
+__global__ void
+#if GRNS_LB_MINB
+__launch_bounds__(32 * R::T, GRNS_LB_MINB)
+#endif
+k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *dig, int nval,
     int hi, int lo, int top, int mixed)
 {
     extern __shared__ uint32_t smem[];
@@ -1003,8 +1068,8 @@ __global__ void k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *
     GRNS_PROF_START(gp_t);
 #endif
     CT_REBASE(par);
-    R r(par, smem);
-    edw_chain_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, dig, hi, lo, top, mixed);
+    GRun<R>::chain(par, smem, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, dig, hi, lo, top,
+        mixed);
 #if GRNS_PROF_ON
     GRNS_PROF_MARK(gp_t, GP_TOTAL);
     if ((threadIdx.x & 31) == 0)
@@ -1014,6 +1079,29 @@ __global__ void k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *
 }
 
 // runner for EdwJob::run, option C: state packed block-major (EdwJob::pack_c)
+// GRNS_V_CTAB: the kernels use compile-time table offsets; make sure the staged
+// blob really has that layout (a mismatch would be silently wrong results)
+template <class R, int Y = IsYao<R>::v>
+struct CtabCheck { static void run(const typename R::Par &) {} };
+template <class R>
+struct CtabCheck<R, 1>
+{
+    static void run(const typename R::Par &p)
+    {
+#if GRNS_V_CTAB
+        if (!R::ctab_ok(p) || R::O_END > GRNS_CT_WORDS)
+        {
+            fprintf(stderr, "GRNS_V_CTAB: staged table layout does not match CYao's offsets\n");
+            exit(1);
+        }
+#else
+        (void)p;
+#endif
+    }
+};
+template <class R>
+static void ctab_check(const typename R::Par &p) { CtabCheck<R>::run(p); }
+
 template <class R>
 struct GpuCRunner
 {
@@ -1036,6 +1124,7 @@ struct GpuCRunner
         CK(cudaMalloc(&ddig, job.digcap() * sizeof(int16_t)));
         CK(cudaEventCreate(&t0)); CK(cudaEventCreate(&t1));
         smem = R::shwords() * 4;
+        ctab_check<R>(par);
         CK(cudaFuncSetAttribute(k_edwc_table<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
         CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     }
@@ -1214,8 +1303,10 @@ static int ecmc_cfg(Setup &S, int mode, mpz_t p, int L, uint64_t b1)
     int bad = 0, ran = 0;
     if (!S.yao)
     {
+#ifndef GRNS_BANDSEL
         bad += ecmc_one<CSmall<33, 3> >(S, mode, p, L, b1, &ran);
         bad += ecmc_one<CSmall<33, 11> >(S, mode, p, L, b1, &ran);
+#endif
     }
     else
     {
@@ -1495,11 +1586,12 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
 static int do_prof(int argc, char **argv)
 {
     DrvOpts o;
-    int bits = 0;
+    int bits = 0, check = 0;
     o.b1 = 50000; o.m0 = 2; o.ncurves = 0; o.out = NULL; o.verbose = 0;
     for (int i = 2; i < argc; i++)
     {
-        if (!strcmp(argv[i], "-b1") && i + 1 < argc) o.b1 = (uint64_t)atoll(argv[++i]);
+        if (!strcmp(argv[i], "-check")) check = 1;
+        else if (!strcmp(argv[i], "-b1") && i + 1 < argc) o.b1 = (uint64_t)atoll(argv[++i]);
         else if (!strcmp(argv[i], "-c") && i + 1 < argc) o.ncurves = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-m0") && i + 1 < argc) o.m0 = (uint64_t)atoll(argv[++i]);
         else if (argv[i][0] != '-') bits = atoi(argv[i]);
@@ -1510,12 +1602,34 @@ static int do_prof(int argc, char **argv)
         if (bits > 0 && bits <= g_bandtab[i]) { c.bits = g_bandtab[i]; break; }
     if (!c.bits)
     {
-        printf("usage: grns_gpu prof <bits <= 2048> [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0]\n");
+        printf("usage: grns_gpu prof <bits <= 2048> [-check] [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0]\n"
+            "  -check: first the ecmc correctness run for the band (GPU vs host, word for word)\n");
         return 2;
     }
     gmp_randstate_t rs;
     gmp_randinit_default(rs);
     gmp_randseed_ui(rs, 12345);
+    int bad = 0;
+    if (check)
+    {
+        // as ecmc's correctness pass: N = p q (25-bit p), 1024 lanes, B1 = 2000
+        Setup C;
+        mpz_t N, p;
+        mpz_inits(N, p, NULL);
+        edw_make_pq(N, p, c.bits, 25, rs);
+        int cran = 0;
+        if (C.init_n(c, N))
+        {
+#define X(...) bad += ecmc_one<CYao<__VA_ARGS__> >(C, 0, p, 1024, 2000, &cran);
+            GRNS_YAO_CONFIGS(X)
+#undef X
+            C.done();
+        }
+        if (!cran)
+            bad++;
+        printf("prof check %d bits: %s\n", c.bits, bad ? "FAILED" : "PASSED");
+        mpz_clears(N, p, NULL);
+    }
     Setup S;
     int ran = 0;
     if (!S.init(c, rs))
@@ -1530,7 +1644,7 @@ static int do_prof(int argc, char **argv)
         S.done();
     }
     gmp_randclear(rs);
-    return ran ? 0 : 1;
+    return (ran && !bad) ? 0 : 1;
 }
 
 // pick the option-C config from the size of N and dispatch

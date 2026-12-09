@@ -412,6 +412,59 @@ static inline void edw_make_pq(mpz_t N, mpz_t p, int bits, int pbits, gmp_randst
     mpz_clear(q);
 }
 
+// Band selection (experiment builds): with -DGRNS_BANDSEL only the bands given
+// as -DGRNS_BAND_<bits>=1 are instantiated, which cuts the (slow) device build.
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_256
+#define GRNS_B256(x)
+#else
+#define GRNS_B256(x) x
+#endif
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_512
+#define GRNS_B512(x)
+#else
+#define GRNS_B512(x) x
+#endif
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_640
+#define GRNS_B640(x)
+#else
+#define GRNS_B640(x) x
+#endif
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_768
+#define GRNS_B768(x)
+#else
+#define GRNS_B768(x) x
+#endif
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_896
+#define GRNS_B896(x)
+#else
+#define GRNS_B896(x) x
+#endif
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_1024
+#define GRNS_B1024(x)
+#else
+#define GRNS_B1024(x) x
+#endif
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_1280
+#define GRNS_B1280(x)
+#else
+#define GRNS_B1280(x) x
+#endif
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_1536
+#define GRNS_B1536(x)
+#else
+#define GRNS_B1536(x) x
+#endif
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_1792
+#define GRNS_B1792(x)
+#else
+#define GRNS_B1792(x) x
+#endif
+#if defined(GRNS_BANDSEL) && !GRNS_BAND_2048
+#define GRNS_B2048(x)
+#else
+#define GRNS_B2048(x) x
+#endif
+
 // The option-C Yao configs, one per 256-bit band, with the cost-model n and the
 // exact basis tuple grns_y_fixed_init_n produces for that band (wb = 32).  This
 // is the single source of truth, expanded wherever the full set of CYao<...>
@@ -423,15 +476,15 @@ static inline void edw_make_pq(mpz_t N, mpz_t p, int bits, int pbits, gmp_randst
 // call GRNS_YAO_CONFIGS(X), then #undef X.
 //   args: N  S  GC CB CC KW CNEG ZW                               band
 #define GRNS_YAO_CONFIGS(X)            \
-    X(3,  3, 1, 1, 1,  4, 0, 0)  /* <=  256 */ \
-    X(6,  3, 1, 1, 1,  5, 1, 0)  /* <=  512 */ \
-    X(7,  3, 1, 1, 1,  5, 0, 1)  /* <=  640 */ \
-    X(5,  5, 1, 1, 1,  6, 0, 0)  /* <=  768 */ \
-    X(6,  5, 1, 1, 1,  6, 1, 0)  /* <=  896 */ \
-    X(7,  5, 1, 1, 1,  7, 0, 1)  /* <= 1024 */ \
-    X(7,  6, 1, 1, 1,  8, 0, 1)  /* <= 1280 */ \
-    X(7,  7, 1, 1, 1,  9, 0, 1)  /* <= 1536 */ \
-    X(6, 10, 1, 1, 1, 11, 1, 0)  /* <= 1792 */ \
-    X(6, 11, 1, 1, 1, 12, 1, 0)  /* <= 2048 */
+    GRNS_B256(X(3,  3, 1, 1, 1,  4, 0, 0))  /* <=  256 */ \
+    GRNS_B512(X(6,  3, 1, 1, 1,  5, 1, 0))  /* <=  512 */ \
+    GRNS_B640(X(7,  3, 1, 1, 1,  5, 0, 1))  /* <=  640 */ \
+    GRNS_B768(X(5,  5, 1, 1, 1,  6, 0, 0))  /* <=  768 */ \
+    GRNS_B896(X(6,  5, 1, 1, 1,  6, 1, 0))  /* <=  896 */ \
+    GRNS_B1024(X(7,  5, 1, 1, 1,  7, 0, 1))  /* <= 1024 */ \
+    GRNS_B1280(X(7,  6, 1, 1, 1,  8, 0, 1))  /* <= 1280 */ \
+    GRNS_B1536(X(7,  7, 1, 1, 1,  9, 0, 1))  /* <= 1536 */ \
+    GRNS_B1792(X(6, 10, 1, 1, 1, 11, 1, 0))  /* <= 1792 */ \
+    GRNS_B2048(X(6, 11, 1, 1, 1, 12, 1, 0))  /* <= 2048 */
 
 #endif
