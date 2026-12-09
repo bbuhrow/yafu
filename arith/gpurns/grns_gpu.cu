@@ -65,19 +65,20 @@ static double g_clock_ghz = 0;
 // __constant__ bank (GRNS_CONST_TABS, default on): up() then stages a table and returns
 // its word offset disguised as a pointer, commit() uploads the staging area, and the
 // kernel prologue (ct_rebase) turns the offsets back into c_rnstab + offset so that ptxas
-// sees a constant-space address and emits LDC.  -DGRNS_CONST_TABS=0 keeps global tables.
+// sees a constant-space address and emits LDC.  Which configurations use the bank is
+// R::CT (CYao: tables of at most GRNS_CT_MAXW words); -DGRNS_CONST_TABS=0 keeps every
+// configuration's tables in global memory.
 #ifndef GRNS_CONST_TABS
 #define GRNS_CONST_TABS 1
 #endif
 #ifndef GRNS_CT_WORDS
 #define GRNS_CT_WORDS 15360         // 60 KB of the 64 KB bank (kernel params live in bank 0)
 #endif
-#if GRNS_CONST_TABS && !defined(GRNS_CT_DECLARED)
-__constant__ uint32_t c_rnstab[GRNS_CT_WORDS];     // (GRNS_V_CTAB declares it in grns_edw_ops_c.h)
+#if GRNS_CONST_TABS
+__constant__ uint32_t c_rnstab[GRNS_CT_WORDS];
 #endif
-#if GRNS_V_CTAB && !GRNS_CONST_TABS
-#error "GRNS_V_CTAB needs GRNS_CONST_TABS"
-#endif
+// does R read its tables from the constant bank?
+template <class R> struct UseCT { enum { v = GRNS_CONST_TABS && R::CT }; };
 
 struct DevTabs
 {
@@ -87,6 +88,8 @@ struct DevTabs
     void commit()
     {
 #if GRNS_CONST_TABS
+        if (stage.empty())
+            return;
         if (stage.size() > GRNS_CT_WORDS)
         {
             fprintf(stderr, "constant tables need %d words (> %d): rebuild with -DGRNS_CONST_TABS=0\n",
@@ -991,62 +994,11 @@ template <class R>
 __global__ void k_edwc_table(typename R::Par par, uint32_t *buf, int nval, int ntab)
 {
     extern __shared__ uint32_t smem[];
-    CT_REBASE(par);
+    if (UseCT<R>::v)
+        CT_REBASE(par);
     R r(par, smem);
     edw_table_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, ntab);
 }
-
-// GRNS_V_GSPEC: warp g runs a copy of the chain with g a compile-time constant
-// (R::WithG<g>), so table addresses (with GRNS_V_CTAB) become constant-bank
-// immediates.  Different warps then execute different (but matching) barriers,
-// which bar.sync allows.  Only for the Yao configs (CSmall has no WithG).
-template <class R, int G, bool END = (G >= (int)R::T)>
-struct GDisp
-{
-    static __device__ __forceinline__ void chain(const typename R::Par &par, uint32_t *smem, uint32_t *blk,
-        const int16_t *dig, int hi, int lo, int top, int mixed)
-    {
-        if ((int)(threadIdx.x >> 5) == G)
-        {
-            typename R::template WithG<G> r(par, smem);
-            edw_chain_c(r, blk, dig, hi, lo, top, mixed);
-        }
-        else
-            GDisp<R, G + 1>::chain(par, smem, blk, dig, hi, lo, top, mixed);
-    }
-};
-template <class R, int G>
-struct GDisp<R, G, true>
-{
-    static __device__ __forceinline__ void chain(const typename R::Par &, uint32_t *, uint32_t *,
-        const int16_t *, int, int, int, int) {}
-};
-
-template <class R> struct IsYao { enum { v = 0 }; };
-template <int N, int S, int GC, int CB, int CC, int KW, int CNEG, int ZW, int GF>
-struct IsYao<CYao<N, S, GC, CB, CC, KW, CNEG, ZW, GF> > { enum { v = 1 }; };
-
-template <class R, int Y = IsYao<R>::v>
-struct GRun
-{
-    static __device__ __forceinline__ void chain(const typename R::Par &par, uint32_t *smem, uint32_t *blk,
-        const int16_t *dig, int hi, int lo, int top, int mixed)
-    {
-        R r(par, smem);
-        edw_chain_c(r, blk, dig, hi, lo, top, mixed);
-    }
-};
-#if GRNS_V_GSPEC
-template <class R>
-struct GRun<R, 1>
-{
-    static __device__ __forceinline__ void chain(const typename R::Par &par, uint32_t *smem, uint32_t *blk,
-        const int16_t *dig, int hi, int lo, int top, int mixed)
-    {
-        GDisp<R, 0>::chain(par, smem, blk, dig, hi, lo, top, mixed);
-    }
-};
-#endif
 
 #ifndef GRNS_LB_MINB
 #define GRNS_LB_MINB 0              // > 0: __launch_bounds__(32 T, GRNS_LB_MINB) on the chain kernel
@@ -1067,9 +1019,12 @@ k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *dig, int nval,
             grns_prof_sm[threadIdx.x >> 5][k] = 0;
     GRNS_PROF_START(gp_t);
 #endif
-    CT_REBASE(par);
-    GRun<R>::chain(par, smem, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, dig, hi, lo, top,
-        mixed);
+    if (UseCT<R>::v)
+        CT_REBASE(par);
+    {
+        R r(par, smem);
+        edw_chain_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, dig, hi, lo, top, mixed);
+    }
 #if GRNS_PROF_ON
     GRNS_PROF_MARK(gp_t, GP_TOTAL);
     if ((threadIdx.x & 31) == 0)
@@ -1079,29 +1034,6 @@ k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *dig, int nval,
 }
 
 // runner for EdwJob::run, option C: state packed block-major (EdwJob::pack_c)
-// GRNS_V_CTAB: the kernels use compile-time table offsets; make sure the staged
-// blob really has that layout (a mismatch would be silently wrong results)
-template <class R, int Y = IsYao<R>::v>
-struct CtabCheck { static void run(const typename R::Par &) {} };
-template <class R>
-struct CtabCheck<R, 1>
-{
-    static void run(const typename R::Par &p)
-    {
-#if GRNS_V_CTAB
-        if (!R::ctab_ok(p) || R::O_END > GRNS_CT_WORDS)
-        {
-            fprintf(stderr, "GRNS_V_CTAB: staged table layout does not match CYao's offsets\n");
-            exit(1);
-        }
-#else
-        (void)p;
-#endif
-    }
-};
-template <class R>
-static void ctab_check(const typename R::Par &p) { CtabCheck<R>::run(p); }
-
 template <class R>
 struct GpuCRunner
 {
@@ -1124,7 +1056,6 @@ struct GpuCRunner
         CK(cudaMalloc(&ddig, job.digcap() * sizeof(int16_t)));
         CK(cudaEventCreate(&t0)); CK(cudaEventCreate(&t1));
         smem = R::shwords() * 4;
-        ctab_check<R>(par);
         CK(cudaFuncSetAttribute(k_edwc_table<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
         CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     }
@@ -1193,9 +1124,9 @@ static void print_kernel_info(const char *name, int nthreads)
     CK(cudaFuncGetAttributes(&ft, k_edwc_table<R>));
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k_edwc_chain<R>, nthreads, R::shwords() * 4));
     printf("  %s T=%d (%d threads/block): chain %d regs, %d B stack, %d B static + %d B dynamic smem; "
-        "table %d regs, %d B stack; %d blocks/SM\n", name, (int)R::T, nthreads, fa.numRegs,
+        "table %d regs, %d B stack; %d blocks/SM; %s tables\n", name, (int)R::T, nthreads, fa.numRegs,
         (int)fa.localSizeBytes, (int)fa.sharedSizeBytes, (int)(R::shwords() * 4), ft.numRegs,
-        (int)ft.localSizeBytes, nb);
+        (int)ft.localSizeBytes, nb, UseCT<R>::v ? "constant" : "global");
 }
 
 // correctness (mode 0): N = p q, B1 small, several chunks.  Timing (mode 1):
@@ -1210,7 +1141,7 @@ static int ecmc_one(Setup &S, int mode, mpz_t p, int L, uint64_t b1, int *ran)
         return 0;
     *ran = 1;
     DevTabs t;
-    t.cmode = true;
+    t.cmode = UseCT<R>::v;
     Par dp = dpar_of(S, t, (const Par *)0);
     t.commit();
     typename R::Eng he;
@@ -1424,7 +1355,7 @@ static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
         wmax--;
 
     DevTabs t;
-    t.cmode = true;
+    t.cmode = UseCT<R>::v;
     Par dp = dpar_of(S, t, (const Par *)0);
     t.commit();
     EdwJob job;
@@ -1519,7 +1450,7 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
         wmax--;
 
     DevTabs t;
-    t.cmode = true;
+    t.cmode = UseCT<R>::v;
     Par dp = dpar_of(S, t, (const Par *)0);
     t.commit();
     EdwJob job;

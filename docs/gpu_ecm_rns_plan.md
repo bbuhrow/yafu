@@ -1126,3 +1126,41 @@ so only large within-run ratios are trusted (µs/curve, same run):
 
 Both are bit-identical (host test, all 18 configurations). Second package:
 12 variants, 3 timed repeats each (min/max), GPU idle check.
+
+### 14.4 Second experiment package (A100, idle GPU)
+
+Baseline equals 14.1 (362 / 617 / 5085 µs/curve), repeat spread < 1%. All 36
+variant/band runs passed the GPU check. µs/curve (min of 3):
+
+| variant | 512 | 1024 | 2048 |
+|---|---:|---:|---:|
+| base | 362 | 617 | 5085 |
+| C3 | 321 | 556 | 4231 |
+| C3 + COLSCAN | **215** (2 blk/SM) | **481** | 3826 |
+| C3 + COLSCAN + SQR | 218 | 485 | 3851 |
+| C3 + SQR | 326 | 554 | 4022 |
+| C3 + global tables | 246 | 594 | **1765** |
+| C3 + global + COLSCAN | 230 | 513 | 1830 |
+| C3 + 2 blk/SM | 233 | 619 | 4126 |
+| C3 + global + 2 blk/SM | 252 | 585 | 2072 |
+
+* Best per band: 512 and 1024 = C3 + COLSCAN with constant-bank tables
+  (1.69x and 1.28x); 2048 = C3 + global tables (2.88x). Rates: ~8.5, ~10.3
+  and ~9.3 MAC/clk/SM.
+* Table placement must be per band: global tables lose at 1024 (594 vs 556)
+  and win hugely at 2048 (constant-cache thrash).
+* COLSCAN lowers 512 to 163 registers, so it gets 2 blocks/SM without forcing.
+  Forcing 2 blocks/SM elsewhere does not pay (spills at 1024, worse at 2048).
+* SQR: within noise or slightly worse; the doubling overhead eats the saved
+  MACs. Not worth keeping.
+
+### 14.5 Adopted defaults
+
+* On by default: CWB, FOLD, ADDSUB, COLSCAN (each `GRNS_V_*=0` restores the
+  old code). Removed: GSPEC, CTAB (compile-time constant offsets), RW (round
+  width), SQR.
+* Table placement per configuration: `CYao::CT = (table words <=
+  GRNS_CT_MAXW)`, default 2048 words (8 KB) until the crossover package
+  (`const` vs `global` over all 10 bands) pins it. Host staging
+  (`DevTabs::cmode`) and the kernel prologue (`ct_rebase`) follow `R::CT`;
+  `grns_gpu prof` prints which placement a band uses.

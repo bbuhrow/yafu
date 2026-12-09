@@ -58,13 +58,7 @@
 #define GRNS_HDI inline
 #endif
 
-// GRNS_V_RW: most products per barrier round (4 = baseline).  2 splits each round
-// of 3-4 independent products into two, which doubles the barriers but halves the
-// gather buffers and the per-round live accumulators (more blocks per SM).
-#ifndef GRNS_V_RW
-#define GRNS_V_RW 4
-#endif
-#define GRNS_MAXR GRNS_V_RW     // products per round (gather buffer width)
+#define GRNS_MAXR 4             // products per round (gather buffer width)
 
 // The gather buffers live in the kernel's dynamic shared memory.  On the device
 // it is named directly here (every extern __shared__ array starts at the same
@@ -196,6 +190,7 @@ struct CSmall
 
     GRNS_HDI CSmall(const grns_s_t &p, uint32_t *s) : P(p), sh(s) {}
     static size_t shwords() { return (size_t)2 * GRNS_MAXR * K * 32; }
+    enum { CT = 1 };                // tables in the constant bank (grns_gpu.cu)
     static bool match(const grns_s_t &p) { return p.nB == K && p.nC == K && (K % T_) == 0; }
     static const char *kind() { return "small"; }
 
@@ -241,7 +236,7 @@ struct CSmall
     }
 
     // CNT independent products z_k = x_k * y_k (z may alias an operand)
-    template <int CNT, int SQ = 0>
+    template <int CNT>
     GRNS_HDI void mul(const CMulOp<V> (&op)[CNT]) const
     {
         const int wb = P.wb;
@@ -560,7 +555,7 @@ struct CFold<L, S, LEN, 1>
 };
 
 #ifndef GRNS_V_FOLD
-#define GRNS_V_FOLD 0
+#define GRNS_V_FOLD 1
 #endif
 
 template <int LEN, int S>
@@ -612,41 +607,6 @@ GRNS_FN void cw_chmul(uint32_t *out, const uint32_t *x, const uint32_t *y, uint3
                 ca_mac(a, x[u], y[v]);
         }
         dig[p] = ca_emit(a);
-    }
-    cw_fold<2 * S + 1, S>(dig, d, wb, mask);
-    GRNS_UNROLL
-    for (int u = 0; u < S; u++)
-        out[u] = dig[u];
-}
-
-// out = fold(x^2) (GRNS_V_SQR): the cross products x_u x_v (u < v) once, then
-// 2 cross + diagonal in a second accumulator, column by column (as GMP's
-// sqr_basecase + sqr_diag_addlsh1).  The same integer x^2 as cw_chmul(x, x),
-// so the folded result is identical.  S (S + 1) / 2 MACs instead of S^2.
-template <int S>
-GRNS_FN void cw_chsqr(uint32_t *out, const uint32_t *x, uint32_t d, int wb, uint32_t mask)
-{
-    uint32_t dig[2 * S + 1];
-    CAcc a, r;
-    ca_clear(a);
-    ca_clear(r);
-    uint32_t prev = 0;
-    GRNS_UNROLL
-    for (int p = 0; p < 2 * S + 1; p++)
-    {
-        GRNS_UNROLL
-        for (int u = 0; u < S; u++)
-        {
-            const int v = p - u;
-            if (u < v && v < S)
-                ca_mac(a, x[u], x[v]);
-        }
-        const uint32_t c = ca_emit(a);      // cross digit p (< 2^(32 (2S - 1)) in all)
-        ca_add(r, (c << 1) | (prev >> 31));
-        prev = c;
-        if ((p & 1) == 0 && p / 2 < S)
-            ca_mac(r, x[p / 2], x[p / 2]);
-        dig[p] = ca_emit(r);
     }
     cw_fold<2 * S + 1, S>(dig, d, wb, mask);
     GRNS_UNROLL
@@ -732,16 +692,13 @@ GRNS_FN void cw_row_acc(uint64_t (&c)[LEN], const uint32_t (&x)[S], const uint32
 // experiment variants of the Yao kernel (0 = the measured baseline; each one
 // computes the same integers, so results stay bit-identical)
 #ifndef GRNS_V_COLSCAN
-#define GRNS_V_COLSCAN 0
-#endif
-#ifndef GRNS_V_SQR
-#define GRNS_V_SQR 0
+#define GRNS_V_COLSCAN 1    // base-extension sums by column across all channels
 #endif
 #ifndef GRNS_V_CWB
-#define GRNS_V_CWB 0        // word size 32 / mask as compile-time constants (match() requires wb = 32)
+#define GRNS_V_CWB 1        // word size 32 / mask as compile-time constants (match() requires wb = 32)
 #endif
 #ifndef GRNS_V_ADDSUB
-#define GRNS_V_ADDSUB 0     // add / sub: unsigned 64-bit carry chains, the add folds from S + 1 words
+#define GRNS_V_ADDSUB 1     // add / sub: unsigned 64-bit carry chains, the add folds from S + 1 words
 #endif
 #if GRNS_V_CWB
 #define GRNS_YWB const int wb = 32; const uint32_t mask = 0xffffffffu; (void)wb; (void)mask
@@ -749,26 +706,17 @@ GRNS_FN void cw_row_acc(uint64_t (&c)[LEN], const uint32_t (&x)[S], const uint32
 #define GRNS_YWB const int wb = P.wb; const uint32_t mask = P.mask; (void)wb; (void)mask
 #endif
 
-#ifndef GRNS_V_CTAB
-#define GRNS_V_CTAB 0       // tables at compile-time offsets in the constant bank (device; no pointers)
-#endif
-#ifndef GRNS_V_GSPEC
-#define GRNS_V_GSPEC 0      // chain kernel specialized per warp: channel group compile-time (grns_gpu.cu)
-#endif
-#if GRNS_V_CTAB && defined(__CUDACC__)
-#ifndef GRNS_CT_WORDS
-#define GRNS_CT_WORDS 15360         // 60 KB of the 64 KB bank (kernel params live in bank 0)
-#endif
-__constant__ uint32_t c_rnstab[GRNS_CT_WORDS];
-#define GRNS_CT_DECLARED 1
-#endif
-#if GRNS_V_CTAB && defined(__CUDA_ARCH__)
-#define YT(f) (c_rnstab + O_##f)
-#else
-#define YT(f) (P.f)
+// Table placement per configuration: the tables go to the constant bank when
+// they total at most GRNS_CT_MAXW words, else to global memory (read through
+// L1).  The constant cache serves a warp-uniform address in one go but thrashes
+// once the tables outgrow it (A100: 2048-bit band, 10 KB, 2.4x slower than
+// global; 1024-bit band, 3.3 KB, 7% faster than global).  See
+// docs/gpu_ecm_rns_plan.md 14.4.
+#ifndef GRNS_CT_MAXW
+#define GRNS_CT_MAXW 2048
 #endif
 
-template <int N, int S, int GC_, int CB, int CC, int KW, int CNEG, int ZW, int GF = -1>
+template <int N, int S, int GC_, int CB, int CC, int KW, int CNEG, int ZW>
 struct CYao
 {
     enum {
@@ -781,13 +729,8 @@ struct CYao
     typedef CV<NW, X::LN> V;
     typedef grns_y_t Par;
     typedef YEng Eng;
-    // GRNS_V_GSPEC: the same type with the warp's channel group fixed at compile time
-    template <int G2>
-    using WithG = CYao<N, S, GC_, CB, CC, KW, CNEG, ZW, G2>;
-    static GRNS_HDI int grp(int sl) { return GF >= 0 ? GF : X::grp(sl); }
-
-    // word offsets of the tables in the constant blob (dev_engine's staging
-    // order in grns_gpu.cu, starting at 0); used by GRNS_V_CTAB
+    // word offsets of the tables as dev_engine stages them (grns_gpu.cu);
+    // O_END = total table words, which decides the placement (CT)
     enum {
         O_db = 0, O_dc = N, O_zB = 2 * N, O_zC = 3 * N, O_Bt = 4 * N,
         O_Ct = O_Bt + N * N * CB, O_F1 = O_Ct + N * N * CC, O_G1 = O_F1 + N * S * S,
@@ -795,15 +738,7 @@ struct CYao
         O_Eb = O_Kb + N * KW, O_Ec = O_Eb + N * (S + 1), O_BrN = O_Ec + N * (S + 1),
         O_Cr = O_BrN + N, O_END = O_Cr + N
     };
-    // host: do the staged offsets of a device parameter block match?
-    static bool ctab_ok(const grns_y_t &d)
-    {
-#define CTOK(f) ((uintptr_t)d.f == (uintptr_t)O_##f)
-        return CTOK(db) && CTOK(dc) && CTOK(zB) && CTOK(zC) && CTOK(Bt) && CTOK(Ct) && CTOK(F1) &&
-            CTOK(G1) && CTOK(G2) && CTOK(negMC) && CTOK(Kb) && CTOK(Eb) && CTOK(Ec) && CTOK(BrN) &&
-            CTOK(Cr);
-#undef CTOK
-    }
+    enum { CT = (O_END <= GRNS_CT_MAXW) };
 
     const grns_y_t &P;
     uint32_t *sh;
@@ -834,7 +769,7 @@ struct CYao
         GRNS_YWB;
         for (int sl = 0; sl < X::LN; sl++)
         {
-            const int g = grp(sl);
+            const int g = X::grp(sl);
             GRNS_UNROLL
             for (int base = 0; base < 2; base++)
             {
@@ -842,13 +777,13 @@ struct CYao
                 for (int c = 0; c < GC; c++)
                 {
                     const int ch = g * GC + c, off = base * GC * S + c * S;
-                    const uint32_t d = base ? YT(dc)[ch] : YT(db)[ch];
+                    const uint32_t d = base ? P.dc[ch] : P.db[ch];
                     uint32_t dig[S + 2];
 #if GRNS_V_ADDSUB
                     if (SUB)
                     {
                         // (x + E) - y, E = Eb / Ec (S + 1 words): the same integer
-                        const uint32_t *E = (base ? YT(Ec) : YT(Eb)) + ch * (S + 1);
+                        const uint32_t *E = (base ? P.Ec : P.Eb) + ch * (S + 1);
                         uint32_t a2[S + 2];
                         uint64_t v = 0;
                         GRNS_UNROLL
@@ -890,7 +825,7 @@ struct CYao
 #else
                     if (SUB)
                     {
-                        const uint32_t *E = (base ? YT(Ec) : YT(Eb)) + ch * (S + 1);
+                        const uint32_t *E = (base ? P.Ec : P.Eb) + ch * (S + 1);
                         int64_t carry = 0;
                         GRNS_UNROLL
                         for (int t = 0; t < S + 2; t++)
@@ -929,7 +864,7 @@ struct CYao
     GRNS_HDI void add(V &z, const V &x, const V &y) const { addsub<0>(z, x, y); }
     GRNS_HDI void sub(V &z, const V &x, const V &y) const { addsub<1>(z, x, y); }
 
-    template <int CNT, int SQ = 0>
+    template <int CNT>
     GRNS_HDI void mul(const CMulOp<V> (&op)[CNT]) const
     {
         GRNS_YWB;
@@ -942,7 +877,7 @@ struct CYao
         // phase 1: xi_i = fold(fold(x_i y_i) f1_i) -> shared; C channel products kept
         for (int sl = 0; sl < X::LN; sl++)
         {
-            const int g = grp(sl), ln = X::lane(sl);
+            const int g = X::grp(sl), ln = X::lane(sl);
             GRNS_UNROLL
             for (int k = 0; k < CNT; k++)
             {
@@ -953,24 +888,14 @@ struct CYao
                     const int ch = g * GC + c;
                     uint32_t a[S];
                     uint32_t dg[S + 2];
-#if GRNS_V_SQR
-                    if (SQ)
-                        cw_chsqr<S>(a, &x.w[sl][c * S], YT(db)[ch], wb, mask);
-                    else
-#endif
-                    cw_chmul<S>(a, &x.w[sl][c * S], &y.w[sl][c * S], YT(db)[ch], wb, mask);
-                    cw_cmul_dig<S, 1>(dg, a, YT(F1) + ch * S * S, nullptr, nullptr);
-                    cw_fold<S + 2, S>(dg, YT(db)[ch], wb, mask);
+                    cw_chmul<S>(a, &x.w[sl][c * S], &y.w[sl][c * S], P.db[ch], wb, mask);
+                    cw_cmul_dig<S, 1>(dg, a, P.F1 + ch * S * S, nullptr, nullptr);
+                    cw_fold<S + 2, S>(dg, P.db[ch], wb, mask);
                     GRNS_UNROLL
                     for (int t = 0; t < S; t++)
                         s1[(k * N * S + ch * S + t) * 32 + ln] = dg[t];
-#if GRNS_V_SQR
-                    if (SQ)
-                        cw_chsqr<S>(tC[sl][k][c], &x.w[sl][GC * S + c * S], YT(dc)[ch], wb, mask);
-                    else
-#endif
                     cw_chmul<S>(tC[sl][k][c], &x.w[sl][GC * S + c * S], &y.w[sl][GC * S + c * S],
-                        YT(dc)[ch], wb, mask);
+                        P.dc[ch], wb, mask);
                 }
                 urb[sl][k] = x.w[sl][NW - 1] * y.w[sl][NW - 1] * P.MBinv_r;
             }
@@ -983,7 +908,7 @@ struct CYao
         //          xi'_j = fold(fold(x'_j y'_j) g1_j + Q_j g2_j) -> shared
         for (int sl = 0; sl < X::LN; sl++)
         {
-            const int g = grp(sl), ln = X::lane(sl);
+            const int g = X::grp(sl), ln = X::lane(sl);
             GRNS_UNROLL
             for (int k = 0; k < CNT; k++)
             {
@@ -996,8 +921,8 @@ struct CYao
 #if GRNS_V_COLSCAN
                     if (c == 0)
                         for (int i = 0; i < N; i++)
-                            ur += s1[(k * N * S + i * S) * 32 + ln] * YT(BrN)[i];
-                    cw_colscan<N, S, CB>(qd, s1 + k * N * S * 32 + ln, YT(Bt) + j * CB, N * CB);
+                            ur += s1[(k * N * S + i * S) * 32 + ln] * P.BrN[i];
+                    cw_colscan<N, S, CB>(qd, s1 + k * N * S * 32 + ln, P.Bt + j * CB, N * CB);
 #else
                     uint64_t q[LENQ];
                     cw_clear(q);
@@ -1009,19 +934,19 @@ struct CYao
                             xw[t] = s1[(k * N * S + i * S + t) * 32 + ln];
                         GRNS_UNROLL
                         for (int kk = 0; kk < CB; kk++)
-                            bt[kk] = YT(Bt)[(i * N + j) * CB + kk];
+                            bt[kk] = P.Bt[(i * N + j) * CB + kk];
                         if (c == 0)
-                            ur += xw[0] * YT(BrN)[i];
+                            ur += xw[0] * P.BrN[i];
                         cw_row_acc<S, CB>(q, xw, bt);
                     }
                     cw_norm(qd, q, wb, mask);
 #endif
-                    cw_shl(qd, (int)YT(zB)[j], wb, mask);
-                    cw_fold<LENQ, S>(qd, YT(dc)[j], wb, mask);
+                    cw_shl(qd, (int)P.zB[j], wb, mask);
+                    cw_fold<LENQ, S>(qd, P.dc[j], wb, mask);
 
                     uint32_t dg[S + 2];
-                    cw_cmul_dig<S, 2>(dg, tC[sl][k][c], YT(G1) + j * S * S, qd, YT(G2) + j * S * S);
-                    cw_fold<S + 2, S>(dg, YT(dc)[j], wb, mask);
+                    cw_cmul_dig<S, 2>(dg, tC[sl][k][c], P.G1 + j * S * S, qd, P.G2 + j * S * S);
+                    cw_fold<S + 2, S>(dg, P.dc[j], wb, mask);
                     GRNS_UNROLL
                     for (int t = 0; t < S; t++)
                     {
@@ -1040,13 +965,13 @@ struct CYao
         //          U_i = fold(+-(sum_j xi'_j |C_j|~ << zC_i) + alpha' |-M_C|_{b_i})
         for (int sl = 0; sl < X::LN; sl++)
         {
-            const int g = grp(sl), ln = X::lane(sl);
+            const int g = X::grp(sl), ln = X::lane(sl);
             GRNS_UNROLL
             for (int k = 0; k < CNT; k++)
             {
                 uint32_t sr = 0;
                 for (int j = 0; j < N; j++)
-                    sr += s2[(k * N * S + j * S) * 32 + ln] * YT(Cr)[j];
+                    sr += s2[(k * N * S + j * S) * 32 + ln] * P.Cr[j];
                 const uint32_t alpha = ((sr - ur2[sl][k]) * P.MCinv_r) & mask;
                 GRNS_UNROLL
                 for (int c = 0; c < GC; c++)
@@ -1054,7 +979,7 @@ struct CYao
                     const int i = g * GC + c;
                     uint32_t dig[LENU];
 #if GRNS_V_COLSCAN
-                    cw_colscan<N, S, CC>(dig, s2 + k * N * S * 32 + ln, YT(Ct) + i * CC, N * CC);
+                    cw_colscan<N, S, CC>(dig, s2 + k * N * S * 32 + ln, P.Ct + i * CC, N * CC);
 #else
                     uint64_t u[LENU];
                     cw_clear(u);
@@ -1066,19 +991,19 @@ struct CYao
                             sw[t] = s2[(k * N * S + j * S + t) * 32 + ln];
                         GRNS_UNROLL
                         for (int kk = 0; kk < CC; kk++)
-                            ct[kk] = YT(Ct)[(j * N + i) * CC + kk];
+                            ct[kk] = P.Ct[(j * N + i) * CC + kk];
                         cw_row_acc<S, CC>(u, sw, ct);
                     }
                     cw_norm(dig, u, wb, mask);
 #endif
-                    cw_shl(dig, (int)YT(zC)[i], wb, mask);
+                    cw_shl(dig, (int)P.zC[i], wb, mask);
                     if (CNEG)
                     {
                         int64_t borrow = 0;     // dig = K_i - dig (a borrow = setup bug, ignored)
                         GRNS_UNROLL
                         for (int t = 0; t < LENU; t++)
                         {
-                            int64_t v = (int64_t)((t < KW) ? YT(Kb)[i * KW + t] : 0) - dig[t] - borrow;
+                            int64_t v = (int64_t)((t < KW) ? P.Kb[i * KW + t] : 0) - dig[t] - borrow;
                             borrow = (v < 0);
                             dig[t] = (uint32_t)((uint64_t)v & mask);
                         }
@@ -1091,11 +1016,11 @@ struct CYao
                         {
                             ca_add(r, dig[t]);
                             if (t < S)
-                                ca_mac(r, alpha, YT(negMC)[i * S + t]);
+                                ca_mac(r, alpha, P.negMC[i * S + t]);
                             dig[t] = ca_emit(r);
                         }
                     }
-                    cw_fold<LENU, S>(dig, YT(db)[i], wb, mask);
+                    cw_fold<LENU, S>(dig, P.db[i], wb, mask);
                     GRNS_UNROLL
                     for (int t = 0; t < S; t++)
                         op[k].z->w[sl][c * S + t] = dig[t];
@@ -1107,41 +1032,15 @@ struct CYao
     }
 };
 
-#undef YT
-
 // ---------------------------------------------------------------------------
 // point operations (mirror grns_edw_ops.h, one 32-curve block, round structure)
 // ---------------------------------------------------------------------------
 
-// one round of CNT independent products, split into rounds of at most GRNS_MAXR.
-// Indices are compile-time (OFF), so every operand stays a known register array.
-template <class R, int CNT, int SQ, int OFF = 0, int W = ((CNT - OFF) < GRNS_MAXR ? (CNT - OFF) : GRNS_MAXR)>
-struct CMulR
-{
-    static GRNS_HDI void run(const R &r, const CMulOp<typename R::V> (&o)[CNT])
-    {
-        CMulOp<typename R::V> h[W];
-        GRNS_UNROLL
-        for (int k = 0; k < W; k++)
-            h[k] = o[OFF + k];
-        r.template mul<W, SQ>(h);
-        CMulR<R, CNT, SQ, OFF + W>::run(r, o);
-    }
-};
-template <class R, int CNT, int SQ, int OFF>
-struct CMulR<R, CNT, SQ, OFF, 0>
-{
-    static GRNS_HDI void run(const R &, const CMulOp<typename R::V> (&)[CNT]) {}
-};
-// SQ = 1: every product of the round is a square (x == y); GRNS_V_SQR uses it
-template <class R, int CNT, int SQ = 0>
+// one round of CNT independent products (CNT <= GRNS_MAXR)
+template <class R, int CNT>
 GRNS_HDI void cmul_r(const R &r, const CMulOp<typename R::V> (&o)[CNT])
 {
-#if GRNS_MAXR >= 4
-    r.template mul<CNT, SQ>(o);     // baseline: one round, as before
-#else
-    CMulR<R, CNT, SQ>::run(r, o);
-#endif
+    r.template mul<CNT>(o);
 }
 
 // Q (4 values X Y Z T) = 2 Q, in place.  Round 1 {X^2, Y^2, Z^2, (X+Y)^2},
@@ -1155,7 +1054,7 @@ GRNS_HDI void edw_dbl_c(const R &r, typename R::V *Q, int want_t)
     {
         CMulOp<V> o[4] = { { &A, &Q[EDW_X], &Q[EDW_X] }, { &B, &Q[EDW_Y], &Q[EDW_Y] },
             { &zz, &Q[EDW_Z], &Q[EDW_Z] }, { &Sq, &u, &u } };
-        cmul_r<R, 4, 1>(r, o);
+        cmul_r(r, o);
     }
     r.add(C, zz, zz);
     r.add(H, A, B);

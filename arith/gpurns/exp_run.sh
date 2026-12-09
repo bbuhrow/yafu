@@ -28,20 +28,12 @@ cd "$(dirname "$0")"
 
 # name | bands | flags      (every variant is bit-identical to base by construction;
 #                            the -check run verifies that on the GPU)
-C3="-DGRNS_V_CWB=1 -DGRNS_V_FOLD=1 -DGRNS_V_ADDSUB=1"
+# Table placement crossover: the same (default) kernels with every band's tables
+# in the constant bank, and with every band's tables in global memory.
+ALLB="256 512 640 768 896 1024 1280 1536 1792 2048"
 VARIANTS=(
-"base       |512 1024 2048|"
-"c3         |512 1024 2048|$C3"
-"glob       |512 1024 2048|-DGRNS_CONST_TABS=0"
-"c3glob     |512 1024 2048|$C3 -DGRNS_CONST_TABS=0"
-"c3lb2      |512 1024 2048|$C3 -DGRNS_LB_MINB=2"
-"c3gllb2    |512 1024 2048|$C3 -DGRNS_CONST_TABS=0 -DGRNS_LB_MINB=2"
-"c3cs       |512 1024 2048|$C3 -DGRNS_V_COLSCAN=1"
-"c3sq       |512 1024 2048|$C3 -DGRNS_V_SQR=1"
-"c3cssq     |512 1024 2048|$C3 -DGRNS_V_COLSCAN=1 -DGRNS_V_SQR=1"
-"c3glcs     |512 1024 2048|$C3 -DGRNS_CONST_TABS=0 -DGRNS_V_COLSCAN=1"
-"c3glcssq   |512 1024 2048|$C3 -DGRNS_CONST_TABS=0 -DGRNS_V_COLSCAN=1 -DGRNS_V_SQR=1"
-"c3glcssqlb |512 1024 2048|$C3 -DGRNS_CONST_TABS=0 -DGRNS_V_COLSCAN=1 -DGRNS_V_SQR=1 -DGRNS_LB_MINB=2"
+"const      |$ALLB|-DGRNS_CT_MAXW=1000000"
+"global     |$ALLB|-DGRNS_CT_MAXW=0"
 )
 
 trim() { local x="$*"; x="${x#"${x%%[![:space:]]*}"}"; echo "${x%"${x##*[![:space:]]}"}"; }
@@ -106,7 +98,7 @@ if [ "${nb:-0}" -gt 0 ] || [ "${ub:-0}" -gt 5 ]; then
 fi
 chain_us() { sed -n 's/.*, \([0-9.]*\) us\/curve chain.*/\1/p' "$1"; }
 SUM="$OUT/summary.txt"
-printf "%-10s %5s  %-6s %5s %6s %4s %10s %10s  %s\n" variant band check regs stack blk "min us/c" "max us/c" "other procs/util% at start" > "$SUM"
+printf "%-10s %5s  %-6s %-8s %5s %6s %4s %10s %10s  %s\n" variant band check tables regs stack blk "min us/c" "max us/c" "other procs/util% at start" > "$SUM"
 for v in "${VARIANTS[@]}"; do
     IFS='|' read -r name bands flags <<< "$v"
     name=$(trim "$name"); want "$name" || continue
@@ -128,9 +120,10 @@ for v in "${VARIANTS[@]}"; do
         kl=$(grep "threads/block): chain" "$f" | tail -1)
         regs=$(echo "$kl" | sed -n 's/.*chain \([0-9]*\) regs.*/\1/p')
         stk=$(echo "$kl" | sed -n 's/.*regs, \([0-9]*\) B stack.*/\1/p')
+        tb=$(echo "$kl" | sed -n 's/.*; \([a-z]*\) tables.*/\1/p')
         blk=$(echo "$kl" | sed -n 's/.* \([0-9]*\) blocks\/SM.*/\1/p')
         mn=$(chain_us "$f" | sort -g | head -1); mx=$(chain_us "$f" | sort -g | tail -1)
-        printf "%-10s %5s  %-6s %5s %6s %4s %10s %10s  %s\n" "$name" "$b" "${chk:-?}" "${regs:-?}" "${stk:-?}" \
+        printf "%-10s %5s  %-6s %-8s %5s %6s %4s %10s %10s  %s\n" "$name" "$b" "${chk:-?}" "${tb:-?}" "${regs:-?}" "${stk:-?}" \
             "${blk:-?}" "${mn:-?}" "${mx:-?}" "$nb/$ub" >> "$SUM"
     done
 done
