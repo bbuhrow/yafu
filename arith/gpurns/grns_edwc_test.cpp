@@ -14,6 +14,7 @@
 #include <string.h>
 #include "grns_edw_drv.h"
 #include "grns_edw_ops_c.h"
+#include "gmont_ops_c.h"
 
 template <class R>
 struct HostCRunner
@@ -24,20 +25,20 @@ struct HostCRunner
     size_t stride;
     HostCRunner(EdwJob &j, const typename R::Par &p) : job(j), par(p)
     {
-        job.pack_c(cbuf, job.buf.data(), R::T);
-        sh.assign(R::shwords(), 0);
-        stride = (size_t)job.nval * R::T * R::NW * 32;
+        job.pack_r<R>(cbuf, job.buf.data());
+        sh.assign(R::shwords() + 1, 0);
+        stride = R::blk_words(job.nval);
     }
     void table(int ntab)
     {
         R r(par, sh.data());
-        for (int b = 0; b < job.L / 32; b++)
+        for (int b = 0; b < job.L / R::CPB; b++)
             edw_table_c(r, cbuf.data() + b * stride, ntab);
     }
     void chain(const int16_t *dig, int top)
     {
         R r(par, sh.data());
-        for (int b = 0; b < job.L / 32; b++)
+        for (int b = 0; b < job.L / R::CPB; b++)
             edw_chain_c(r, cbuf.data() + b * stride, dig, top, 0, top, job.mixed);
     }
 };
@@ -56,7 +57,7 @@ static int run_c(EdwJob &job, Setup &, const typename R::Par &par, const std::ve
     HostCRunner<R> cr(job, par);
     job.run(cr);
     std::vector<uint32_t> cbuf(job.words());
-    job.unpack_c(cbuf.data(), cr.cbuf.data(), R::T);
+    job.unpack_r<R>(cbuf.data(), cr.cbuf.data());
     for (int l = 0; l < job.L; l++)
     {
         for (int idx = 0; idx < job.nval; idx++)
@@ -90,7 +91,7 @@ static int run_c(EdwJob &job, Setup &, const typename R::Par &par, const std::ve
     if (nd || nmis || !nfound)
         bad = 1;
     printf("  %-5s T=%2d (%3d slots/block, %2d words/value/thread): %s  (%d lanes differ, p found %d, "
-        "factor test disagree %d)\n", R::kind(), (int)R::T, (int)R::X::LN, (int)R::NW,
+        "factor test disagree %d)\n", R::kind(), (int)R::T, (int)R::TPB, (int)R::NW,
         bad ? "FAILED" : "ok, bit-identical", nd, nfound, nmis);
     return bad;
 }
@@ -173,7 +174,7 @@ int main(int argc, char **argv)
         printf("\nall option-C Yao bands vs option A:\n");
         for (size_t bi = 0; bi < sizeof(bands) / sizeof(bands[0]); bi++)
         {
-            Cfg c; c.yao = 1; c.wb = 32; c.bits = bands[bi]; c.n = 0;
+            Cfg c; c.yao = 1; c.wb = 32; c.bits = bands[bi]; c.n = 0; c.mont = 0;
             Setup S;
             mpz_t N, p;
             mpz_inits(N, p, NULL);
@@ -200,6 +201,63 @@ int main(int argc, char **argv)
             S.done();
             mpz_clears(N, p, NULL);
         }
+    }
+
+    // every CIOS configuration (GMONT_CONFIGS): the full-size (fs = 1) and the
+    // two-spare-bit (fs = 0) modulus of each L, vs option A on the MEng
+    // reference (gmont.h).  128 lanes: a whole number of blocks for any TPI.
+    {
+        printf("\nall CIOS configurations vs option A (MEng):\n");
+        const int ML = 128;
+        static const int ls[] = { 4, 8, 12, 16, 20, 24, 28, 32 };
+        for (size_t li = 0; li < sizeof(ls) / sizeof(ls[0]); li++)
+            for (int fs = 0; fs < 2; fs++)
+            {
+                Cfg c; c.yao = 0; c.wb = 32; c.n = 0; c.mont = 1;
+                c.bits = fs ? 32 * ls[li] : 32 * ls[li] - 2;
+                int mL, mfs, mtpi;
+                if (!gmont_choose(c.bits, &mL, &mfs, &mtpi) || mL != ls[li])
+                    continue;                       // L not compiled in (GMONT_LSEL)
+                Setup S;
+                mpz_t N, p;
+                mpz_inits(N, p, NULL);
+                edw_make_pq(N, p, c.bits, 25, rs);
+                if (!S.init_n(c, N))
+                {
+                    printf("no CIOS setup for %d bits\n", c.bits);
+                    bad++;
+                    mpz_clears(N, p, NULL);
+                    continue;
+                }
+                EdwJob job;
+                job.init(S, ML, 6, 400, 512, 2);
+                std::vector<uint32_t> abuf = job.buf;
+                MEng e = S.m_eng();
+                HostRunner<MEng> hr(e, job, abuf.data(), 0, ML);
+                job.run(hr);
+                const gmont_par &P = S.mctx->P;
+                printf("%s:\n", S.name);
+#define X(l, t, f) if (CMont<l, t, f>::match(P)) bad += run_c<CMont<l, t, f> >(job, S, P, abuf, p);
+                GMONT_CONFIGS(X)
+#undef X
+                // every other TPI for this L, so each split is checked on the host
+#define X2(t) if (ls[li] % (t) == 0 && ls[li] / (t) >= 2) { \
+                    if (fs == 0 && ls[li] == L_) bad += run_c<CMont<L_, t, 0> >(job, S, P, abuf, p); \
+                    if (fs == 1 && ls[li] == L_) bad += run_c<CMont<L_, t, 1> >(job, S, P, abuf, p); }
+#define L_ 8
+                X2(2) X2(4)
+#undef L_
+#define L_ 16
+                X2(1) X2(4) X2(8)
+#undef L_
+#define L_ 32
+                X2(1) X2(2) X2(8) X2(16)
+#undef L_
+#undef X2
+                job.done();
+                S.done();
+                mpz_clears(N, p, NULL);
+            }
     }
 
     printf("grns_edwc_test: %s\n", bad ? "FAILED" : "PASSED");

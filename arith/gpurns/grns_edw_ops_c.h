@@ -146,8 +146,9 @@ struct CMulOp
 // memory access shared by both regimes
 // ---------------------------------------------------------------------------
 
+// The RNS engines' layout: block-major, lane = curve, warp = channel group.
 template <class R>
-GRNS_HDI void cm_load(const R &, typename R::V &v, const uint32_t *blk, int idx)
+GRNS_HDI void rns_load(typename R::V &v, const uint32_t *blk, int idx)
 {
     typedef Cx<R::T> X;
     for (int sl = 0; sl < X::LN; sl++)
@@ -160,7 +161,7 @@ GRNS_HDI void cm_load(const R &, typename R::V &v, const uint32_t *blk, int idx)
 }
 
 template <class R>
-GRNS_HDI void cm_store(const R &, const typename R::V &v, uint32_t *blk, int idx)
+GRNS_HDI void rns_store(const typename R::V &v, uint32_t *blk, int idx)
 {
     typedef Cx<R::T> X;
     for (int sl = 0; sl < X::LN; sl++)
@@ -171,6 +172,28 @@ GRNS_HDI void cm_store(const R &, const typename R::V &v, uint32_t *blk, int idx
             p[(size_t)w * 32] = v.w[sl][w];
     }
 }
+
+// The curve code loads / stores state through the engine, which owns the
+// layout (block = R::CPB curves on R::TPB threads, R::blk_words(nval) words).
+template <class R>
+GRNS_HDI void cm_load(const R &r, typename R::V &v, const uint32_t *blk, int idx)
+{
+    r.load(v, blk, idx);
+}
+
+template <class R>
+GRNS_HDI void cm_store(const R &r, const typename R::V &v, uint32_t *blk, int idx)
+{
+    r.store(v, blk, idx);
+}
+
+// block shape and layout members shared by the RNS engines (T warps, lane = curve)
+#define GRNS_RNS_LAYOUT(SELF)                                                       \
+    enum { TPB = 32 * T, CPB = 32, MONT = 0 };                                      \
+    static GRNS_HDI size_t blk_words(int nval) { return (size_t)nval * T * NW * 32; } \
+    GRNS_HDI void load(V &v, const uint32_t *blk, int idx) const { rns_load<SELF>(v, blk, idx); } \
+    GRNS_HDI void store(const V &v, uint32_t *blk, int idx) const { rns_store<SELF>(v, blk, idx); } \
+    template <int CNT> GRNS_HDI void sqr(const CMulOp<V> (&o)[CNT]) const { this->template mul<CNT>(o); }
 
 // ---------------------------------------------------------------------------
 // small regime: K channels per base, T warps, CPT = K / T channels each
@@ -193,6 +216,8 @@ struct CSmall
     enum { CT = 1 };                // tables in the constant bank (grns_gpu.cu)
     static bool match(const grns_s_t &p) { return p.nB == K && p.nC == K && (K % T_) == 0; }
     static const char *kind() { return "small"; }
+    static double macs(const grns_s_t &p) { return 2.0 * p.nB * p.nB + 4.0 * p.nB; }  // rough
+    GRNS_RNS_LAYOUT(CSmall)
 
     GRNS_HDI void add(V &z, const V &x, const V &y) const
     {
@@ -746,6 +771,13 @@ struct CYao
     GRNS_HDI CYao(const grns_y_t &p, uint32_t *s) : P(p), sh(s) {}
     static size_t shwords() { return (size_t)2 * GRNS_MAXR * N * S * 32; }
     static const char *kind() { return "yao"; }
+    // MACs per product (folds and add/sub not counted): channel products and the
+    // F1 / G1 G2 constant products, the two extensions, alpha'
+    static double macs(const grns_y_t &p)
+    {
+        return 5.0 * p.n * p.s * p.s + (double)p.n * p.n * p.s * (p.cB + p.cC) + (double)p.n * p.s;
+    }
+    GRNS_RNS_LAYOUT(CYao)
     static bool match(const grns_y_t &p)
     {
         if (p.n != N || p.s != S || p.cB != CB || p.cC != CC || p.kw != KW || p.cneg != CNEG ||
@@ -1043,6 +1075,14 @@ GRNS_HDI void cmul_r(const R &r, const CMulOp<typename R::V> (&o)[CNT])
     r.template mul<CNT>(o);
 }
 
+// a round of CNT squarings (o[k].x == o[k].y); engines without a squaring
+// product forward to mul
+template <class R, int CNT>
+GRNS_HDI void csqr_r(const R &r, const CMulOp<typename R::V> (&o)[CNT])
+{
+    r.template sqr<CNT>(o);
+}
+
 // Q (4 values X Y Z T) = 2 Q, in place.  Round 1 {X^2, Y^2, Z^2, (X+Y)^2},
 // channel-local add/sub, round 2 {E F, G H, F G, [E H]}.  Bounds as edw_dbl.
 template <class R>
@@ -1054,7 +1094,7 @@ GRNS_HDI void edw_dbl_c(const R &r, typename R::V *Q, int want_t)
     {
         CMulOp<V> o[4] = { { &A, &Q[EDW_X], &Q[EDW_X] }, { &B, &Q[EDW_Y], &Q[EDW_Y] },
             { &zz, &Q[EDW_Z], &Q[EDW_Z] }, { &Sq, &u, &u } };
-        cmul_r(r, o);
+        csqr_r(r, o);
     }
     r.add(C, zz, zz);
     r.add(H, A, B);

@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <gmp.h>
 #include "grns.h"
+#include "gmont.h"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define GRNS_HD __host__ __device__
@@ -44,12 +45,15 @@ struct YEng
 struct Cfg
 {
     int yao, wb, bits, n;       // n = 0: cost-model choice
+    int mont;                   // 1: CIOS Montgomery (gmont.h); L / fs / TPI chosen from bits
 };
 
 // one configured engine (host tables) and its context
 struct Setup
 {
     int yao, nw, k, maxalpha;
+    int mont, mL, mfs, mtpi;    // CIOS Montgomery setup (mont = 1): L words, fs, TPI
+    gmont_ctx *mctx;
     grns_s_fixed_t *sfx; grns_s_ctx_t *sctx;
     grns_y_fixed_t *yfx; grns_y_ctx_t *yctx;
     char name[96];
@@ -57,7 +61,18 @@ struct Setup
     bool fixed(const Cfg &c)
     {
         yao = c.yao;
+        mont = c.mont;
+        mctx = NULL;
         sfx = NULL; sctx = NULL; yfx = NULL; yctx = NULL;
+        if (mont)
+        {
+            yao = 0;
+            if (!gmont_choose(c.bits, &mL, &mfs, &mtpi))
+                return false;
+            nw = mL; k = 1; maxalpha = 0;
+            sprintf(name, "mont        %5d bits L=%2d TPI=%2d fs=%d", c.bits, mL, mtpi, mfs);
+            return true;
+        }
         if (yao)
         {
             int n = c.n ? c.n : grns_y_choose_n(c.bits, c.wb);
@@ -90,11 +105,13 @@ struct Setup
             mpz_urandomb(N, rs, (mp_bitcnt_t)c.bits);
             mpz_setbit(N, (mp_bitcnt_t)(c.bits - 1));
             mpz_setbit(N, 0);
-            if (yao)
+            if (mont)
+                mctx = gmont_ctx_new(N, mL, mfs);
+            else if (yao)
                 yctx = grns_y_ctx_init(yfx, N);
             else
                 sctx = grns_s_ctx_init(sfx, N);
-        } while (yao ? yctx == NULL : sctx == NULL);
+        } while (mont ? mctx == NULL : yao ? yctx == NULL : sctx == NULL);
         mpz_clear(N);
         return true;
     }
@@ -103,11 +120,13 @@ struct Setup
     {
         if (!fixed(c))
             return false;
-        if (yao)
+        if (mont)
+            mctx = gmont_ctx_new(N, mL, mfs);
+        else if (yao)
             yctx = grns_y_ctx_init(yfx, N);
         else
             sctx = grns_s_ctx_init(sfx, N);
-        if (yao ? yctx == NULL : sctx == NULL)
+        if (mont ? mctx == NULL : yao ? yctx == NULL : sctx == NULL)
         {
             done();
             return false;
@@ -116,15 +135,28 @@ struct Setup
     }
     void done()
     {
+        if (mctx) gmont_ctx_free(mctx);
+        mctx = NULL;
         if (yctx) grns_y_ctx_free(yctx);
         if (yfx) grns_y_fixed_free(yfx);
         if (sctx) grns_s_ctx_free(sctx);
         if (sfx) grns_s_fixed_free(sfx);
         sfx = NULL; sctx = NULL; yfx = NULL; yctx = NULL;
     }
-    mpz_srcptr N() { return yao ? yctx->N : sctx->N; }
-    void to_monty(uint32_t *x, mpz_t a) { if (yao) grns_y_to_monty(yctx, x, a); else grns_s_to_monty(sctx, x, a); }
-    void from_monty(mpz_t a, const uint32_t *x) { if (yao) grns_y_from_monty(yctx, a, x); else grns_s_from_monty(sctx, a, x); }
+    mpz_srcptr N() { return mont ? mctx->N : yao ? yctx->N : sctx->N; }
+    void to_monty(uint32_t *x, mpz_t a)
+    {
+        if (mont) gmont_to_monty(mctx, x, a);
+        else if (yao) grns_y_to_monty(yctx, x, a);
+        else grns_s_to_monty(sctx, x, a);
+    }
+    void from_monty(mpz_t a, const uint32_t *x)
+    {
+        if (mont) gmont_from_monty(mctx, a, x);
+        else if (yao) grns_y_from_monty(yctx, a, x);
+        else grns_s_from_monty(sctx, a, x);
+    }
+    MEng m_eng() { MEng e; e.P = mctx->P; return e; }
     int check(const uint32_t *x, int bm) { return yao ? grns_y_check(yctx, x, bm) : grns_s_check(sctx, x, bm); }
     SEng s_eng() { SEng e; e.P = sctx->P; return e; }
     YEng y_eng() { YEng e; e.P = yctx->P; return e; }

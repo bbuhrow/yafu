@@ -281,6 +281,58 @@ struct EdwJob
                             dst[l] = src[l];
                     }
     }
+    // ---- CIOS state (gmont_ops_c.h): blocks of tpb threads, tpi threads per
+    // curve, cpb = tpb / tpi curves; word w (of W = nw / tpi) of value idx of
+    // thread s (curve s / tpi, rank s % tpi) of block b is at
+    //   c[((b * nval + idx) * W + w) * tpb + s]
+    // L must be a multiple of cpb.
+    size_t words_m(int tpi, int tpb) const { return (size_t)(L / (tpb / tpi)) * nval * (nw / tpi) * tpb; }
+    template <bool PACK>
+    void xfer_m(uint32_t *a, uint32_t *c, int tpi, int tpb) const
+    {
+        const int cpb = tpb / tpi, W = nw / tpi;
+        for (int b = 0; b < L / cpb; b++)
+            for (int idx = 0; idx < nval; idx++)
+                for (int w = 0; w < W; w++)
+                    for (int s = 0; s < tpb; s++)
+                    {
+                        uint32_t *pa = a + ((size_t)idx * nw + (s % tpi) * W + w) * L + b * cpb + s / tpi;
+                        uint32_t *pc = c + (((size_t)b * nval + idx) * W + w) * tpb + s;
+                        if (PACK)
+                            *pc = *pa;
+                        else
+                            *pa = *pc;
+                    }
+    }
+    void pack_m(std::vector<uint32_t> &c, const uint32_t *a, int tpi, int tpb) const
+    {
+        c.assign(words_m(tpi, tpb), 0);
+        xfer_m<true>(const_cast<uint32_t *>(a), c.data(), tpi, tpb);
+    }
+    void unpack_m(uint32_t *a, const uint32_t *c, int tpi, int tpb) const
+    {
+        xfer_m<false>(a, const_cast<uint32_t *>(c), tpi, tpb);
+    }
+    // engine-generic: R::MONT selects the layout; R::TPB, R::CPB, R::T
+    template <class R>
+    void pack_r(std::vector<uint32_t> &c, const uint32_t *a) const
+    {
+        if (R::MONT)
+            pack_m(c, a, R::TPB / R::CPB, R::TPB);
+        else
+            pack_c(c, a, R::T);
+    }
+    template <class R>
+    void unpack_r(uint32_t *a, const uint32_t *c) const
+    {
+        if (R::MONT)
+            unpack_m(a, c, R::TPB / R::CPB, R::TPB);
+        else
+            unpack_c(a, c, R::T);
+    }
+    template <class R>
+    size_t words_r() const { return R::MONT ? words_m(R::TPB / R::CPB, R::TPB) : words_c(R::T); }
+
     // values the option-C kernels keep, for comparing with option A (the
     // EDW_TMP temporaries are not stored): R, P2, C2, D2, ONE and the table
     static bool c_kept(int idx) { return idx < EDW_TMP || idx >= EDW_D2; }
@@ -322,6 +374,15 @@ struct EdwJob
         get_val(Y, b, EDW_R + EDW_Y, l);
         get_val(Z, b, EDW_R + EDW_Z, l);
         get_val(T, b, EDW_R + EDW_T, l);
+        mpz_mod(a, Z, n);
+        if (mpz_sgn(a) == 0)
+        {
+            // Z = 0 mod n: a degenerate projective point (an exceptional case
+            // of the addition law mod a small n, where d may be a square); it
+            // says nothing about x, so no verdict
+            mpz_clears(X, Y, Z, T, d2, a24, d, x0, y0, xo, yo, g, a, c, e, NULL);
+            return -1;
+        }
         res = 1;
         mpz_mul(a, xo, Z); mpz_sub(a, a, X); mpz_mod(a, a, n);
         if (mpz_sgn(a)) res = 0;
@@ -486,5 +547,13 @@ static inline void edw_make_pq(mpz_t N, mpz_t p, int bits, int pbits, gmp_randst
     GRNS_B1536(X(7,  7, 1, 1, 1,  9, 0, 1))  /* <= 1536 */ \
     GRNS_B1792(X(6, 10, 1, 1, 1, 11, 1, 0))  /* <= 1792 */ \
     GRNS_B2048(X(6, 11, 1, 1, 1, 12, 1, 0))  /* <= 2048 */
+
+// -DGRNS_NO_RNS=1: build the GPU program without the option-C RNS kernels
+// (CIOS only, moduli up to 32 * the largest GMONT_CONFIGS L bits).  The RNS
+// source stays; this only drops the instantiations (and their compile time).
+#if defined(GRNS_NO_RNS) && GRNS_NO_RNS
+#undef GRNS_YAO_CONFIGS
+#define GRNS_YAO_CONFIGS(X)
+#endif
 
 #endif

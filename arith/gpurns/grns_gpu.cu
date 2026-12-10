@@ -42,6 +42,7 @@
 #include "grns_edw.h"
 #include "grns_edw_ops.h"
 #include "grns_edw_ops_c.h"
+#include "gmont_ops_c.h"
 #include "grns_edw_drv.h"
 
 #define CK(call) do {                                                       \
@@ -54,6 +55,17 @@
     } while (0)
 
 static int g_sms = 0;
+static int g_force_rns = 0;         // -rns: use the RNS kernels even where a CIOS config exists
+
+// the CIOS setup for a b-bit modulus, if one is compiled and not overridden
+static bool cios_cfg(int bits, Cfg &c)
+{
+    int L, fs, tpi;
+    if (g_force_rns || !gmont_choose(bits, &L, &fs, &tpi))
+        return false;
+    c.yao = 0; c.wb = 32; c.n = 0; c.mont = 1; c.bits = bits;
+    return true;
+}
 static double g_clock_ghz = 0;
 
 // ---------------------------------------------------------------------------
@@ -979,6 +991,7 @@ __device__ __forceinline__ void ct_rebase(grns_y_t &p)
     CT_FIX(p, F1); CT_FIX(p, G1); CT_FIX(p, G2); CT_FIX(p, negMC); CT_FIX(p, Kb);
     CT_FIX(p, Eb); CT_FIX(p, Ec); CT_FIX(p, BrN); CT_FIX(p, Cr);
 }
+__device__ __forceinline__ void ct_rebase(gmont_par &) {}
 #define CT_REBASE(p) ct_rebase(p)
 #else
 #define CT_REBASE(p) ((void)0)
@@ -997,7 +1010,7 @@ __global__ void k_edwc_table(typename R::Par par, uint32_t *buf, int nval, int n
     if (UseCT<R>::v)
         CT_REBASE(par);
     R r(par, smem);
-    edw_table_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, ntab);
+    edw_table_c(r, buf + (size_t)blockIdx.x * R::blk_words(nval), ntab);
 }
 
 #ifndef GRNS_LB_MINB
@@ -1007,7 +1020,7 @@ __global__ void k_edwc_table(typename R::Par par, uint32_t *buf, int nval, int n
 template <class R>
 __global__ void
 #if GRNS_LB_MINB
-__launch_bounds__(32 * R::T, GRNS_LB_MINB)
+__launch_bounds__(R::TPB, GRNS_LB_MINB)
 #endif
 k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *dig, int nval,
     int hi, int lo, int top, int mixed)
@@ -1023,7 +1036,7 @@ k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *dig, int nval,
         CT_REBASE(par);
     {
         R r(par, smem);
-        edw_chain_c(r, buf + (size_t)blockIdx.x * nval * R::T * R::NW * 32, dig, hi, lo, top, mixed);
+        edw_chain_c(r, buf + (size_t)blockIdx.x * R::blk_words(nval), dig, hi, lo, top, mixed);
     }
 #if GRNS_PROF_ON
     GRNS_PROF_MARK(gp_t, GP_TOTAL);
@@ -1050,7 +1063,7 @@ struct GpuCRunner
         ms_total(0), ms_table(0), target_ms(launch_target_ms(200))
     {
         std::vector<uint32_t> c;
-        job.pack_c(c, job.buf.data(), R::T);
+        job.pack_r<R>(c, job.buf.data());
         dbuf = dalloc(c.size());
         CK(cudaMemcpy(dbuf, c.data(), c.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMalloc(&ddig, job.digcap() * sizeof(int16_t)));
@@ -1078,7 +1091,7 @@ struct GpuCRunner
     void table(int ntab)
     {
         CK(cudaEventRecord(t0));
-        k_edwc_table<R><<<job.L / 32, 32 * R::T, smem>>>(par, dbuf, job.nval, ntab);
+        k_edwc_table<R><<<job.L / R::CPB, R::TPB, smem>>>(par, dbuf, job.nval, ntab);
         ms_table += done_ms();
     }
     void chain(const int16_t *dig, int top)
@@ -1091,7 +1104,7 @@ struct GpuCRunner
             int lo = hi - step + 1;
             if (lo < 0) lo = 0;
             CK(cudaEventRecord(t0));
-            k_edwc_chain<R><<<job.L / 32, 32 * R::T, smem>>>(par, dbuf, ddig, job.nval, hi, lo, top, job.mixed);
+            k_edwc_chain<R><<<job.L / R::CPB, R::TPB, smem>>>(par, dbuf, ddig, job.nval, hi, lo, top, job.mixed);
             float ms = done_ms();
             double per = ms / (hi - lo + 1);
             int ns = per > 0 ? (int)(target_ms / per) : step * 2;
@@ -1103,17 +1116,19 @@ struct GpuCRunner
     // the state in option A's layout (EDW_TMP values are zero)
     void download(std::vector<uint32_t> &a)
     {
-        std::vector<uint32_t> c(job.words_c(R::T));
+        std::vector<uint32_t> c(job.words_r<R>());
         CK(cudaMemcpy(c.data(), dbuf, c.size() * 4, cudaMemcpyDeviceToHost));
         a.assign(job.words(), 0);
-        job.unpack_c(a.data(), c.data(), R::T);
+        job.unpack_r<R>(a.data(), c.data());
     }
 };
 
-static grns_s_t dpar_of(Setup &S, DevTabs &t, const grns_s_t *) { return dev_engine(S.sctx->P, t).P; }
-static grns_y_t dpar_of(Setup &S, DevTabs &t, const grns_y_t *) { return dev_engine(S.yctx->P, t).P; }
-static const grns_s_t &hpar_of(Setup &S, const grns_s_t *) { return S.sctx->P; }
-static const grns_y_t &hpar_of(Setup &S, const grns_y_t *) { return S.yctx->P; }
+inline grns_s_t dpar_of(Setup &S, DevTabs &t, const grns_s_t *) { return dev_engine(S.sctx->P, t).P; }
+inline grns_y_t dpar_of(Setup &S, DevTabs &t, const grns_y_t *) { return dev_engine(S.yctx->P, t).P; }
+inline const grns_s_t &hpar_of(Setup &S, const grns_s_t *) { return S.sctx->P; }
+inline const grns_y_t &hpar_of(Setup &S, const grns_y_t *) { return S.yctx->P; }
+inline gmont_par dpar_of(Setup &S, DevTabs &, const gmont_par *) { return S.mctx->P; }
+inline const gmont_par &hpar_of(Setup &S, const gmont_par *) { return S.mctx->P; }
 
 template <class R>
 static void print_kernel_info(const char *name, int nthreads)
@@ -1220,7 +1235,7 @@ static int ecmc_one(Setup &S, int mode, mpz_t p, int L, uint64_t b1, int *ran)
                 L / (gr.ms_total * 1e-3), 1000.0 * gr.ms_total / L, gr.ms_total * 1e-3, gr.launches,
                 job.nchunks);
         }
-        print_kernel_info<R>("   ", 32 * R::T);
+        print_kernel_info<R>("   ", R::TPB);
         job.done();
     }
     return bad;
@@ -1232,9 +1247,15 @@ static int ecmc_one(Setup &S, int mode, mpz_t p, int L, uint64_t b1, int *ran)
 static int ecmc_cfg(Setup &S, int mode, mpz_t p, int L, uint64_t b1)
 {
     int bad = 0, ran = 0;
-    if (!S.yao)
+    if (S.mont)
     {
-#ifndef GRNS_BANDSEL
+#define X(l, t, f) bad += ecmc_one<CMont<l, t, f> >(S, mode, p, L, b1, &ran);
+        GMONT_CONFIGS(X)
+#undef X
+    }
+    else if (!S.yao)
+    {
+#if !defined(GRNS_BANDSEL) && !(defined(GRNS_NO_RNS) && GRNS_NO_RNS)
         bad += ecmc_one<CSmall<33, 3> >(S, mode, p, L, b1, &ran);
         bad += ecmc_one<CSmall<33, 11> >(S, mode, p, L, b1, &ran);
 #endif
@@ -1253,6 +1274,11 @@ static int ecmc_cfg(Setup &S, int mode, mpz_t p, int L, uint64_t b1)
 static int do_ecmc(int L, int tL, uint64_t b1)
 {
     static const Cfg cfgs[] = {
+        { 0, 32,  126, 0, 1 }, { 0, 32,  254, 0, 1 }, // CIOS, one per 128-bit step (fs = 0)
+        { 0, 32,  382, 0, 1 }, { 0, 32,  510, 0, 1 },
+        { 0, 32,  638, 0, 1 }, { 0, 32,  766, 0, 1 },
+        { 0, 32,  894, 0, 1 }, { 0, 32, 1022, 0, 1 },
+        { 0, 32,  512, 0, 1 }, { 0, 32, 1024, 0, 1 }, // CIOS full size (fs = 1)
         { 0, 32, 1024, 0 },                     // small regime, 1024-bit
         { 1, 32,  256, 0 }, { 1, 32,  512, 0 }, // Yao, one per 128/256-bit band
         { 1, 32,  640, 0 }, { 1, 32,  768, 0 },
@@ -1262,7 +1288,7 @@ static int do_ecmc(int L, int tL, uint64_t b1)
     };
     gmp_randstate_t rs;
     int bad = 0;
-    tL = (tL + 31) / 32 * 32;
+    tL = (tL + 511) / 512 * 512;           // whole blocks for every engine (CIOS: up to 128 curves/block)
     gmp_randinit_default(rs);
     gmp_randseed_ui(rs, 31);
     printf("\n== ecmc: Edwards stage 1, warp = 32 curves; correctness (%d lanes, B1=2000, 512-bit chunks) ==\n", L);
@@ -1270,6 +1296,8 @@ static int do_ecmc(int L, int tL, uint64_t b1)
     {
         Setup S;
         mpz_t N, p;
+        if (cfgs[i].mont && g_force_rns)
+            continue;
         mpz_inits(N, p, NULL);
         edw_make_pq(N, p, cfgs[i].bits, 25, rs);
         if (!S.init_n(cfgs[i], N))
@@ -1289,6 +1317,8 @@ static int do_ecmc(int L, int tL, uint64_t b1)
     {
         Setup S;
         mpz_t p;
+        if (cfgs[i].mont && g_force_rns)
+            continue;
         mpz_init(p);
         if (!S.init(cfgs[i], rs))
             continue;
@@ -1330,22 +1360,22 @@ static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
     size_t smem = R::shwords() * 4;
     CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     int bpsm = 0;
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_edwc_chain<R>, 32 * R::T, smem));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_edwc_chain<R>, R::TPB, smem));
     if (bpsm < 1) bpsm = 1;
-    int wave = g_sms * bpsm * 32, L;
+    int wave = g_sms * bpsm * R::CPB, L;
     if (o.ncurves <= 0)
     {
         L = wave;
         if (o.verbose >= 0)
-            printf("  %s T=%d: %d SMs x %d block(s)/SM x 32 = %d curves/wave; running 1 wave\n",
-                S.name, (int)R::T, g_sms, bpsm, wave);
+            printf("  %s T=%d: %d SMs x %d block(s)/SM x %d = %d curves/wave; running 1 wave\n",
+                S.name, (int)R::T, g_sms, bpsm, (int)R::CPB, wave);
     }
     else
     {
         L = (o.ncurves + wave - 1) / wave * wave;
         if (o.verbose >= 0 && L != o.ncurves)
-            printf("  %s T=%d: rounded %d up to %d curves (%d wave(s) x %d/wave = %d SMs x %d blk/SM x 32)\n",
-                S.name, (int)R::T, o.ncurves, L, L / wave, wave, g_sms, bpsm);
+            printf("  %s T=%d: rounded %d up to %d curves (%d wave(s) x %d/wave = %d SMs x %d blk/SM x %d)\n",
+                S.name, (int)R::T, o.ncurves, L, L / wave, wave, g_sms, bpsm, (int)R::CPB);
         else if (o.verbose >= 0)
             printf("  %s T=%d: %d curves (%d wave(s) of %d)\n", S.name, (int)R::T, L, L / wave, wave);
     }
@@ -1441,10 +1471,10 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
     size_t smem = R::shwords() * 4;
     CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     int bpsm = 0;
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_edwc_chain<R>, 32 * R::T, smem));
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_edwc_chain<R>, R::TPB, smem));
     if (bpsm < 1) bpsm = 1;
-    const int wave = g_sms * bpsm * 32;
-    const int L = o.ncurves > 0 ? (o.ncurves + 31) / 32 * 32 : wave;
+    const int wave = g_sms * bpsm * R::CPB;
+    const int L = o.ncurves > 0 ? (o.ncurves + R::CPB - 1) / R::CPB * R::CPB : wave;
     int wmax = 7;
     while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * (size_t)L * 4 > (size_t)1500 << 20)
         wmax--;
@@ -1470,22 +1500,20 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
         table_ms = gr.ms_table;
         launches = gr.launches;
     }
-    printf("prof %s T=%d: %d curves (wave %d = %d SMs x %d blk/SM x 32), B1=%llu, w<=%d, mixed=%d\n",
-        S.name, (int)R::T, L, wave, g_sms, bpsm, (unsigned long long)o.b1, wmax, job.mixed);
+    printf("prof %s T=%d: %d curves (wave %d = %d SMs x %d blk/SM x %d), B1=%llu, w<=%d, mixed=%d\n",
+        S.name, (int)R::T, L, wave, g_sms, bpsm, (int)R::CPB, (unsigned long long)o.b1, wmax, job.mixed);
     printf("  time: chain %.1f ms, table %.1f ms, %d launches; %.2f us/curve total, %.2f us/curve chain\n",
         chain_ms, table_ms, launches, 1000.0 * (chain_ms + table_ms) / L, 1000.0 * chain_ms / L);
-    print_kernel_info<R>("   ", 32 * R::T);
+    print_kernel_info<R>("   ", R::TPB);
 
-    // MACs per product per curve (folds and add/sub not counted): channel
-    // products and the F1 / G1 G2 constant products, the two extensions, alpha'
-    const double macs = 5.0 * hp.n * hp.s * hp.s + (double)hp.n * hp.n * hp.s * (hp.cB + hp.cC)
-        + (double)hp.n * hp.s;
+    // MACs per product per curve (RNS: folds and add/sub not counted; CIOS: 2 L^2 + L)
+    const double macs = R::macs(hp);
     printf("  MACs/product/curve (no folds) %.0f\n", macs);
 #if defined(GRNS_PROF) && GRNS_PROF
     {
         unsigned long long g[GP_NSLOT];
         CK(cudaMemcpyFromSymbol(g, g_grns_prof, sizeof g));
-        const double nblk = L / 32.0;
+        const double nblk = L / (double)R::CPB;
         const double prods = g[GP_PRODS] / ((double)R::T * nblk);     // per curve
         const double rounds = g[GP_ROUNDS] / ((double)R::T * nblk);
         const double clk = g_clock_ghz * 1e9;
@@ -1496,7 +1524,9 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
         printf("  products/curve %.0f in %.0f rounds (%.2f/round); %.3g mulmod/s; "
             "%.2f MAC/clk/SM at the %.3f GHz rated clock\n", prods, rounds, prods / rounds,
             prods * L / (chain_ms * 1e-3), prods * L * macs / (chain_ms * 1e-3 * clk * g_sms), g_clock_ghz);
-        static const char *nm[] = { "P1 chmul+F1", "S1 barrier", "P2 ext1+G", "S2 barrier", "P3 ext2+alpha" };
+        static const char *nmr[] = { "P1 chmul+F1", "S1 barrier", "P2 ext1+G", "S2 barrier", "P3 ext2+alpha" };
+        static const char *nmm[] = { "CIOS mul", "-", "-", "-", "-" };
+        const char *const *nm = R::MONT ? nmm : nmr;
         printf("  phase share of chain-kernel warp time (warp-cycles per round in brackets):\n");
         for (int k = GP_P1; k <= GP_P3; k++)
             printf("    %-14s %5.1f%%  (%8.0f)\n", nm[k], 100.0 * g[k] / tot, g[k] / (double)g[GP_ROUNDS]);
@@ -1528,13 +1558,16 @@ static int do_prof(int argc, char **argv)
         else if (argv[i][0] != '-') bits = atoi(argv[i]);
     }
     Cfg c;
-    c.wb = 32; c.yao = 1; c.n = 0; c.bits = 0;
-    for (size_t i = 0; i < sizeof(g_bandtab) / sizeof(g_bandtab[0]); i++)
-        if (bits > 0 && bits <= g_bandtab[i]) { c.bits = g_bandtab[i]; break; }
+    c.wb = 32; c.yao = 1; c.n = 0; c.bits = 0; c.mont = 0;
+    if (bits <= 0 || !cios_cfg(bits, c))
+        for (size_t i = 0; i < sizeof(g_bandtab) / sizeof(g_bandtab[0]); i++)
+            if (bits > 0 && bits <= g_bandtab[i]) { c.bits = g_bandtab[i]; break; }
     if (!c.bits)
     {
-        printf("usage: grns_gpu prof <bits <= 2048> [-check] [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0]\n"
-            "  -check: first the ecmc correctness run for the band (GPU vs host, word for word)\n");
+        printf("usage: grns_gpu prof <bits <= 2048> [-check] [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0] [-rns]\n"
+            "  CIOS (exact size) where a configuration is compiled (<= 1024 bits), else the RNS band;\n"
+            "  -rns: RNS even where CIOS exists\n"
+            "  -check: first the ecmc correctness run for the size (GPU vs host, word for word)\n");
         return 2;
     }
     gmp_randstate_t rs;
@@ -1551,9 +1584,18 @@ static int do_prof(int argc, char **argv)
         int cran = 0;
         if (C.init_n(c, N))
         {
-#define X(...) bad += ecmc_one<CYao<__VA_ARGS__> >(C, 0, p, 1024, 2000, &cran);
-            GRNS_YAO_CONFIGS(X)
+            if (c.mont)
+            {
+#define X(l, t, f) bad += ecmc_one<CMont<l, t, f> >(C, 0, p, 1024, 2000, &cran);
+                GMONT_CONFIGS(X)
 #undef X
+            }
+            else
+            {
+#define X(...) bad += ecmc_one<CYao<__VA_ARGS__> >(C, 0, p, 1024, 2000, &cran);
+                GRNS_YAO_CONFIGS(X)
+#undef X
+            }
             C.done();
         }
         if (!cran)
@@ -1567,9 +1609,18 @@ static int do_prof(int argc, char **argv)
         printf("prof: no setup for %d bits\n", c.bits);
     else
     {
-#define X(...) prof_one<CYao<__VA_ARGS__> >(S, o, &ran);
-        GRNS_YAO_CONFIGS(X)
+        if (c.mont)
+        {
+#define X(l, t, f) prof_one<CMont<l, t, f> >(S, o, &ran);
+            GMONT_CONFIGS(X)
 #undef X
+        }
+        else
+        {
+#define X(...) prof_one<CYao<__VA_ARGS__> >(S, o, &ran);
+            GRNS_YAO_CONFIGS(X)
+#undef X
+        }
         if (!ran)
             printf("prof: no option-C instantiation matched %s\n", S.name);
         S.done();
@@ -1594,9 +1645,10 @@ static int do_run(const char *nstr, DrvOpts &o)
     // (c.n = 0); the basis that produces is matched by exactly one CYao below
     static const int bandtab[] = { 256, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048 };
     Cfg c;
-    c.wb = 32; c.yao = 1; c.n = 0; c.bits = 0;
-    for (size_t i = 0; i < sizeof(bandtab) / sizeof(bandtab[0]); i++)
-        if (bits <= bandtab[i]) { c.bits = bandtab[i]; break; }
+    c.wb = 32; c.yao = 1; c.n = 0; c.bits = 0; c.mont = 0;
+    if (!cios_cfg(bits, c))         // CIOS for N up to 1024 bits (as compiled), else RNS
+        for (size_t i = 0; i < sizeof(bandtab) / sizeof(bandtab[0]); i++)
+            if (bits <= bandtab[i]) { c.bits = bandtab[i]; break; }
     if (!c.bits)
     {
         printf("run: N is %d bits; option-C kernels are built for <= 2048 bits "
@@ -1615,12 +1667,21 @@ static int do_run(const char *nstr, DrvOpts &o)
     }
     if (o.verbose >= 0)
         gmp_printf("run: N = %Zd\n     %d bits, %s, %d curve(s) from sigma %llu\n", N, bits, S.name,
-            (o.ncurves + 31) / 32 * 32, (unsigned long long)o.m0);
+            o.ncurves, (unsigned long long)o.m0);
 
     int ran = 0, saved = 0, nfac = 0;
-#define X(...) nfac += drv_one<CYao<__VA_ARGS__> >(S, o, &ran, &saved);
-    GRNS_YAO_CONFIGS(X)
+    if (c.mont)
+    {
+#define X(l, t, f) nfac += drv_one<CMont<l, t, f> >(S, o, &ran, &saved);
+        GMONT_CONFIGS(X)
 #undef X
+    }
+    else
+    {
+#define X(...) nfac += drv_one<CYao<__VA_ARGS__> >(S, o, &ran, &saved);
+        GRNS_YAO_CONFIGS(X)
+#undef X
+    }
     if (!ran)
         printf("run: no option-C instantiation matched the %d-bit setup\n", bits);
     else if (o.verbose >= 0 && nfac == 0)
@@ -1648,6 +1709,8 @@ int main(int argc, char **argv)
                 dev = atoi(argv[++i]);
             else if (!strncmp(argv[i], "-d", 2) && argv[i][2])
                 dev = atoi(argv[i] + 2);
+            else if (!strcmp(argv[i], "-rns"))
+                g_force_rns = 1;
             else
                 argv[j++] = argv[i];
         }
@@ -1674,6 +1737,12 @@ int main(int argc, char **argv)
     }
     printf("limits: GRNS_S_MAXK %d, GRNS_Y_MAXN %d, GRNS_Y_MAXS %d, GRNS_Y_MAXC %d\n",
         GRNS_S_MAXK, GRNS_Y_MAXN, GRNS_Y_MAXS, GRNS_Y_MAXC);
+    printf("CIOS: %d warps/block, ptx rows %d, sqr %d; configs (L,TPI,fs):", GMONT_WPB, GMONT_V_PTX,
+        GMONT_V_SQR);
+#define X(l, t, f) printf(" (%d,%d,%d)", l, t, f);
+    GMONT_CONFIGS(X)
+#undef X
+    printf("%s\n", g_force_rns ? "; -rns: RNS forced" : "");
 
     if (!strcmp(mode, "test") || !strcmp(mode, "all"))
     {
@@ -1721,7 +1790,8 @@ int main(int argc, char **argv)
         }
         if (nstr == NULL)
         {
-            printf("usage: grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev]\n"
+            printf("usage: grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev] [-rns]\n"
+                "  CIOS Montgomery for N up to 1024 bits, RNS above (-rns: RNS for every size)\n"
                 "  N <= 2048-bit odd modulus; writes a GMP-ECM resume line per surviving curve\n"
                 "  -c default/rounds to a full wave (SMs x blocks/SM x 32) for peak efficiency\n");
             return 2;
