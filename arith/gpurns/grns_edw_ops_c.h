@@ -709,11 +709,11 @@ GRNS_FN void cw_row_acc(uint64_t (&c)[LEN], const uint32_t (&x)[S], const uint32
 // Table placement per configuration: the tables go to the constant bank when
 // they total at most GRNS_CT_MAXW words, else to global memory (read through
 // L1).  The constant cache serves a warp-uniform address in one go but thrashes
-// once the tables outgrow it (A100: 2048-bit band, 10 KB, 2.4x slower than
-// global; 1024-bit band, 3.3 KB, 7% faster than global).  See
-// docs/gpu_ecm_rns_plan.md 14.4.
+// once the tables outgrow it.  A100 crossover: the 1024-bit band (833 words,
+// 3.3 KB) is faster with the constant bank, every larger band (1280 bits and
+// up, from 1092 words) with global memory.  See docs/gpu_ecm_rns_plan.md 14.6.
 #ifndef GRNS_CT_MAXW
-#define GRNS_CT_MAXW 2048
+#define GRNS_CT_MAXW 1024
 #endif
 
 template <int N, int S, int GC_, int CB, int CC, int KW, int CNEG, int ZW>

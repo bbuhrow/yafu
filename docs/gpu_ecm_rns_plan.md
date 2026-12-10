@@ -1160,7 +1160,14 @@ variant/band runs passed the GPU check. µs/curve (min of 3):
   old code). Removed: GSPEC, CTAB (compile-time constant offsets), RW (round
   width), SQR.
 * Table placement per configuration: `CYao::CT = (table words <=
-  GRNS_CT_MAXW)`, default 2048 words (8 KB) until the crossover package
+  GRNS_CT_MAXW)`, default 1024 words after the crossover package (14.6)
   (`const` vs `global` over all 10 bands) pins it. Host staging
   (`DevTabs::cmode`) and the kernel prologue (`ct_rebase`) follow `R::CT`;
   `grns_gpu prof` prints which placement a band uses.
+
+### 14.6 Table placement crossover (A100)
+
+The crossover package (default kernels, every band constant vs every band
+global) put the crossover at 1024 bits: every band up to 1024 bits (at most 833
+table words) is faster with the constant bank, every larger band (1280 bits and up, 1092+
+words) with global memory. `GRNS_CT_MAXW` default is now 1024 words.

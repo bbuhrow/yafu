@@ -21,8 +21,9 @@ Two builds of the default kernels over all 10 bands (256 ... 2048 bits):
 `const` puts every band's tables in the constant bank, `global` puts them in
 global memory. The A100 results so far: the constant bank is 7% faster at 1024
 bits (3.3 KB of tables) and 2.4x slower at 2048 bits (10 KB). This run finds
-the crossover, which sets the default `GRNS_CT_MAXW` (now 2048 words = 8 KB:
-constant up to the 1536-bit band, global for 1792 and 2048).
+the crossover, which sets the default `GRNS_CT_MAXW`. Result: 1024 bits is
+the largest band that is faster with the constant bank, so the default is now
+1024 words (constant up to the 1024-bit band, global from 1280 bits).
 
 Table words per band: 256: 162, 512: 366, 640: 441, 768: 570, 896: 696,
 1024: 833, 1280: 1092, 1536: 1393, 1792: 2166, 2048: 2568.
@@ -52,7 +53,7 @@ The defaults are the winners of the earlier packages (docs/gpu_ecm_rns_plan.md
 | `GRNS_V_FOLD` | 1 | reduction mod 2^(32s) - d as a fixed number of passes that shrink at compile time (no data-dependent loop) |
 | `GRNS_V_ADDSUB` | 1 | channel add/sub as unsigned carry chains; the add folds from s + 1 words |
 | `GRNS_V_COLSCAN` | 1 | base-extension sums scanned by column across all channels: one carry chain per output channel |
-| `GRNS_CT_MAXW` | 2048 | a band's tables go to the constant bank if they total at most this many words, else to global memory |
+| `GRNS_CT_MAXW` | 1024 | a band's tables go to the constant bank if they total at most this many words, else to global memory |
 | `GRNS_CONST_TABS` | 1 | 0: no band uses the constant bank |
 | `GRNS_LB_MINB` | 0 | k > 0: `__launch_bounds__(32 T, k)` on the chain kernel |
 
