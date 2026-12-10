@@ -13,58 +13,65 @@ $Id: size_score.c 1025 2018-08-19 02:20:28Z jasonp_sf $
 --------------------------------------------------------------------*/
 
 #include "poly.h"
+#include <float.h>
+#include <math.h>
 
 #if MAX_POLY_DEGREE > 8
 #error "polynomial degree > 8 not supported"
 #endif
 
 typedef struct {
-	double power;
+	long double power;
 	ddpoly_t *rpoly;
 	ddpoly_t *apoly;
 } dparam_t;
 
 typedef struct {
+	uint32 degree;
+	long double coeff[MAX_POLY_DEGREE + 1];
+} ldpoly_t;
+
+typedef struct {
 	dickman_t *dickman_aux;
-	double root_score_r;
-	double root_score_a;
-	double skew_x;
-	double skew_y;
-	double rfb_limit;
-	double afb_limit;
-	double log_rfb_limit;
-	double log_afb_limit;
-	double sieve_area;
-	dpoly_t rpoly;
-	dpoly_t apoly;
+	long double root_score_r;
+	long double root_score_a;
+	long double skew_x;
+	long double skew_y;
+	long double rfb_limit;
+	long double afb_limit;
+	long double log_rfb_limit;
+	long double log_afb_limit;
+	long double sieve_area;
+	ldpoly_t rpoly;
+	ldpoly_t apoly;
 } murphy_param_t;
 
-static const double recip_factorial[] = {
-  5.00000000000000000e-01,
-  1.66666666666666657e-01,
-  4.16666666666666644e-02,
-  8.33333333333333322e-03,
-  1.38888888888888894e-03,
-  1.98412698412698413e-04,
-  2.48015873015873016e-05,
-  2.75573192239858925e-06,
-  2.75573192239858883e-07,
-  2.50521083854417202e-08,
-  2.08767569878681002e-09,
-  1.60590438368216133e-10,
-  1.14707455977297245e-11,
-  7.64716373181981641e-13,
-  4.77947733238738525e-14,
-  2.81145725434552060e-15,
+static const long double recip_factorial[] = {
+  5.00000000000000000000e-01L,
+  1.66666666666666666667e-01L,
+  4.16666666666666666667e-02L,
+  8.33333333333333333333e-03L,
+  1.38888888888888888889e-03L,
+  1.98412698412698412698e-04L,
+  2.48015873015873015873e-05L,
+  2.75573192239858906526e-06L,
+  2.75573192239858906526e-07L,
+  2.50521083854417187751e-08L,
+  2.08767569878680989792e-09L,
+  1.60590438368216145994e-10L,
+  1.14707455977297247139e-11L,
+  7.64716373181981647590e-13L,
+  4.77947733238738529744e-14L,
+  2.81145725434552076320e-15L,
 };
 
-#define NUM_RECIP_FACTORIALS (sizeof(recip_factorial) / sizeof(double))
+#define NUM_RECIP_FACTORIALS (sizeof(recip_factorial) / sizeof(recip_factorial[0]))
 
 /*------------------------------------------------------------------*/
 //static
-int compare_double(const void *x, const void *y) {
-	double *xx = (double *)x;
-	double *yy = (double *)y;
+static int compare_long_double(const void *x, const void *y) {
+	const long double *xx = (const long double *)x;
+	const long double *yy = (const long double *)y;
 
 	if (*xx > *yy)
 		return 1;
@@ -73,9 +80,20 @@ int compare_double(const void *x, const void *y) {
 	return 0;
 }
 
+static uint32 deduplicate_endpoints(long double *endpoints, uint32 count) {
+	uint32 i, unique_count = 0;
+
+	for (i = 0; i < count; i++) {
+		if (unique_count == 0 ||
+		    endpoints[i] > endpoints[unique_count - 1])
+			endpoints[unique_count++] = endpoints[i];
+	}
+	return unique_count;
+}
+
 /*------------------------------------------------------------------*/
 //static
-double get_polyval(ddpoly_t *poly, double x, double h) {
+static long double get_polyval(ddpoly_t *poly, long double x, long double h) {
 
 	/* evaluate poly(x+h) using a taylor series centered
 	   at poly(x). We compute poly(x) and the correction
@@ -83,30 +101,30 @@ double get_polyval(ddpoly_t *poly, double x, double h) {
 	   can have such different magnitudes that x+h could
 	   equal x to machine precision. */
 
-	double base; 
-	double off;
-	double hpow;
+	long double base;
+	long double off;
+	long double hpow;
 	dd_t *p = poly->coeff;
-	double p0, p1, p2, p3, p4, p5, p6, p7, p8;
+	long double p0, p1, p2, p3, p4, p5, p6, p7, p8;
 
 	switch (poly->degree) {
 	case 0:
-		p0 = p[0].hi;
+		p0 = (long double)p[0].hi + p[0].lo;
 
 		base = p0;
 		off = 0;
 		break;
 	case 1:
-		p0 = p[0].hi;
-		p1 = p[1].hi;
+		p0 = (long double)p[0].hi + p[0].lo;
+		p1 = (long double)p[1].hi + p[1].lo;
 
 		base = p1*x+p0;
 		off = p1*h;
 		break;
 	case 2:
-		p0 = p[0].hi;
-		p1 = p[1].hi;
-		p2 = p[2].hi;
+		p0 = (long double)p[0].hi + p[0].lo;
+		p1 = (long double)p[1].hi + p[1].lo;
+		p2 = (long double)p[2].hi + p[2].lo;
 
 		base = (p2*x+p1)*x+p0;
 		hpow = h;
@@ -115,10 +133,10 @@ double get_polyval(ddpoly_t *poly, double x, double h) {
 		off += hpow * p2;
 		break;
 	case 3:
-		p0 = p[0].hi;
-		p1 = p[1].hi;
-		p2 = p[2].hi;
-		p3 = p[3].hi;
+		p0 = (long double)p[0].hi + p[0].lo;
+		p1 = (long double)p[1].hi + p[1].lo;
+		p2 = (long double)p[2].hi + p[2].lo;
+		p3 = (long double)p[3].hi + p[3].lo;
 
 		base = ((p3*x+p2)*x+p1)*x+p0;
 		hpow = h;
@@ -129,11 +147,11 @@ double get_polyval(ddpoly_t *poly, double x, double h) {
 		off += hpow * p3;
 		break;
 	case 4:
-		p0 = p[0].hi;
-		p1 = p[1].hi;
-		p2 = p[2].hi;
-		p3 = p[3].hi;
-		p4 = p[4].hi;
+		p0 = (long double)p[0].hi + p[0].lo;
+		p1 = (long double)p[1].hi + p[1].lo;
+		p2 = (long double)p[2].hi + p[2].lo;
+		p3 = (long double)p[3].hi + p[3].lo;
+		p4 = (long double)p[4].hi + p[4].lo;
 
 		base = (((p4*x+p3)*x+p2)*x+p1)*x+p0;
 		hpow = h;
@@ -146,12 +164,12 @@ double get_polyval(ddpoly_t *poly, double x, double h) {
 		off += hpow * p4;
 		break;
 	case 5:
-		p0 = p[0].hi;
-		p1 = p[1].hi;
-		p2 = p[2].hi;
-		p3 = p[3].hi;
-		p4 = p[4].hi;
-		p5 = p[5].hi;
+		p0 = (long double)p[0].hi + p[0].lo;
+		p1 = (long double)p[1].hi + p[1].lo;
+		p2 = (long double)p[2].hi + p[2].lo;
+		p3 = (long double)p[3].hi + p[3].lo;
+		p4 = (long double)p[4].hi + p[4].lo;
+		p5 = (long double)p[5].hi + p[5].lo;
 
 		base = ((((p5*x+p4)*x+p3)*x+p2)*x+p1)*x+p0;
 		hpow = h;
@@ -166,13 +184,13 @@ double get_polyval(ddpoly_t *poly, double x, double h) {
 		off += hpow * p5;
 		break;
 	case 6:
-		p0 = p[0].hi;
-		p1 = p[1].hi;
-		p2 = p[2].hi;
-		p3 = p[3].hi;
-		p4 = p[4].hi;
-		p5 = p[5].hi;
-		p6 = p[6].hi;
+		p0 = (long double)p[0].hi + p[0].lo;
+		p1 = (long double)p[1].hi + p[1].lo;
+		p2 = (long double)p[2].hi + p[2].lo;
+		p3 = (long double)p[3].hi + p[3].lo;
+		p4 = (long double)p[4].hi + p[4].lo;
+		p5 = (long double)p[5].hi + p[5].lo;
+		p6 = (long double)p[6].hi + p[6].lo;
 
 		base = (((((p6*x+p5)*x+p4)*x+p3)*x+p2)*x+p1)*x+p0;
 		hpow = h;
@@ -189,14 +207,14 @@ double get_polyval(ddpoly_t *poly, double x, double h) {
 		off += hpow * p6;
 		break;
  	case 7:
-		p0 = p[0].hi;
-		p1 = p[1].hi;
-		p2 = p[2].hi;
-		p3 = p[3].hi;
-		p4 = p[4].hi;
-		p5 = p[5].hi;
-		p6 = p[6].hi;
-		p7 = p[7].hi;
+		p0 = (long double)p[0].hi + p[0].lo;
+		p1 = (long double)p[1].hi + p[1].lo;
+		p2 = (long double)p[2].hi + p[2].lo;
+		p3 = (long double)p[3].hi + p[3].lo;
+		p4 = (long double)p[4].hi + p[4].lo;
+		p5 = (long double)p[5].hi + p[5].lo;
+		p6 = (long double)p[6].hi + p[6].lo;
+		p7 = (long double)p[7].hi + p[7].lo;
 
  		base = ((((((p7*x+p6)*x+p5)*x+p4)*x+p3)*x+p2)*x+p1)*x+p0;
  		hpow = h;
@@ -217,15 +235,15 @@ double get_polyval(ddpoly_t *poly, double x, double h) {
  		off += hpow * p7;
  		break;
 	case 8:
-		p0 = p[0].hi;
-		p1 = p[1].hi;
-		p2 = p[2].hi;
-		p3 = p[3].hi;
-		p4 = p[4].hi;
-		p5 = p[5].hi;
-		p6 = p[6].hi;
-		p7 = p[7].hi;
-		p8 = p[8].hi;
+		p0 = (long double)p[0].hi + p[0].lo;
+		p1 = (long double)p[1].hi + p[1].lo;
+		p2 = (long double)p[2].hi + p[2].lo;
+		p3 = (long double)p[3].hi + p[3].lo;
+		p4 = (long double)p[4].hi + p[4].lo;
+		p5 = (long double)p[5].hi + p[5].lo;
+		p6 = (long double)p[6].hi + p[6].lo;
+		p7 = (long double)p[7].hi + p[7].lo;
+		p8 = (long double)p[8].hi + p[8].lo;
 
 		base = (((((((p8*x+p7)*x+p6)*x+p5)*x+p4)*x+p3)*x+p2)*x+p1)*x+p0;
 		hpow = h;
@@ -256,20 +274,20 @@ double get_polyval(ddpoly_t *poly, double x, double h) {
 
 /*------------------------------------------------------------------*/
 //static
-double integrand(double x, double h, void *params) {
+static long double integrand(long double x, long double h, void *params) {
 
 	/* callback for numerical integration */
 
 	dparam_t *aux = (dparam_t *)params;
-	double polyval;
+	long double polyval;
 
 	polyval = get_polyval(aux->rpoly, x, h) *
 		  get_polyval(aux->apoly, x, h);
-	return pow(fabs(polyval), aux->power);
+	return powl(fabsl(polyval), aux->power);
 }
 
 /*------------------------------------------------------------------*/
-#define INTEGRATE_LIMIT 1e12
+#define INTEGRATE_LIMIT 1e12L
 
 uint32 analyze_poly_size(integrate_t *integ_aux,
 			ddpoly_t *rpoly, ddpoly_t *apoly, 
@@ -280,12 +298,13 @@ uint32 analyze_poly_size(integrate_t *integ_aux,
 	dparam_t params;
 	dd_complex_t roots[2*MAX_POLY_DEGREE];
 	uint32 num_roots;
-	double endpoints[2*MAX_POLY_DEGREE+2];
+	long double endpoints[2*MAX_POLY_DEGREE+2];
 	uint32 num_endpoints;
+	uint32 integrate_status;
 
 	rdeg = rpoly->degree;
 	adeg = apoly->degree;
-	params.power = -2.0 / (rdeg + adeg);
+	params.power = -2.0L / (rdeg + adeg);
 	params.rpoly = rpoly;
 	params.apoly = apoly;
 
@@ -335,10 +354,10 @@ uint32 analyze_poly_size(integrate_t *integ_aux,
 	   
 	for (i = j = 0; i < num_roots; i++) {
 		if (roots[i].i.hi < 0.0 || 
-		    roots[i].r.hi <= -INTEGRATE_LIMIT ||
-		    roots[i].r.hi >= INTEGRATE_LIMIT)
+		    (long double)roots[i].r.hi + roots[i].r.lo <= -INTEGRATE_LIMIT ||
+		    (long double)roots[i].r.hi + roots[i].r.lo >= INTEGRATE_LIMIT)
 			continue;
-		endpoints[j++] = roots[i].r.hi;
+		endpoints[j++] = (long double)roots[i].r.hi + roots[i].r.lo;
 	}
 	endpoints[j] = -INTEGRATE_LIMIT;
 	endpoints[j+1] = INTEGRATE_LIMIT;
@@ -347,33 +366,38 @@ uint32 analyze_poly_size(integrate_t *integ_aux,
 	/* sort the endpoints into increasing order */
 
 	qsort(endpoints, (size_t)num_endpoints,
-			sizeof(double), compare_double);
+			sizeof(long double), compare_long_double);
+	num_endpoints = deduplicate_endpoints(endpoints, num_endpoints);
 
 	/* integrate */
 
 	*result = 0.0;
 
-	integrate_run(integ_aux, integrand,
+	integrate_status = integrate_run_ld(integ_aux, integrand,
 			&params, endpoints, num_endpoints);
 
 	/* test for convergence */
 
-	if (integ_aux->result > 1 ||
-	    integ_aux->error > SIZE_EPS * fabs(integ_aux->result)) {
-		printf("integrator failed %e %e\n", 
-				integ_aux->error,
-				SIZE_EPS * fabs(integ_aux->result));
+	if (integrate_status != 0 || !isfinite(integ_aux->result) ||
+		!isfinite(integ_aux->error) || integ_aux->result > 1.0L ||
+	    integ_aux->error > SIZE_EPS * fabsl(integ_aux->result)) {
+		if (!isfinite(integ_aux->result) || !isfinite(integ_aux->error))
+			printf("size integral returned a non-finite result; continuing with MurphyE\n");
+		else
+			printf("size integral did not converge; continuing with MurphyE: %Le %Le\n",
+					integ_aux->error,
+					(long double)SIZE_EPS * fabsl(integ_aux->result));
 		return 2;
 	}
-	*result = integ_aux->result;
+	*result = (double)integ_aux->result;
 	return 0;
 }
 
 /*------------------------------------------------------------------*/
 //static
-double eval_dpoly(dpoly_t *poly,
-			double x0, double xh, 
-			double y0, double yh) {
+static long double eval_dpoly(ldpoly_t *poly,
+			long double x0, long double xh,
+			long double y0, long double yh) {
 
 	/* evaluate poly(x0+xh, y0+yh) using a Taylor series
 	   centered at poly(x0,y0). We have to do this because
@@ -384,20 +408,20 @@ double eval_dpoly(dpoly_t *poly,
 
 	uint32 i, j, k;
 	uint32 deg = poly->degree;
-	double *coeff = poly->coeff;
-	double xbinom[MAX_POLY_DEGREE+1][MAX_POLY_DEGREE+1];
-	double ybinom[MAX_POLY_DEGREE+1][MAX_POLY_DEGREE+1];
-	double sum[MAX_POLY_DEGREE+1];
-	double *xrow, *yrow;
-	double res;
+	long double *coeff = poly->coeff;
+	long double xbinom[MAX_POLY_DEGREE+1][MAX_POLY_DEGREE+1];
+	long double ybinom[MAX_POLY_DEGREE+1][MAX_POLY_DEGREE+1];
+	long double sum[MAX_POLY_DEGREE+1];
+	long double *xrow, *yrow;
+	long double res;
 
 	xbinom[1][0] = xh;
 	xbinom[1][1] = x0;
 	for (i = 2; i <= deg; i++) {
 
-		double *polyj = xbinom[i-1];
-		double *polyk = xbinom[1];
-		double *row = xbinom[i];
+		long double *polyj = xbinom[i-1];
+		long double *polyk = xbinom[1];
+		long double *row = xbinom[i];
 
 		for (j = 0; j <= i; j++)
 			row[j] = 0;
@@ -412,9 +436,9 @@ double eval_dpoly(dpoly_t *poly,
 	ybinom[1][1] = y0;
 	for (i = 2; i <= deg; i++) {
 
-		double *polyj = ybinom[i-1];
-		double *polyk = ybinom[1];
-		double *row = ybinom[i];
+		long double *polyj = ybinom[i-1];
+		long double *polyk = ybinom[1];
+		long double *row = ybinom[i];
 
 		for (j = 0; j <= i; j++)
 			row[j] = 0;
@@ -453,31 +477,31 @@ double eval_dpoly(dpoly_t *poly,
 
 /*------------------------------------------------------------------*/
 //static
-double murphy_integrand(double r, double h, void *params) {
+static long double murphy_integrand(long double r, long double h, void *params) {
 
 	murphy_param_t *p = (murphy_param_t *)params;
-	double x0, xh, y0, yh;
-	double polyval_r, polyval_a;
+	long double x0, xh, y0, yh;
+	long double polyval_r, polyval_a;
 
 	/* we need to convert the angular measure (r+h), with
 	   r and h of possibly very different magnitudes, into
 	   cartesian measures (x0+xh, y0+yh) so that we can use
 	   the homogeneous form of the NFS polynomials */
 
-	if (fabs(h) > 0.1) {
-		x0 = cos(r + h);
-		y0 = sin(r + h);
+	if (fabsl(h) > 0.1L) {
+		x0 = cosl(r + h);
+		y0 = sinl(r + h);
 		xh = yh = 0;
 	}
 	else {
 		uint32 i;
-		double term, hpow;
+		long double term, hpow;
 
 		/* sum the Taylor series for cos(r+h) and sin(r+h)
 		   simultaneously */
 
-		x0 = cos(r);
-		y0 = sin(r);
+		x0 = cosl(r);
+		y0 = sinl(r);
 		hpow = h;
 		xh = -y0 * h;
 		yh = x0 * h;
@@ -496,7 +520,7 @@ double murphy_integrand(double r, double h, void *params) {
 			xh -= y0 * term;
 			yh += x0 * term;
 
-			if (fabs(term) <= 1e-16 * (fabs(xh) + fabs(yh)))
+			if (fabsl(term) <= LDBL_EPSILON * (fabsl(xh) + fabsl(yh)))
 				break;
 		}
 	}
@@ -519,12 +543,12 @@ double murphy_integrand(double r, double h, void *params) {
 	   sieve values on this ray are [ra]fb-limit-smooth, after 
 	   small primes are removed */
 
-	return dickman(p->dickman_aux,
-			(log(fabs(polyval_r)) + p->root_score_r) / 
-				p->log_rfb_limit) *
-	       dickman(p->dickman_aux,
-			(log(fabs(polyval_a)) + p->root_score_a) / 
-				p->log_afb_limit);
+	return (long double)dickman(p->dickman_aux,
+			(double)((logl(fabsl(polyval_r)) + p->root_score_r) /
+				p->log_rfb_limit)) *
+	       (long double)dickman(p->dickman_aux,
+			(double)((logl(fabsl(polyval_a)) + p->root_score_a) /
+				p->log_afb_limit));
 }
 
 /*------------------------------------------------------------------*/
@@ -552,32 +576,35 @@ uint32 analyze_poly_murphy(integrate_t *integ_aux, dickman_t *dickman_aux,
 	uint32 i, j;
 	murphy_param_t params;
 	dd_complex_t roots[2*MAX_POLY_DEGREE];
-	double angles[2*MAX_POLY_DEGREE+2];
+	long double angles[2*MAX_POLY_DEGREE+2];
 	uint32 num_roots, num_angles;
 	uint32 rdeg = rpoly->degree;
 	uint32 adeg = apoly->degree;
+	uint32 integrate_status;
 
-	const double rfb_limit = 5000000;
-	const double afb_limit = 10000000;
-	const double sieve_area = 1e16;
+	const long double rfb_limit = 5000000.0L;
+	const long double afb_limit = 10000000.0L;
+	const long double sieve_area = 1e16L;
 
 	params.dickman_aux = dickman_aux;
 	params.root_score_r = root_score_r;
 	params.root_score_a = root_score_a;
 	params.rfb_limit = rfb_limit;
 	params.afb_limit = afb_limit;
-	params.log_rfb_limit = log(rfb_limit);
-	params.log_afb_limit = log(afb_limit);
-	params.skew_x = sqrt(sieve_area * skewness);
+	params.log_rfb_limit = logl(rfb_limit);
+	params.log_afb_limit = logl(afb_limit);
+	params.skew_x = sqrtl(sieve_area * skewness);
 	params.skew_y = params.skew_x / skewness;
 
 	params.rpoly.degree = rdeg;
 	for (i = 0; i <= rdeg; i++)
-		params.rpoly.coeff[i] = rpoly->coeff[i].hi;
+		params.rpoly.coeff[i] = (long double)rpoly->coeff[i].hi +
+			rpoly->coeff[i].lo;
 
 	params.apoly.degree = adeg;
 	for (i = 0; i <= adeg; i++)
-		params.apoly.coeff[i] = apoly->coeff[i].hi;
+		params.apoly.coeff[i] = (long double)apoly->coeff[i].hi +
+			apoly->coeff[i].lo;
 
 	/* find the roots of rpoly * apoly */
 
@@ -604,22 +631,34 @@ uint32 analyze_poly_murphy(integrate_t *integ_aux, dickman_t *dickman_aux,
 
 	for (i = j = 0; i < num_roots; i++) {
 
-		if (roots[i].i.hi < 0.0)
+		if ((long double)roots[i].i.hi + roots[i].i.lo < 0.0L)
 			continue;
 
-		angles[j++] = atan2(1.0, roots[i].r.hi / skewness);
+		angles[j++] = atan2l(1.0L,
+			((long double)roots[i].r.hi + roots[i].r.lo) / skewness);
 	}
 	angles[j] = 0.0;
-	angles[j+1] = M_PI;
+	angles[j+1] = acosl(-1.0L);
 	num_angles = j + 2;
 
 	/* sort in order of increasing angle */
 
-	qsort(angles, (size_t)num_angles, sizeof(double), compare_double);
+	qsort(angles, (size_t)num_angles, sizeof(long double),
+		compare_long_double);
+	num_angles = deduplicate_endpoints(angles, num_angles);
 
-	integrate_run(integ_aux, murphy_integrand, 
+	integrate_status = integrate_run_ld(integ_aux, murphy_integrand,
 			&params, angles, num_angles);
 
-	*result = integ_aux->result / M_PI;
+	if (integrate_status != 0 || !isfinite(integ_aux->result) ||
+		!isfinite(integ_aux->error))
+	{
+		printf("MurphyE integrator failed (status %u, result %Le)\n",
+			integrate_status, integ_aux->result);
+		*result = 0.0;
+		return 2;
+	}
+
+	*result = (double)(integ_aux->result / acosl(-1.0L));
 	return 0;
 }

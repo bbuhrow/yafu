@@ -174,7 +174,7 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 	// end goal: snfs, gnfs, siqs, or none of these.
 	enum job_type_e target_job_type = job_unknown;
 	int numdigits = gmp_base10(fobj->N);
-
+	int lindep_form = 0;
 	snfs_t* poly;
 
 	// equivalent gnfs size of the snfs job, if snfs is chosen (else 0)
@@ -200,6 +200,27 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 		// snfs_find_form can discover factors!  if it did, it will reduce nfs's copy of 
 		// the current input, so copy that back to autofactor's current input.
 		mpz_set(fobj->N, fobj->nfs_obj.gmp_n);
+	}
+
+	if (poly == NULL && fobj->nfs_obj.lindep_poly_search > 0 &&
+		!fobj->nfs_obj.skip_snfs_check && numdigits >= 60)
+	{
+		poly = (snfs_t*)malloc(sizeof(snfs_t));
+		if (poly != NULL)
+		{
+			snfs_init(poly);
+			poly->form_type = SNFS_LUCAS;
+			poly->coeff1 = 1;
+			poly->coeff2 = -1;
+			mpz_set(poly->n, fobj->N);
+			lindep_form = 1;
+			if (fobj->VFLAG >= 0)
+				printf("fac: trying Fibonacci LLL form detection\n");
+		}
+		else if (fobj->VFLAG >= 0)
+		{
+			printf("fac: unable to allocate Fibonacci LLL form marker\n");
+		}
 	}
 
 	if (poly == NULL)
@@ -255,6 +276,8 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 		mpz_set(fobj->nfs_obj.gmp_n, fobj->N);
 
 		snfs_status = snfs_choose_poly(fobj, &job, poly, 0);
+		if (snfs_status == 0)
+			fobj->autofact_obj.has_snfs_form = 0;
 
 		// snfs_choose_poly can discover factors!  if it did, it will reduce nfs's copy of 
 		// the current input, so copy that back to autofactor's current input.
@@ -321,6 +344,15 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 				printf("chosing snfs based on user selection\n");
 				logprint_oc(fobj->flogname, "a",  "gnfs size: %d, equivalent gnfs size of snfs poly: %d, "
 					"chosing snfs based on user selection\n", gnfs_size, equiv_gnfs_size);
+			}
+			else if (lindep_form && equiv_gnfs_size < gnfs_size)
+			{
+				target_job_type = job_snfs;
+				printf("fac: choosing SNFS: LLL polynomial estimate %d digits is smaller than GNFS size %d\n",
+					equiv_gnfs_size, gnfs_size);
+				logprint_oc(fobj->flogname, "a",
+					"choosing SNFS: LLL polynomial estimate %d digits is smaller than GNFS size %d\n",
+					equiv_gnfs_size, gnfs_size);
 			}
 			else if (have_tune)
 			{
@@ -498,7 +530,7 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 			}
 		}
 
-		if (target_job_type == job_snfs)
+		if (snfs_status > 0)
 		{
 			*snfs_equiv_size = equiv_gnfs_size;
 		}
@@ -827,14 +859,6 @@ void do_work(enum factorization_state method, factor_work_t *fwork,
 	default:
 		printf("fac: pretest active or max sieve method size exceeded, job finished.\n");
 		break;
-	}
-
-	if (mpz_cmp(b, fobj->N) != 0)
-	{
-		// number has changed as a result of work done.
-		// The balance between ecm/nfs/siqs/snfs could therefore
-		// have change and we need to reevaluate the terminating job type
-		fwork->target_job_type = job_unknown;
 	}
 
 	mpz_set(fobj->N, b);
@@ -2416,12 +2440,19 @@ static void work_snaps_switch(work_snap_list_t* L, fact_obj_t* fobj,
 	id = work_snaps_find(L, next);
 	if (id >= 0)
 	{
+		enum job_type_e saved_job_type = fwork->target_job_type;
+		int saved_snfs_equiv = fwork->snfs_equiv_size;
+
 		*fwork = L->s[id].fwork;
 		memcpy(fobj->ecm_obj.twork, L->s[id].twork, sizeof(L->s[id].twork));
 		memcpy(fobj->ecm_obj.pm1work, L->s[id].pm1work, sizeof(L->s[id].pm1work));
 		memcpy(fobj->ecm_obj.tlevels, L->s[id].tlevels, sizeof(L->s[id].tlevels));
 		fobj->ecm_obj.total_work = L->s[id].total_work;
 		fobj->autofact_obj.ecm_total_work_performed = L->s[id].total_work;
+
+		/* SNFS detection is performed once (following rho); keep that decision. */
+		fwork->target_job_type = saved_job_type;
+		fwork->snfs_equiv_size = saved_snfs_equiv;
 
 		mpz_clear(L->s[id].n);
 		L->s[id] = L->s[L->num - 1];
@@ -2434,11 +2465,9 @@ static void work_snaps_switch(work_snap_list_t* L, fact_obj_t* fobj,
 		}
 	}
 
-	// the method decision was for a different number
-	fwork->target_job_type = job_unknown;
-	fwork->snfs_equiv_size = 0;
 	return;
 }
+
 
 void factor(fact_obj_t *fobj)
 {
@@ -2727,8 +2756,62 @@ void factor(fact_obj_t *fobj)
 
 		//gmp_printf("fac: commencing state %d on current work item %Zd\n", fact_state, b);
 
-        // do the scheduled work
-		do_work(fact_state, &fwork, b, fobj);
+		{
+			mpz_t before_work;
+			mpz_init_set(before_work, b);
+
+			// do the scheduled work
+			do_work(fact_state, &fwork, b, fobj);
+
+			/* A new factor found during factor() should trigger a comparison
+			 * between current size (qs/gnfs) and stored SNFS polynomial
+			 * difficulty.  If qs/gnfs wins for the first time, discard all
+			 * stored SNFS information.  (SNFS form detection itself is done
+			 * only once, at the beginning.) */
+			if ((mpz_cmp(b, before_work) != 0) && (fwork.snfs_equiv_size > 0) &&
+				(fobj->autofact_obj.has_snfs_form > 0) && (fobj->nfs_obj.snfs == 0))
+			{
+				int gnfs_size = gmp_base10(b);
+				int qs_wins = 0;
+				int gnfs_wins = 0;
+				int have_tune = check_tune_params(fobj) && !fobj->autofact_obj.prefer_xover;
+
+				if (have_tune)
+				{
+					double qs_time_est = get_qs_time_estimate(fobj, b);
+					double gnfs_time_est = get_gnfs_time_estimate(fobj, b);
+					mpz_t sb;
+					double snfs_time_est;
+					mpz_init(sb);
+					mpz_set_ui(sb, 10);
+					mpz_pow_ui(sb, sb, (unsigned long)fwork.snfs_equiv_size);
+					snfs_time_est = get_gnfs_time_estimate(fobj, sb);
+					mpz_clear(sb);
+					qs_wins = (qs_time_est < snfs_time_est) && (qs_time_est <= gnfs_time_est);
+					gnfs_wins = (gnfs_time_est < snfs_time_est) && (gnfs_time_est < qs_time_est);
+				}
+				else
+				{
+					qs_wins = ((fwork.snfs_equiv_size <= (gnfs_size + 3)) &&
+						(gnfs_size < fobj->autofact_obj.qs_snfs_xover)) ||
+						((fwork.snfs_equiv_size > (gnfs_size + 3)) &&
+						(gnfs_size < fobj->autofact_obj.qs_gnfs_xover));
+					gnfs_wins = !qs_wins && (fwork.snfs_equiv_size > (gnfs_size + 3));
+				}
+
+				if (qs_wins || gnfs_wins)
+				{
+					if (fobj->VFLAG >= 0)
+						printf("fac: qs/gnfs now preferred after factor found, discarding stored snfs information\n");
+					fobj->autofact_obj.has_snfs_form = 0;
+					fwork.snfs_equiv_size = 0;
+					fobj->nfs_obj.snfs = 0;
+					fwork.target_job_type = qs_wins ? job_siqs : job_gnfs;
+				}
+			}
+
+			mpz_clear(before_work);
+		}
 
 		// get the next item of work
 		int more_work = get_composite(fobj->factors, b);
@@ -3488,6 +3571,3 @@ void write_factor_json(fact_obj_t* fobj, factor_work_t *fwork,
 
 	return;
 }
-
-
-

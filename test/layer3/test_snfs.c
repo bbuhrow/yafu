@@ -14,7 +14,7 @@
 
     and checks:
       - the expected special form is detected (brent, homogeneous
-        cunningham, xyyxf, direct);
+        cunningham, xyyxf, direct, targeted cyclotomic);
       - nothing is lost: the product of the factor list is still the input,
         and the reduced input is one of its entries (algebraic, Aurifeuillian
         and difference-of-powers splits only refine the list);
@@ -53,8 +53,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include "factor.h"
 #include "nfs_impl.h"
+#include "arith/lll.h"
 
 #if defined(_WIN32)
 #include <direct.h>
@@ -214,6 +216,7 @@ typedef struct {
     int npieces;          /* new factor-list entries from splits, or ANY    */
     int degree;           /* algebraic degree, or ANY                       */
     double difficulty;    /* SNFS difficulty (+-0.01), or < 0 for ANY        */
+    int form_exp;          /* expected SNFS form exponent, or 0 to ignore     */
 } snfs_case;
 
 /* the Phi_63(10) * Phi_126(10) product: divides 10^126 - 1, draws one factor
@@ -273,6 +276,19 @@ static const snfs_case cases[] = {
     { "luc_aurif_515",  "luc(515)",    NULL, SNFS_LUCAS, ST_POLY, 44, 2, 4, 42.07 },
     { "luc_aurif_1005", "luc(1005)",   NULL, SNFS_LUCAS, ST_POLY, 55, 4, 4, 83.03 },
     { "luc_aurif_1495", "luc(1495)",   NULL, SNFS_LUCAS, ST_POLY, 112, 3, 4, 123.99 },
+    { "hcunn_brent_coeff", "5^11*11^143+1", NULL, SNFS_H_CUNNINGHAM, ST_POLY, ANY, ANY, ANY, -1, 11 },
+    { "brent_negative_even_root", "11^132+25", "11^132+25", SNFS_BRENT, ANY, ANY, ANY, ANY, -1 },
+    { "brent_power_not_divisible", "11^132+78125", "11^132+78125", SNFS_BRENT, ANY, ANY, ANY, ANY, -1 },
+    { "xyyxf_hcunn_11", "11^165-165^11", NULL, SNFS_XYYXF, ST_POLY, ANY, ANY, 5, -1 },
+    { "cyclo_buildpoly_1", "51701211312717065454980071816094269442053632500388265969042076132389922996066785493154573926706858964339190173825713770393153",
+      NULL, SNFS_BRENT, ST_POLY, ANY, ANY, ANY, -1 },
+    { "cyclo_buildpoly_2", "1201645350290555594610510754889451859260158513982276632526354670491287543231240728380285762656326766491125682416357648317457313",
+      NULL, SNFS_BRENT, ST_POLY, ANY, ANY, ANY, -1 },
+    { "cyclo_phi84_10615", "4188706858918770060920107473043138186194082197453910929496342293441843278304699970392192080037601",
+      NULL, SNFS_BRENT, ST_POLY, ANY, ANY, 6, -1, 42 },
+    { "xyyxf_cyclo42", "105^168+168^105",
+      "116828958454431127485239241358684269359134352619682267983198254354987756111412974552694993941108966923531222447507",
+      SNFS_XYYXF, ST_POLY, 114, 0, 6, 114.70, 42 },
 };
 #define NCASES ((int)(sizeof cases / sizeof cases[0]))
 
@@ -360,6 +376,9 @@ static void snfs_case_run(tk_ctx *tk, const snfs_case *c)
         TK_CHECKF(tk, s->poly->rat.degree == 1, "%s: rational poly degree %u", c->expr,
             s->poly->rat.degree);
         TK_CHECKF(tk, deg >= 2 && deg <= 8, "%s: algebraic degree %d", c->expr, deg);
+        if (c->form_exp > 0)
+            TK_CHECKF(tk, s->exp1 == c->form_exp,
+                "%s: SNFS form exponent %d, expected %d", c->expr, s->exp1, c->form_exp);
 
         mpz_set(Y0, s->poly->rat.coeff[0]);
         mpz_set(Y1, s->poly->rat.coeff[1]);
@@ -413,7 +432,28 @@ CASE_FN(12) CASE_FN(13) CASE_FN(14) CASE_FN(15) CASE_FN(16) CASE_FN(17)
 CASE_FN(18) CASE_FN(19) CASE_FN(20) CASE_FN(21) CASE_FN(22) CASE_FN(23)
 CASE_FN(24) CASE_FN(25) CASE_FN(26) CASE_FN(27) CASE_FN(28) CASE_FN(29)
 CASE_FN(30) CASE_FN(31) CASE_FN(32) CASE_FN(33) CASE_FN(34) CASE_FN(35)
-CASE_FN(36)
+CASE_FN(36) CASE_FN(37) CASE_FN(38) CASE_FN(39) CASE_FN(40) CASE_FN(41) CASE_FN(42) CASE_FN(43)
+CASE_FN(44)
+
+static void t_gnfs_size_estimate(tk_ctx *tk)
+{
+    snfs_t poly;
+    nfs_job_t job;
+    int via_poly;
+
+    snfs_init(&poly);
+    memset(&job, 0, sizeof(job));
+    poly.difficulty = 113.0;
+    job.snfs = &poly;
+
+    via_poly = est_gnfs_size_via_poly(&poly);
+    TK_CHECKF(tk, via_poly == 93, "SNFS difficulty 113 maps to GNFS size %d, expected about 94",
+        via_poly);
+    TK_CHECKF(tk, est_gnfs_size(&job) == via_poly,
+        "job and polynomial GNFS estimates differ");
+
+    snfs_clear(&poly);
+}
 
 /* ------------------------------------------------------------------ *
  * Black-box: run the yafu binary
@@ -513,6 +553,34 @@ static char *ts_run(const char *tag, const char *args, char *dir, size_t dirlen)
     return ts_slurp(path);
 }
 
+static char *ts_run_input(const char *tag, const char *input, const char *opts,
+    char *dir, size_t dirlen)
+{
+    char path[4600], cmd[9000];
+    FILE *f;
+    TS_MKDIR("yafu_test_snfs.tmp");
+    snprintf(dir, dirlen, "yafu_test_snfs.tmp/%s", tag);
+    TS_MKDIR(dir);
+    snprintf(path, sizeof path, "%s/input.txt", dir);
+    f = fopen(path, "wb");
+    if (f == NULL) return NULL;
+    fprintf(f, "%s\n", input);
+    fclose(f);
+#if defined(_WIN32)
+    for (size_t i = 0; dir[i]; i++) if (dir[i] == '/') dir[i] = '\\';
+    snprintf(cmd, sizeof cmd, "\"cd /d \"%s\" && \"%s\" %s < input.txt > out.txt 2>&1\"",
+        dir, ts_bin, opts);
+#else
+    snprintf(cmd, sizeof cmd, "cd '%s' && '%s' %s < input.txt > out.txt 2>&1",
+        dir, ts_bin, opts);
+#endif
+    fflush(stdout);
+    if (system(cmd) == -1)
+        return NULL;
+    snprintf(path, sizeof path, "%s/out.txt", dir);
+    return ts_slurp(path);
+}
+
 /* the method factor() settled on last ("fac: job type determined to be X") */
 static int ts_job_type(const char *out, const char *which, int nth)
 {
@@ -607,6 +675,7 @@ static void ts_check_job(tk_ctx *tk, const char *dir, const char *expr, int ndig
 #define BB_SNFS_C190 "2^688+1"
 #define BB_C85 "4026441132641338206935076539055337224157349068413338560230768350534670023276796041989"
 #define BB_C100 "6583474337077286035901994243868706192275025152834104495868770200652039120096298882866287304200021941"
+#define BB_FIB_LLL "28397769013835663644453732044228706686262604418753102370649750088121025154467512950127700823897668147"
 
 /* the sieve method factor() actually started: -max_nfs 1 / -max_siqs 1 make
    it report the choice ("... job size larger than specified maximum") and
@@ -668,6 +737,26 @@ static void t_cli_snfs_default(tk_ctx *tk)
     TK_CHECKF(tk, equiv > 0 && tgt > 0 && tgt > 4.0 / 13.0 * equiv - 0.01 &&
         tgt < 4.0 / 13.0 * equiv + 0.01,
         "snfs ecm target %1.2f does not match 4/13 * %d", tgt, equiv);
+    free(out);
+}
+
+static void t_cli_lindep_snfs_choice(tk_ctx *tk)
+{
+    char dir[1024];
+    char *out;
+    if (!ts_find_bin()) return;
+    out = ts_run_input("fib_lll_snfs",
+        "factor(" BB_FIB_LLL ")",
+        "-plan none -max_nfs 1 -max_siqs 1 -v -lindep_poly_search 1",
+        dir, sizeof dir);
+    TK_REQUIRE(tk, out != NULL, "could not run yafu");
+    if (tk_verbose(tk))
+        printf("        fib_lll_snfs: first job type '%.4s', sieve '%s'\n",
+            ts_first_job_type(out), ts_sieve(out));
+    ts_expect(tk, out, "Fibonacci LLL form", "snfs", "gnfs", "nfs");
+    TK_CHECKF(tk, strstr(out,
+        "LLL polynomial estimate") != NULL,
+        "factor() did not report its cached Fibonacci SNFS estimate");
     free(out);
 }
 
@@ -907,6 +996,110 @@ static void t_cli_degree(tk_ctx *tk)
     free(out);
 }
 
+static void t_lll_reduction(tk_ctx *tk)
+{
+    mpz_t basis[12];
+    int i, found = 0;
+
+    for (i = 0; i < 12; i++)
+        mpz_init(basis[i]);
+    mpz_set_ui(basis[0], 1);
+    mpz_set_ui(basis[3], 100000);
+    mpz_set_ui(basis[5], 1);
+    mpz_set_ui(basis[7], 100000);
+    mpz_set_ui(basis[10], 1);
+    mpz_set_ui(basis[11], 200000);
+
+    TK_CHECKF(tk, mpz_lll_reduce(basis, 3, 4) == 0,
+        "LLL rejected a full-rank integer basis");
+    for (i = 0; i < 3; i++)
+    {
+        mpz_t* row = basis + i * 4;
+        if (mpz_sgn(row[3]) == 0 &&
+            (mpz_sgn(row[0]) != 0 || mpz_sgn(row[1]) != 0 ||
+                mpz_sgn(row[2]) != 0))
+            found = 1;
+    }
+    TK_CHECKF(tk, found, "LLL did not expose the exact integer relation");
+    TK_CHECKF(tk, mpz_lll_reduce(basis, 4, 3) == -1,
+        "LLL accepted more basis rows than columns");
+
+    for (i = 0; i < 12; i++)
+        mpz_clear(basis[i]);
+}
+
+static void t_fibonacci_lll_fallback(tk_ctx *tk)
+{
+    static const char* input =
+        "28397769013835663644453732044228706686262604418753102370649750088121025154467512950127700823897668147";
+    mpz_t n;
+    fact_obj_t* fobj;
+    snfs_t* detected;
+    snfs_t fallback;
+    nfs_job_t job;
+    int status;
+
+    mpz_init(n);
+    TK_REQUIRE(tk, mpz_set_str(n, input, 10) == 0,
+        "could not parse Fibonacci LLL testcase");
+    fobj = new_default_factorization(n);
+    TK_REQUIRE(tk, fobj != NULL, "new_default_factorization returned NULL");
+    fobj->VFLAG = -1;
+    fobj->LOGFLAG = 0;
+    fobj->nfs_obj.user_degree = 4;
+    TK_CHECKF(tk, fobj->nfs_obj.lindep_poly_search == 0,
+        "Fibonacci LLL search should be disabled by default");
+    mpz_set(fobj->N, n);
+    mpz_set(fobj->input_N, n);
+    mpz_set(fobj->nfs_obj.gmp_n, n);
+
+    detected = snfs_find_form(fobj, n);
+    TK_CHECKF(tk, detected == NULL,
+        "existing special-form detection unexpectedly matched the LLL testcase");
+    if (detected != NULL)
+    {
+        snfs_clear(detected);
+        free(detected);
+    }
+
+    memset(&job, 0, sizeof(job));
+    snfs_init(&fallback);
+    fallback.form_type = SNFS_LUCAS;
+    fallback.coeff1 = 1;
+    fallback.coeff2 = -1;
+    mpz_set(fallback.n, n);
+    status = snfs_choose_poly(fobj, &job, &fallback, 0);
+    TK_CHECKF(tk, status == 0 && job.snfs == NULL,
+        "disabled Fibonacci LLL search unexpectedly returned %d", status);
+    fobj->nfs_obj.lindep_poly_search = 1;
+    fobj->autofact_obj.autofact_active = 1;
+    status = snfs_choose_poly(fobj, &job, &fallback, 0);
+    TK_CHECKF(tk, status > 0 && job.snfs != NULL,
+        "factor() LLL detection failed, status %d", status);
+    if (job.snfs != NULL)
+    {
+        TK_CHECKF(tk, job.snfs->poly->alg.degree == 4,
+            "factor() LLL detection selected degree %u, expected degree 4",
+            job.snfs->poly->alg.degree);
+        TK_CHECKF(tk, mpz_cmp(job.snfs->n, n) == 0,
+            "Fibonacci LLL polynomial input differs from testcase");
+        TK_CHECKF(tk, isfinite(job.snfs->poly->murphy) &&
+            job.snfs->poly->murphy > 0.0,
+            "Fibonacci LLL polynomial has no MurphyE score");
+        TK_CHECKF(tk, ts_common_root(job.snfs->n, job.snfs->poly->alg.coeff,
+            (int)job.snfs->poly->alg.degree, job.snfs->poly->rat.coeff[0],
+            job.snfs->poly->rat.coeff[1]),
+            "Fibonacci LLL algebraic and rational polynomials have no common root");
+        snfs_clear(job.snfs);
+        free(job.snfs);
+        job.snfs = NULL;
+    }
+
+    snfs_clear(&fallback);
+    free_factobj(fobj);
+    mpz_clear(n);
+}
+
 static const tk_test tk__snfs_tests[] = {
     { "brent_2_401m",   t_case_0,  "fast snfs integration" },
     { "brent_2_613m",   t_case_1,  "fast snfs integration" },
@@ -945,7 +1138,19 @@ static const tk_test tk__snfs_tests[] = {
     { "luc_aurif_515",  t_case_34, "fast snfs integration lucas" },
     { "luc_aurif_1005", t_case_35, "fast snfs integration lucas" },
     { "luc_aurif_1495", t_case_36, "fast snfs integration lucas" },
+    { "hcunn_brent_coeff", t_case_37, "fast snfs integration" },
+    { "brent_negative_even_root", t_case_38, "fast snfs integration" },
+    { "brent_power_not_divisible", t_case_39, "fast snfs integration" },
+    { "xyyxf_hcunn_11", t_case_40, "fast snfs integration xyyxf_hcunn" },
+    { "cyclo_buildpoly_1", t_case_41, "fast snfs integration cyclotomic" },
+    { "cyclo_buildpoly_2", t_case_42, "fast snfs integration cyclotomic" },
+    { "cyclo_phi84_10615", t_case_43, "fast snfs integration cyclotomic" },
+    { "xyyxf_cyclo42", t_case_44, "fast snfs integration cyclotomic" },
+    { "gnfs_size_estimate", t_gnfs_size_estimate, "fast snfs integration" },
+    { "lll_reduction", t_lll_reduction, "lll" },
+    { "fibonacci_lll_fallback", t_fibonacci_lll_fallback, "fiblll" },
     { "cli_snfs_default", t_cli_snfs_default, "snfs integration cli" },
+    { "cli_lindep_snfs_choice", t_cli_lindep_snfs_choice, "snfs integration cli lindep" },
     { "cli_gnfs_flag",    t_cli_gnfs_flag,    "snfs integration cli" },
     { "cli_snfs_xover",   t_cli_snfs_xover,   "snfs integration cli" },
     { "cli_gnfs_xover",   t_cli_gnfs_xover,   "snfs integration cli" },
