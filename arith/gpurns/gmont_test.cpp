@@ -8,6 +8,17 @@
  *   make gmont_test && ./gmont_test [seed]
  */
 
+// the host test compiles every FP64 (52-bit limb) configuration
+#ifndef GDPF_N_3
+#define GDPF_N_3 1
+#define GDPF_N_5 1
+#define GDPF_N_8 1
+#define GDPF_N_10 1
+#define GDPF_N_13 1
+#define GDPF_N_15 1
+#define GDPF_N_18 1
+#define GDPF_N_20 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <vector>
@@ -143,8 +154,8 @@ static void check_engine(const gmont_ctx *c, gmp_randstate_t rs)
                 nb++;
         }
     }
-    printf("  CMont<%2d,%2d,%d>: %s (%d curves differ)\n", (int)R::L, (int)TPI, P.fs, nb ? "FAILED" : "ok",
-        nb);
+    printf("  %s L=%2d TPI=%2d fs=%d: %s (%d curves differ)\n", R::kind(), (int)R::L, (int)TPI, P.fs,
+        nb ? "FAILED" : "ok", nb);
     g_bad += nb;
 }
 
@@ -197,6 +208,49 @@ int main(int argc, char **argv)
                 gmont_ctx_free(c);
                 mpz_clear(N);
             }
+    // the FP64 engine (52-bit radix): reference vs GMP, CDpf vs the reference
+    static const int ns[] = { 3, 5, 8, 10, 13, 15, 18, 20 };
+    for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ni++)
+        for (int nrep = 0; nrep < 3; nrep++)
+        {
+            const int n = ns[ni];
+            mpz_t N;
+            mpz_init(N);
+            const int b = (nrep == 1) ? 52 * n - 2 - (int)gmp_urandomm_ui(rs, 40) : 52 * n - 2;
+            if (nrep == 2)
+            {
+                mpz_set_ui(N, 1);
+                mpz_mul_2exp(N, N, b);
+                mpz_sub_ui(N, N, 1 + 2 * gmp_urandomm_ui(rs, 1000));
+            }
+            else
+            {
+                mpz_urandomb(N, rs, b);
+                mpz_setbit(N, b - 1);
+                mpz_setbit(N, 0);
+            }
+            gmont_ctx *c = gmont_ctx_new_dpf(N, n);
+            if (!c)
+            {
+                printf("no dpf ctx n=%d b=%d\n", n, b);
+                g_bad++;
+                mpz_clear(N);
+                continue;
+            }
+            printf("n=%2d (L=%2d) %4d-bit N:\n", n, c->P.L, (int)mpz_sizeinbase(N, 2));
+            for (int rep = 0; rep < 200; rep++)
+            {
+                uint32_t x[GMONT_MAXL], y[GMONT_MAXL];
+                rnd_val(x, c, rs, rep < 64 ? rep % 8 : 9);
+                rnd_val(y, c, rs, rep < 64 ? rep / 8 : 9);
+                check_ref(c, x, y);
+            }
+#define XD(k) check_engine<CDpf<k> >(c, rs);
+            GDPF_CONFIGS(XD)
+#undef XD
+            gmont_ctx_free(c);
+            mpz_clear(N);
+        }
     printf("gmont_test: %s\n", g_bad ? "FAILED" : "PASSED");
     return g_bad != 0;
 }

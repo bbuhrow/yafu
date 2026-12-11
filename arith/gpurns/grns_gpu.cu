@@ -56,13 +56,21 @@
 
 static int g_sms = 0;
 static int g_force_rns = 0;         // -rns: use the RNS kernels even where a CIOS config exists
+static int g_dpf = 0;               // -dpf: the FP64 engine (CDpf) where one is compiled
 static int g_occ = 0;               // -occ K: pad dynamic smem so at most K chain blocks fit per SM (0: no cap)
 
 // the CIOS setup for a b-bit modulus, if one is compiled and not overridden
 static bool cios_cfg(int bits, Cfg &c)
 {
-    int L, fs, tpi;
-    if (g_force_rns || !gmont_choose(bits, &L, &fs, &tpi))
+    int L, fs, tpi, n;
+    if (g_force_rns)
+        return false;
+    if (g_dpf && gdpf_choose(bits, &n))
+    {
+        c.yao = 0; c.wb = 32; c.n = 0; c.mont = 2; c.bits = bits;
+        return true;
+    }
+    if (!gmont_choose(bits, &L, &fs, &tpi))
         return false;
     c.yao = 0; c.wb = 32; c.n = 0; c.mont = 1; c.bits = bits;
     return true;
@@ -640,6 +648,57 @@ __global__ void k_mac64w(uint32_t *out, int iters)
     out[blockIdx.x * blockDim.x + threadIdx.x] = r;
 }
 
+// pipe throughput for the CIOS engines: MODE 0: 52 x 52 products as CDpf
+// does them (2 DFMA + DADD, hi / lo added to 64-bit integers); MODE 1: 32 x 32
+// products (IMAD.WIDE) added to 64-bit integers; MODE 2: both, alternating
+// accumulators (do the FP64 and integer pipes overlap?).  b from a uniform
+// global table (one load per j for all NACC products).
+template <int MODE>
+__global__ void k_pipe(const double *dtab, uint32_t *out, int iters)
+{
+    double ad[NACC];
+    uint32_t ai[NACC];
+    uint64_t acc[NACC], acc2[NACC];
+    for (int k = 0; k < NACC; k++)
+    {
+        ai[k] = threadIdx.x * 2654435761u + k * 40503u + 1;
+        ad[k] = gdpf_of(((uint64_t)ai[k] * 0x9e3779b97f4a7c15ull) & GMONT_M52);
+        acc[k] = 0; acc2[k] = 0;
+    }
+    for (int it = 0; it < iters; it++)
+    {
+#pragma unroll
+        for (int j = 0; j < 64; j++)
+        {
+            const double bd = __ldg(dtab + j);
+            const uint32_t bi = c_tab[j];
+#pragma unroll
+            for (int k = 0; k < NACC; k++)
+            {
+                if (MODE == 0 || (MODE == 2 && (k & 1) == 0))
+                {
+                    uint64_t h, l;
+                    gdpf_prod(ad[k], bd, h, l);
+                    acc[k] += h;
+                    acc2[k] += l;
+                }
+                else
+                    acc[k] += (uint64_t)ai[k] * bi;
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < NACC; k++)
+        {
+            ai[k] ^= (uint32_t)acc[k];
+            ad[k] = gdpf_of((acc[k] ^ acc2[k]) & GMONT_M52);
+        }
+    }
+    uint32_t r = 0;
+    for (int k = 0; k < NACC; k++)
+        r ^= (uint32_t)acc[k] ^ (uint32_t)(acc[k] >> 32) ^ (uint32_t)acc2[k];
+    out[blockIdx.x * blockDim.x + threadIdx.x] = r;
+}
+
 __global__ void k_sync(uint32_t *out, int iters)
 {
     uint32_t x = threadIdx.x;
@@ -672,6 +731,7 @@ struct MicroArg
 {
     int which, blocks, tpb, iters;
     uint32_t *g_tab, *out;
+    double *d_tab;
 };
 
 static void launch_micro(void *p)
@@ -686,6 +746,9 @@ static void launch_micro(void *p)
     case 4: k_mac96c<<<m->blocks, m->tpb>>>(m->out, m->iters); break;
     case 5: k_mac64w<<<m->blocks, m->tpb>>>(m->out, m->iters); break;
     case 6: k_sync<<<m->blocks, m->tpb>>>(m->out, m->iters); break;
+    case 7: k_pipe<0><<<m->blocks, m->tpb>>>(m->d_tab, m->out, m->iters); break;
+    case 8: k_pipe<1><<<m->blocks, m->tpb>>>(m->d_tab, m->out, m->iters); break;
+    case 9: k_pipe<2><<<m->blocks, m->tpb>>>(m->d_tab, m->out, m->iters); break;
     }
 }
 
@@ -720,6 +783,30 @@ static int do_micro(void)
         double gmac = macs / (ms * 1e6);
         printf("%-52s %8.1f GMAC/s  %6.1f MAC/clk/SM\n", names[w], gmac,
             gmac / (g_sms * g_clock_ghz));
+    }
+    {
+        // the CIOS engines' products: FP64 (52-bit) vs IMAD.WIDE (32-bit), alone and mixed
+        std::vector<double> dt(64);
+        for (int i = 0; i < 64; i++)
+            dt[i] = (double)(((uint64_t)tab[i] * 0x9e3779b97f4a7c15ull) & GMONT_M52);
+        CK(cudaMalloc(&m.d_tab, 64 * sizeof(double)));
+        CK(cudaMemcpy(m.d_tab, dt.data(), 64 * sizeof(double), cudaMemcpyHostToDevice));
+        static const char *pn[] = { "FP64 52x52 products (2 DFMA + DADD), int64 acc",
+                                    "IMAD.WIDE 32x32 products, int64 acc",
+                                    "half FP64 52x52, half IMAD.WIDE 32x32 (mixed)" };
+        for (int w = 0; w < 3; w++)
+        {
+            m.which = 7 + w;
+            m.iters = 500;
+            float ms = time_launch(launch_micro, &m);
+            const double prods = (double)m.blocks * m.tpb * m.iters * 64 * NACC;
+            const double nf = w == 0 ? prods : w == 1 ? 0 : prods / 2;    // 52-bit products
+            const double ni = prods - nf;                                   // 32-bit products
+            const double clk = ms * 1e6 * g_sms * g_clock_ghz;              // SM-clocks
+            printf("%-52s %6.1f products/clk/SM  %8.0f bit^2/clk/SM\n", pn[w], prods / clk,
+                (nf * 2704.0 + ni * 1024.0) / clk);
+        }
+        cudaFree(m.d_tab);
     }
     for (int warps = 4; warps <= 32; warps *= 2)
     {
@@ -1296,6 +1383,9 @@ static int ecmc_cfg(Setup &S, int mode, mpz_t p, int L, uint64_t b1)
 #define X(l, t, f) bad += ecmc_one<CMont<l, t, f> >(S, mode, p, L, b1, &ran);
         GMONT_CONFIGS(X)
 #undef X
+#define XD(n) bad += ecmc_one<CDpf<n> >(S, mode, p, L, b1, &ran);
+        GDPF_CONFIGS(XD)
+#undef XD
     }
     else if (!S.yao)
     {
@@ -1606,7 +1696,7 @@ static int do_prof(int argc, char **argv)
             if (bits > 0 && bits <= g_bandtab[i]) { c.bits = g_bandtab[i]; break; }
     if (!c.bits)
     {
-        printf("usage: grns_gpu prof <bits <= 2048> [-check] [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0] [-rns] [-occ K]\n"
+        printf("usage: grns_gpu prof <bits <= 2048> [-check] [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0] [-rns] [-dpf] [-occ K]\n"
             "  CIOS (exact size) where a configuration is compiled (<= 1024 bits), else the RNS band;\n"
             "  -rns: RNS even where CIOS exists\n"
             "  -check: first the ecmc correctness run for the size (GPU vs host, word for word)\n");
@@ -1631,6 +1721,9 @@ static int do_prof(int argc, char **argv)
 #define X(l, t, f) bad += ecmc_one<CMont<l, t, f> >(C, 0, p, 1024, 2000, &cran);
                 GMONT_CONFIGS(X)
 #undef X
+#define XD(n) bad += ecmc_one<CDpf<n> >(C, 0, p, 1024, 2000, &cran);
+                GDPF_CONFIGS(XD)
+#undef XD
             }
             else
             {
@@ -1656,6 +1749,9 @@ static int do_prof(int argc, char **argv)
 #define X(l, t, f) prof_one<CMont<l, t, f> >(S, o, &ran);
             GMONT_CONFIGS(X)
 #undef X
+#define XD(n) prof_one<CDpf<n> >(S, o, &ran);
+            GDPF_CONFIGS(XD)
+#undef XD
         }
         else
         {
@@ -1717,6 +1813,9 @@ static int do_run(const char *nstr, DrvOpts &o)
 #define X(l, t, f) nfac += drv_one<CMont<l, t, f> >(S, o, &ran, &saved);
         GMONT_CONFIGS(X)
 #undef X
+#define XD(n) nfac += drv_one<CDpf<n> >(S, o, &ran, &saved);
+        GDPF_CONFIGS(XD)
+#undef XD
     }
     else
     {
@@ -1753,6 +1852,8 @@ int main(int argc, char **argv)
                 dev = atoi(argv[i] + 2);
             else if (!strcmp(argv[i], "-rns"))
                 g_force_rns = 1;
+            else if (!strcmp(argv[i], "-dpf"))
+                g_dpf = 1;
             else if (!strcmp(argv[i], "-occ") && i + 1 < argc)
                 g_occ = atoi(argv[++i]);
             else
@@ -1786,6 +1887,12 @@ int main(int argc, char **argv)
 #define X(l, t, f) printf(" (%d,%d,%d)", l, t, f);
     GMONT_CONFIGS(X)
 #undef X
+    printf("; FP64 configs (n):");
+#define X(n) printf(" %d", n);
+    GDPF_CONFIGS(X)
+#undef X
+    if (g_dpf)
+        printf("; -dpf: FP64 engine");
     printf("%s", g_force_rns ? "; -rns: RNS forced" : "");
     if (g_occ > 0)
         printf("; -occ %d: at most %d chain blocks/SM", g_occ, g_occ);
@@ -1837,7 +1944,7 @@ int main(int argc, char **argv)
         }
         if (nstr == NULL)
         {
-            printf("usage: grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev] [-rns] [-occ K]\n"
+            printf("usage: grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev] [-rns] [-dpf] [-occ K]\n"
                 "  CIOS Montgomery for N up to 1024 bits, RNS above (-rns: RNS for every size)\n"
                 "  N <= 2048-bit odd modulus; writes a GMP-ECM resume line per surviving curve\n"
                 "  -c default/rounds to a full wave (SMs x blocks/SM x 32) for peak efficiency\n");

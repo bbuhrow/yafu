@@ -31,6 +31,8 @@ cd "$(dirname "$0")"
 #   kind cios: built CIOS-only (-DGRNS_NO_RNS=1) with just the L words each
 #              size needs (GMONT_LSEL); run as "prof <bits>" (exact size)
 #   kind rns:  built RNS-only (-DGMONT_NONE=1) with just those bands; run with -rns
+#   kind dpf:  the FP64 engine (52-bit limbs) only, with just the limb counts
+#              the sizes need (-DGDPF_N_<n>=1); run with -dpf
 #   run flags: extra grns_gpu arguments, e.g. -occ K (at most K chain blocks
 #              per SM, by padding dynamic shared memory)
 #   binary of: run another variant's binary instead of building one (that
@@ -58,6 +60,10 @@ VARIANTS=(
 "lpk8   |cios|766 1022|-DGMONT_LOOP_K=8||"
 "lp1    |cios|766 894 1022 1024|-DGMONT_TPI_24=1 -DGMONT_TPI_28=1 -DGMONT_TPI_32=1||"
 "lp12   |cios|382 510 638|-DGMONT_LOOP_MINL=12||"
+"dpf    |dpf |$ALLC|||"
+"dpfo1  |dpf |$MID||-occ 1|dpf"
+"dpf4   |dpf |$MID|-DGMONT_WPB=4||"
+"dpfu   |dpf |638 766|-DGDPF_LOOP_MINN=99||"
 )
 
 trim() { local x="$*"; x="${x#"${x%%[![:space:]]*}"}"; echo "${x%"${x##*[![:space:]]}"}"; }
@@ -88,6 +94,16 @@ build_one() {
     if [ "$kind" = rns ]; then
         sel="-DGMONT_NONE=1 -DGRNS_BANDSEL"
         for b in $sizes; do sel="$sel -DGRNS_BAND_$b=1"; done
+    elif [ "$kind" = dpf ]; then
+        sel="-DGRNS_NO_RNS=1 -DGMONT_LSEL"
+        for b in $sizes; do
+            for n in 3 5 8 10 13 15 18 20; do
+                if [ $((52 * n - 2)) -ge "$b" ]; then
+                    case " $sel " in *" -DGDPF_N_$n=1 "*) ;; *) sel="$sel -DGDPF_N_$n=1";; esac
+                    break
+                fi
+            done
+        done
     else
         sel="-DGRNS_NO_RNS=1 -DGMONT_LSEL"
         for b in $sizes; do sel="$sel -DGMONT_L_$(( ((b + 31) / 32 + 3) / 4 * 4 ))=1"; done
@@ -138,7 +154,7 @@ for v in "${VARIANTS[@]}"; do
         printf "%-7s %5s  %s\n" "$name" "-" "NO BINARY (see build_${binof:-$name}.txt)" >> "$SUM"
         continue
     fi
-    rf="$(trim "$rflags")"; [ "$kind" = rns ] && rf="$rf -rns"
+    rf="$(trim "$rflags")"; [ "$kind" = rns ] && rf="$rf -rns"; [ "$kind" = dpf ] && rf="$rf -dpf"
     for b in $sizes; do
         f="$OUT/run_${name}_$b.txt"
         note "run $name $b"
@@ -158,6 +174,17 @@ for v in "${VARIANTS[@]}"; do
         printf "%-7s %5s  %-6s %-34s %5s %6s %4s %10s %10s  %s\n" "$name" "$b" "${chk:-?}" "${cfg:-?}" "${regs:-?}" "${stk:-?}" \
             "${blk:-?}" "${mn:-?}" "${mx:-?}" "$nb/$ub" >> "$SUM"
     done
+done
+
+# pipe microbenchmark (FP64 52-bit vs IMAD.WIDE 32-bit products, alone and
+# mixed) and the older MAC / barrier micro numbers, from any built binary
+for v in base dpf "${VARIANTS[@]%%|*}"; do
+    v=$(trim "$v")
+    if [ -x "bin/grns_gpu_$v" ]; then
+        note "micro (bin/grns_gpu_$v)"
+        timeout 600 "bin/grns_gpu_$v" -d "$DEV" micro > "$OUT/micro.txt" 2>&1
+        break
+    fi
 done
 
 note "done $(date)"

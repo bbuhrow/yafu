@@ -58,6 +58,31 @@ trip, and at TPI 1 the single-accumulator rows instead of the dual ones.
 | `lpk2` `lpk8` | 766 1022 | 2 / 8 rows per loop trip instead of 4 |
 | `lp1` | 766 894 1022 1024 | TPI 1 at L 24-32 with the rolled loop (small code, no shuffles) |
 | `lp12` | 382 510 638 | rolled loop from L = 12 (TPI 1 at L 12-16 then uses single-accumulator rows) |
+| `dpf` | 126 ... 1022, 1024 | **the FP64 engine** (see below), run with `-dpf` |
+| `dpfo1` | 254 510 766 1022 | the `dpf` binary with `-occ 1` |
+| `dpf4` | 254 510 766 1022 | FP64 engine, 4 warps per block |
+| `dpfu` | 638 766 | FP64 engine fully unrolled at n = 13, 15 (default: rolled from n = 13) |
+
+### The FP64 engine (`CDpf<n>`, `-dpf`)
+
+Data-center GPUs have fast FP64 units that the integer kernels leave idle.
+`CDpf<n>` keeps N in n 52-bit limbs (R = 2^(52 n), lazy: N < R/4) and forms
+each 52 x 52 -> 104-bit limb product exactly on the FP64 units, following
+Emmart, Luo and Weems (ARITH 2018): `h = fma_rz(a, b, 2^104)`,
+`s = (2^104 + 2^52) - h`, `l = fma_rz(a, b, s)`. The high and low halves are
+the bit patterns of h and l, added straight into 64-bit integer accumulators;
+the constant offsets are taken off once per row. One thread per curve; the
+CIOS rows are fully unrolled up to n = 10 and rolled from n = 13. Limb counts
+n = 3 5 8 10 13 15 18 20 serve the 128-bit steps up to 1024 bits (1038 bits
+at n = 20). Values are stored as ordinary 32-bit words, so add / sub / load /
+store are the 32-bit engine's.
+
+On paper: a 52-bit product costs 2 DFMA + 1 DADD on the FP64 pipe plus about
+2.6 integer adds, against (52/32)^2 = 2.64 IMAD.WIDE for the same bits. So it
+only wins if the FP64 pipe is faster per op than IMAD.WIDE, or if both pipes
+can be kept busy. `micro.txt` (from `grns_gpu micro`) measures exactly that:
+products per clock per SM for FP64 52-bit products, IMAD.WIDE 32-bit products,
+and a half-and-half mix, in bit^2 per clock so they compare directly.
 
 `-occ K` (new `grns_gpu` argument) pads the dynamic shared memory until at
 most K chain blocks fit on an SM. The padding is never used; it only limits
@@ -103,11 +128,16 @@ variant's timing is meaningless; please send the package anyway.
 | `GMONT_LOOP_MINL` | 24 | L at and above which the multiplier is a rolled loop (99: never) |
 | `GMONT_LOOP_K` | 4 | rows per trip of the rolled loop (2 or 1 if it does not divide the words per thread) |
 | `GRNS_LB_MINB` | 0 | > 0: `__launch_bounds__(TPB, K)` on the Edwards kernels |
+| `GDPF_N_<n>` | unset | 1: build the FP64 engine for n 52-bit limbs (none by default) |
+| `GDPF_LOOP_MINN` | 13 | FP64 engine: n at and above which the row loop is rolled (99: never) |
+| `GDPF_LOOP_K` | 4 | FP64 engine: rows per trip (the largest divisor of n up to this) |
 | `GRNS_NO_RNS` | 0 | 1: build without the option-C RNS kernels |
 | `GMONT_NONE` | 0 | 1: build without CIOS (RNS only) |
 
 Run time: `grns_gpu run <N>` and `prof <bits>` use CIOS up to 1024 bits and
-RNS above; `-rns` forces RNS; `-occ K` caps the chain kernel at K blocks per SM.
+RNS above; `-rns` forces RNS; `-dpf` uses the FP64 engine where one is built;
+`-occ K` caps the chain kernel at K blocks per SM. `grns_gpu micro` runs the
+microbenchmarks (the package saves them as `micro.txt`).
 
 ## RNS switches (unchanged)
 

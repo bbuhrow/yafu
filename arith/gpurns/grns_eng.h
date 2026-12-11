@@ -45,14 +45,16 @@ struct YEng
 struct Cfg
 {
     int yao, wb, bits, n;       // n = 0: cost-model choice
-    int mont;                   // 1: CIOS Montgomery (gmont.h); L / fs / TPI chosen from bits
+    int mont;                   // 1: CIOS Montgomery (gmont.h); L / fs / TPI chosen from bits;
+                                // 2: the FP64 engine (52-bit limbs, CDpf); n chosen from bits
 };
 
 // one configured engine (host tables) and its context
 struct Setup
 {
     int yao, nw, k, maxalpha;
-    int mont, mL, mfs, mtpi;    // CIOS Montgomery setup (mont = 1): L words, fs, TPI
+    int mont, mL, mfs, mtpi;    // CIOS Montgomery setup (mont = 1, 2): L words, fs, TPI
+    int mn;                     // mont = 2: 52-bit limbs
     gmont_ctx *mctx;
     grns_s_fixed_t *sfx; grns_s_ctx_t *sctx;
     grns_y_fixed_t *yfx; grns_y_ctx_t *yctx;
@@ -64,6 +66,17 @@ struct Setup
         mont = c.mont;
         mctx = NULL;
         sfx = NULL; sctx = NULL; yfx = NULL; yctx = NULL;
+        mn = 0;
+        if (mont == 2)
+        {
+            yao = 0;
+            if (!gdpf_choose(c.bits, &mn))
+                return false;
+            mL = (52 * mn + 31) / 32; mfs = 0; mtpi = 1;
+            nw = mL; k = 1; maxalpha = 0;
+            sprintf(name, "dpf         %5d bits n=%2d (L=%2d)", c.bits, mn, mL);
+            return true;
+        }
         if (mont)
         {
             yao = 0;
@@ -106,7 +119,7 @@ struct Setup
             mpz_setbit(N, (mp_bitcnt_t)(c.bits - 1));
             mpz_setbit(N, 0);
             if (mont)
-                mctx = gmont_ctx_new(N, mL, mfs);
+                mctx = mont == 2 ? gmont_ctx_new_dpf(N, mn) : gmont_ctx_new(N, mL, mfs);
             else if (yao)
                 yctx = grns_y_ctx_init(yfx, N);
             else
@@ -121,7 +134,7 @@ struct Setup
         if (!fixed(c))
             return false;
         if (mont)
-            mctx = gmont_ctx_new(N, mL, mfs);
+            mctx = mont == 2 ? gmont_ctx_new_dpf(N, mn) : gmont_ctx_new(N, mL, mfs);
         else if (yao)
             yctx = grns_y_ctx_init(yfx, N);
         else

@@ -9,6 +9,17 @@
  *   make grns_edwc_test && ./grns_edwc_test [seed]
  */
 
+// the host test compiles every FP64 (52-bit limb) configuration
+#ifndef GDPF_N_3
+#define GDPF_N_3 1
+#define GDPF_N_5 1
+#define GDPF_N_8 1
+#define GDPF_N_10 1
+#define GDPF_N_13 1
+#define GDPF_N_15 1
+#define GDPF_N_18 1
+#define GDPF_N_20 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -254,6 +265,55 @@ int main(int argc, char **argv)
                 X2(1) X2(2) X2(8) X2(16)
 #undef L_
 #undef X2
+                job.done();
+                S.done();
+                mpz_clears(N, p, NULL);
+            }
+    }
+
+    // every FP64 configuration (GDPF_CONFIGS), at its largest modulus (52 n - 2
+    // bits) and at 32 L - 2 bits of the CIOS step it serves
+    {
+        printf("\nall FP64 configurations vs option A (MEng, 52-bit radix):\n");
+        const int ML = 32 * GMONT_WPB;
+        static const int ns[] = { 3, 5, 8, 10, 13, 15, 18, 20 };
+        for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ni++)
+            for (int big = 0; big < 2; big++)
+            {
+                const int n = ns[ni];
+                Cfg c; c.yao = 0; c.wb = 32; c.n = 0; c.mont = 2;
+                c.bits = big ? 52 * n - 2 : (52 * n - 2) / 32 * 32 - 2;
+                int nn;
+                if (!gdpf_choose(c.bits, &nn) || nn != n)
+                    continue;
+                Setup S;
+                mpz_t N, p;
+                mpz_inits(N, p, NULL);
+                edw_make_pq(N, p, c.bits, 25, rs);
+                if (!S.init_n(c, N))
+                {
+                    printf("no FP64 setup for %d bits\n", c.bits);
+                    bad++;
+                    mpz_clears(N, p, NULL);
+                    continue;
+                }
+                EdwJob job;
+                job.init(S, ML, 6, 400, 512, 2);
+                std::vector<uint32_t> abuf = job.buf;
+                MEng e = S.m_eng();
+                HostRunner<MEng> hr(e, job, abuf.data(), 0, ML);
+                job.run(hr);
+                const gmont_par &P = S.mctx->P;
+                printf("%s:\n", S.name);
+                int ran = 0;
+#define XD(k) if (CDpf<k>::match(P)) { ran = 1; bad += run_c<CDpf<k> >(job, S, P, abuf, p); }
+                GDPF_CONFIGS(XD)
+#undef XD
+                if (!ran)
+                {
+                    printf("  no CDpf matched\n");
+                    bad++;
+                }
                 job.done();
                 S.done();
                 mpz_clears(N, p, NULL);

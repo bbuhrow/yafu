@@ -395,3 +395,27 @@ moves. TPI 1 in loop mode uses the single-accumulator rows (the dual ones
 index by absolute position). Host tests pass with the loop at every L and
 K = 3 (falls back to 2/1), 4, 8. Variants and how to read them:
 `arith/gpurns/EXP_README.md`.
+
+### FP64 engine (added to the run 2 package, 2026-12-10)
+
+`CDpf<n>` (gmont_ops_c.h): N in n 52-bit limbs, R = 2^(52 n), lazy, TPI 1.
+Limb products on the FP64 units as in Emmart, Luo, Weems (ARITH 2018):
+`h = fma_rz(a, b, 2^104)`, `s = (2^104 + 2^52) - h`, `l = fma_rz(a, b, s)`;
+the doubles' bit patterns are the integer halves plus fixed offsets, added
+directly into unnormalized 64-bit accumulators, offsets removed per row.
+It derives from `CMont<ceil(52 n / 32), 1, 0>`: storage, load / store and
+add / sub are shared (values < 2N in 32-bit words; add / sub do not depend on
+R). `gmont_par` gained `n52`, `ninv52`, `N52[]`, `Nd[]`; `gmont_ctx_new_dpf`;
+the host reference `gmont_mul_r52` (exact 52 x 52 products, portable);
+Setup mode `mont = 2`; driver flag `-dpf`; configs `-DGDPF_N_<n>=1` (none by
+default). Rows unrolled up to n = 10, rolled from n = 13 (`GDPF_LOOP_MINN`),
+rows per trip the largest divisor of n up to 4.
+
+Host tests: reference vs GMP and `CDpf` vs reference (gmont_test, all n,
+3 N shapes, edge operands, rolled at every n with K = 3, 4, 5) and the full
+Edwards stage 1 (grns_edwc_test, 16 FP64 cases) pass. sm_80: n = 5 no spills
+(130 registers), n = 10 255 registers with 44 B spill; n = 10 chain kernel
+6040 DFMA + 3380 DADD (vs 12780 IMAD.WIDE for 32-bit L = 16 at TPI 1).
+Paper cost per 52-bit product: 3 FP64-pipe ops vs 2.64 IMAD.WIDE for the
+same bits, so the outcome hinges on the A100's relative FP64 / IMAD.WIDE
+rates and pipe overlap; `grns_gpu micro` now measures those (k_pipe).

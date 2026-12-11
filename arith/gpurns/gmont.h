@@ -9,6 +9,9 @@
  *   fs = 0 ("lazy", N < R / 4):           values in [0, 2N), no final
  *          subtraction (inputs < 2N give a product < 2N), add / sub reduce
  *          by 2N.
+ * 52-bit radix (n52 > 0, the FP64 engine CDpf in gmont_ops_c.h): R =
+ * 2^(52 n52), lazy only (fs = 0, N < R / 4); values are still stored as
+ * L = ceil(52 n52 / 32) 32-bit words, and add / sub are the same functions.
  * Every operation is a function of its inputs' integer values only: the
  * Montgomery product is t = (x y + m N) / R with m = -x y N^-1 mod R (unique),
  * then the fs policy.  So any correct implementation (host loop, one thread,
@@ -31,6 +34,8 @@
 #endif
 
 #define GMONT_MAXL 64
+#define GMONT_MAXN52 40             // 52-bit limbs (2080 bits)
+#define GMONT_M52 0xfffffffffffffull
 
 // parameters, passed by value as a kernel argument (lands in the constant
 // bank, so P.N[w] with a compile-time w is a constant-bank operand)
@@ -40,6 +45,10 @@ struct gmont_par
     uint32_t ninv;              // -N^-1 mod 2^32
     uint32_t N[GMONT_MAXL];
     uint32_t M[GMONT_MAXL];     // the add / sub modulus: N (fs = 1) or 2N (fs = 0)
+    int n52;                    // > 0: 52-bit radix, R = 2^(52 n52) (CDpf); 0: R = 2^(32 L)
+    uint64_t ninv52;            // -N^-1 mod 2^52
+    uint64_t N52[GMONT_MAXN52]; // N in 52-bit limbs
+    double Nd[GMONT_MAXN52];    // the same limbs as doubles (exact)
 };
 
 // ---------------------------------------------------------------------------
@@ -131,6 +140,39 @@ struct gmont_par
 #define GMONT_CONFIGS(X)
 #endif
 
+// ---------------------------------------------------------------------------
+// The FP64 (52-bit limb) configurations, X(n): n limbs, TPI 1, lazy.  None by
+// default; -DGDPF_N_<n>=1 builds the listed ones (n = 3 5 8 10 13 15 18 20,
+// one per 128-bit step: 52 n - 2 >= 32 L).  Selected at run time by -dpf.
+// ---------------------------------------------------------------------------
+#define GDPF_ON(n) GDPF_ON_(GDPF_N_##n)
+#define GDPF_ON_(v) GDPF_ON__(v)
+#define GDPF_ON__(v) GDPF_IF_##v
+#define GDPF_IF_1(X, n) X(n)
+#define GDPF_IF_GDPF_N_3(X, n)
+#define GDPF_IF_GDPF_N_5(X, n)
+#define GDPF_IF_GDPF_N_8(X, n)
+#define GDPF_IF_GDPF_N_10(X, n)
+#define GDPF_IF_GDPF_N_13(X, n)
+#define GDPF_IF_GDPF_N_15(X, n)
+#define GDPF_IF_GDPF_N_18(X, n)
+#define GDPF_IF_GDPF_N_20(X, n)
+#define GDPF_SEL(X, n) GDPF_ON(n)(X, n)
+#define GDPF_CONFIGS(X) \
+    GDPF_SEL(X, 3) GDPF_SEL(X, 5) GDPF_SEL(X, 8) GDPF_SEL(X, 10) \
+    GDPF_SEL(X, 13) GDPF_SEL(X, 15) GDPF_SEL(X, 18) GDPF_SEL(X, 20)
+
+// the FP64 configuration for a b-bit modulus (smallest n with b <= 52 n - 2)
+static inline int gdpf_choose(int b, int *n)
+{
+    int best = 0;
+#define X(k) if (b <= 52 * (k) - 2 && (best == 0 || (k) < best)) best = (k);
+    GDPF_CONFIGS(X)
+#undef X
+    *n = best;
+    return best != 0;
+}
+
 // the configuration for a b-bit modulus; returns 0 if none is compiled
 static inline int gmont_choose(int b, int *L, int *fs, int *tpi)
 {
@@ -150,10 +192,91 @@ static inline int gmont_choose(int b, int *L, int *fs, int *tpi)
 // host / device reference arithmetic on L-word numbers, word i at x[i * st]
 // ---------------------------------------------------------------------------
 
+// 52 x 52 -> 104-bit product, exact, portable: hi = P >> 52, lo = P mod 2^52
+GMONT_HD static inline void gmont_mul52(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+{
+    const uint64_t a0 = a & 0x3ffffff, a1 = a >> 26, b0 = b & 0x3ffffff, b1 = b >> 26;
+    const uint64_t mid = a1 * b0 + a0 * b1;                 // < 2^53
+    uint64_t l = a0 * b0 + ((mid & 0x3ffffff) << 26);       // < 2^53
+    *hi = a1 * b1 + (mid >> 26) + (l >> 52);
+    *lo = l & GMONT_M52;
+}
+
+// L 32-bit words (stride st) <-> n 52-bit limbs
+GMONT_HD static inline void gmont_to52(uint64_t *d, int n, const uint32_t *x, int L, int st)
+{
+    for (int j = 0; j < n; j++)
+    {
+        const int q = 52 * j / 32, r = 52 * j % 32;
+        uint64_t v = x[(size_t)q * st];
+        if (q + 1 < L) v |= (uint64_t)x[(size_t)(q + 1) * st] << 32;
+        v >>= r;
+        if (r > 12 && q + 2 < L) v |= (uint64_t)x[(size_t)(q + 2) * st] << (64 - r);
+        d[j] = v & GMONT_M52;
+    }
+}
+GMONT_HD static inline void gmont_from52(uint32_t *z, int L, int st, const uint64_t *d, int n)
+{
+    for (int i = 0; i < L; i++)
+    {
+        const int q = 32 * i / 52, r = 32 * i % 52;
+        uint64_t v = q < n ? d[q] >> r : 0;
+        if (r > 20 && q + 1 < n) v |= d[q + 1] << (52 - r);
+        z[(size_t)i * st] = (uint32_t)v;
+    }
+}
+
+// the 52-bit-radix Montgomery product (lazy): t = (x y + m N) / 2^(52 n)
+GMONT_HD static inline void gmont_mul_r52(const gmont_par &P, uint32_t *z, const uint32_t *x,
+    const uint32_t *y, int st)
+{
+    const int n = P.n52;
+    uint64_t a[GMONT_MAXN52], b[GMONT_MAXN52], t[GMONT_MAXN52 + 2], h, l;
+    gmont_to52(a, n, x, P.L, st);
+    gmont_to52(b, n, y, P.L, st);
+    for (int j = 0; j < n + 2; j++)
+        t[j] = 0;
+    for (int i = 0; i < n; i++)
+    {
+        uint64_t c = 0;
+        for (int j = 0; j < n; j++)
+        {
+            gmont_mul52(a[j], b[i], &h, &l);
+            const uint64_t v = t[j] + l + c;
+            t[j] = v & GMONT_M52;
+            c = (v >> 52) + h;
+        }
+        uint64_t v = t[n] + c;
+        t[n] = v & GMONT_M52;
+        t[n + 1] += v >> 52;
+        const uint64_t m = (t[0] * P.ninv52) & GMONT_M52;
+        c = 0;
+        for (int j = 0; j < n; j++)
+        {
+            gmont_mul52(P.N52[j], m, &h, &l);
+            const uint64_t w = t[j] + l + c;
+            if (j > 0)
+                t[j - 1] = w & GMONT_M52;
+            c = (w >> 52) + h;
+        }
+        v = t[n] + c;
+        t[n - 1] = v & GMONT_M52;
+        v = t[n + 1] + (v >> 52);
+        t[n] = v;
+        t[n + 1] = 0;
+    }
+    gmont_from52(z, P.L, st, t, n);
+}
+
 // t = x y R^-1 (the unique Montgomery product), then the fs policy
 GMONT_HD static inline void gmont_mul(const gmont_par &P, uint32_t *z, const uint32_t *x,
     const uint32_t *y, int st)
 {
+    if (P.n52)
+    {
+        gmont_mul_r52(P, z, x, y, st);
+        return;
+    }
     const int L = P.L;
     uint32_t t[GMONT_MAXL + 2];
     for (int j = 0; j < L + 2; j++)
@@ -312,6 +435,46 @@ static inline gmont_ctx *gmont_ctx_new(mpz_srcptr N, int L, int fs)
     return c;
 }
 
+// the 52-bit-radix (FP64 engine) context: n limbs, lazy; NULL if N is even or
+// has more than 52 n - 2 bits
+static inline gmont_ctx *gmont_ctx_new_dpf(mpz_srcptr N, int n)
+{
+    if (n < 1 || n > GMONT_MAXN52 || mpz_even_p(N) || mpz_cmp_ui(N, 3) < 0)
+        return NULL;
+    if (mpz_sizeinbase(N, 2) > (size_t)(52 * n - 2))
+        return NULL;
+    const int L = (52 * n + 31) / 32;
+    gmont_ctx *c = new gmont_ctx;
+    memset(&c->P, 0, sizeof c->P);
+    c->P.L = L;
+    c->P.fs = 0;
+    c->P.n52 = n;
+    mpz_init_set(c->N, N);
+    mpz_inits(c->R2, c->Rinv, NULL);
+    gmont_put(c->P.N, L, N);
+    mpz_t M, R;
+    mpz_inits(M, R, NULL);
+    mpz_mul_ui(M, N, 2);
+    gmont_put(c->P.M, L, M);
+    gmont_to52(c->P.N52, n, c->P.N, L, 1);
+    for (int j = 0; j < n; j++)
+        c->P.Nd[j] = (double)c->P.N52[j];
+    uint64_t n0 = c->P.N52[0], inv = 1;
+    for (int i = 0; i < 6; i++)
+        inv *= 2 - n0 * inv;                // Newton: inv = n0^-1 mod 2^64
+    c->P.ninv52 = (0 - inv) & GMONT_M52;
+    mpz_set_ui(R, 1);
+    mpz_mul_2exp(R, R, 52 * n);
+    mpz_mul(c->R2, R, R);
+    mpz_mod(c->R2, c->R2, N);
+    mpz_invert(c->Rinv, R, N);
+    mpz_clears(M, R, NULL);
+    return c;
+}
+
+// log2 R
+static inline int gmont_rbits(const gmont_par &P) { return P.n52 ? 52 * P.n52 : 32 * P.L; }
+
 static inline void gmont_ctx_free(gmont_ctx *c)
 {
     if (!c)
@@ -325,7 +488,7 @@ static inline void gmont_to_monty(const gmont_ctx *c, uint32_t *x, mpz_t a)
 {
     mpz_t t;
     mpz_init(t);
-    mpz_mul_2exp(t, a, 32 * c->P.L);
+    mpz_mul_2exp(t, a, gmont_rbits(c->P));
     mpz_mod(t, t, c->N);
     gmont_put(x, c->P.L, t);
     mpz_clear(t);

@@ -63,6 +63,12 @@
 #define GMONT_LOOP_K 4              // rows per trip of the rolled loop (falls to 2 or 1 if it
                                     // does not divide W)
 #endif
+#ifndef GDPF_LOOP_MINN
+#define GDPF_LOOP_MINN 13           // FP64 engine: n >= this: rolled row loop, GDPF_LOOP_K rows per trip
+#endif
+#ifndef GDPF_LOOP_K
+#define GDPF_LOOP_K 4               // (the largest divisor of n up to this)
+#endif
 #ifndef GMONT_NOINLINE
 #define GMONT_NOINLINE 0            // device: each product is a call to one out-of-line copy per
                                     // config (gm_mul_ni) instead of being inlined at every call site
@@ -352,7 +358,7 @@ struct CMont
     }
     static size_t shwords() { return 0; }
     static const char *kind() { return "mont"; }
-    static bool match(const gmont_par &p) { return p.L == L_ && p.fs == FS; }
+    static bool match(const gmont_par &p) { return p.L == L_ && p.fs == FS && p.n52 == 0; }
     static double macs(const gmont_par &) { return 2.0 * L_ * L_ + L_; }
     static GRNS_HDI size_t blk_words(int nval) { return (size_t)nval * W * TPB; }
 
@@ -919,6 +925,200 @@ GMONT_NOUNROLL
     template <int CNT>
     GRNS_HDI void sqr(const CMulOp<V> (&op)[CNT]) const { sqr_in<CNT>(op); }
 #endif
+};
+
+
+// L 32-bit words <-> n 52-bit limbs, compile-time shapes (gmont_to52 / gmont_from52)
+template <int NL, int LW>
+GRNS_HDI void gm_to52(uint64_t (&d)[NL], const uint32_t *x)
+{
+    GRNS_UNROLL
+    for (int j = 0; j < NL; j++)
+    {
+        const int q = 52 * j / 32, r = 52 * j % 32;
+        uint64_t v = x[q];
+        if (q + 1 < LW) v |= (uint64_t)x[q + 1] << 32;
+        v >>= r;
+        if (r > 12 && q + 2 < LW) v |= (uint64_t)x[q + 2] << (64 - r);
+        d[j] = v & GMONT_M52;
+    }
+}
+template <int NL, int LW>
+GRNS_HDI void gm_from52(uint32_t *z, const uint64_t (&d)[NL + 1])
+{
+    GRNS_UNROLL
+    for (int i = 0; i < LW; i++)
+    {
+        const int q = 32 * i / 52, r = 32 * i % 52;
+        uint64_t v = q < NL ? d[q] >> r : 0;
+        if (r > 20 && q + 1 < NL) v |= d[q + 1] << (52 - r);
+        z[i] = (uint32_t)v;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CDpf<NL>: the FP64 engine.  N in NL 52-bit limbs, R = 2^(52 NL), lazy
+// (values < 2N), one thread per curve.  Storage, load / store and add / sub
+// are CMont's (the same integer values in L = ceil(52 NL / 32) words; add /
+// sub do not depend on R); only the product differs.
+//
+// Product of two 52-bit limbs a, b (exact in doubles) on the FP64 units
+// (Emmart, Luo, Weems, ARITH 2018):
+//   h = fma_rz(a, b, 2^104)          = 2^104 + floor(ab / 2^52) 2^52 (exact)
+//   s = (2^104 + 2^52) - h           (exact)
+//   l = fma_rz(a, b, s)              = 2^52 + (ab mod 2^52)          (exact)
+// The integers are the doubles' bit patterns minus those of 2^104 and 2^52,
+// so h and l are added to 64-bit integer accumulators as they are and the
+// constant offsets are subtracted once per row.  The host runs the same
+// algorithm with an exact integer product giving the same bit patterns.
+// CIOS by 52-bit rows; accumulator words stay unnormalized (< 2^60 for
+// NL <= 40) except word 0, whose carry goes up at each shift.
+// ---------------------------------------------------------------------------
+
+#define GDPF_OFFH 0x4670000000000000ull      // bits of 2^104
+#define GDPF_OFFL 0x4330000000000000ull      // bits of 2^52
+#if defined(__CUDA_ARCH__)
+typedef double gdpf_t;
+static __device__ __forceinline__ gdpf_t gdpf_of(uint64_t x)
+{
+    return __longlong_as_double((long long)(x | GDPF_OFFL)) - __longlong_as_double((long long)GDPF_OFFL);
+}
+static __device__ __forceinline__ void gdpf_prod(gdpf_t a, gdpf_t b, uint64_t &h, uint64_t &l)
+{
+    const double hd = __fma_rz(a, b, __longlong_as_double((long long)GDPF_OFFH));
+    const double sd = __longlong_as_double((long long)(GDPF_OFFH + 1)) - hd;
+    const double ld = __fma_rz(a, b, sd);
+    h = (uint64_t)__double_as_longlong(hd);
+    l = (uint64_t)__double_as_longlong(ld);
+}
+#else
+typedef uint64_t gdpf_t;
+static inline gdpf_t gdpf_of(uint64_t x) { return x; }
+static inline void gdpf_prod(gdpf_t a, gdpf_t b, uint64_t &h, uint64_t &l)
+{
+    uint64_t hi, lo;
+    gmont_mul52(a, b, &hi, &lo);
+    h = hi + GDPF_OFFH;
+    l = lo + GDPF_OFFL;
+}
+#endif
+
+// the largest divisor of N that is <= K (rows per trip of a rolled loop)
+template <int N, int K>
+struct GmDiv { enum { v = N % K == 0 ? K : GmDiv<N, K - 1>::v }; };
+template <int N>
+struct GmDiv<N, 1> { enum { v = 1 }; };
+
+template <int NL>
+struct CDpf : CMont<(52 * NL + 31) / 32, 1, 0>
+{
+    typedef CMont<(52 * NL + 31) / 32, 1, 0> B;
+    typedef typename B::V V;
+    enum {
+        N52 = NL, LW = (52 * NL + 31) / 32,
+        LOOP = NL >= GDPF_LOOP_MINN,
+        KR = !LOOP ? NL : GmDiv<NL, GDPF_LOOP_K>::v
+    };
+    static_assert(NL <= GMONT_MAXN52, "NL <= GMONT_MAXN52");
+
+    GRNS_HDI CDpf(const gmont_par &p, uint32_t *sm) : B(p, sm) {}
+    static const char *kind() { return "dpf"; }
+    static bool match(const gmont_par &p) { return p.n52 == NL && p.L == LW; }
+    static double macs(const gmont_par &) { return 2.0 * NL * NL + NL; }
+
+    // z = x y / 2^(52 NL) for the value slot s0 (words of x, y, z)
+    GRNS_HDI void mul1(V &z, const V &x, const V &y, int s0) const
+    {
+        const gmont_par &P = this->P;
+        gdpf_t xd[NL], yd[NL];
+        {
+            uint64_t xl[NL], yl[NL];
+            gm_to52<NL, LW>(xl, x.w[s0]);
+            gm_to52<NL, LW>(yl, y.w[s0]);
+            GRNS_UNROLL
+            for (int j = 0; j < NL; j++)
+            {
+                xd[j] = gdpf_of(xl[j]);
+                yd[j] = gdpf_of(yl[j]);
+            }
+        }
+        uint64_t t[NL + 1];
+        GRNS_UNROLL
+        for (int j = 0; j <= NL; j++)
+            t[j] = 0;
+GMONT_NOUNROLL
+        for (int ic = 0; ic < NL; ic += KR)
+        {
+            GRNS_UNROLL
+            for (int kk = 0; kk < KR; kk++)
+            {
+                uint64_t h, l;
+                const gdpf_t b = yd[kk];
+                GRNS_UNROLL
+                for (int j = 0; j < NL; j++)
+                {
+                    gdpf_prod(xd[j], b, h, l);
+                    t[j] += l;
+                    t[j + 1] += h;
+                }
+                t[0] -= GDPF_OFFL;
+                const uint64_t m = (t[0] * P.ninv52) & GMONT_M52;
+                const gdpf_t md = gdpf_of(m);
+                GRNS_UNROLL
+                for (int j = 0; j < NL; j++)
+                {
+#if defined(__CUDA_ARCH__)
+                    gdpf_prod(P.Nd[j], md, h, l);
+#else
+                    gdpf_prod(P.N52[j], md, h, l);
+#endif
+                    t[j] += l;
+                    t[j + 1] += h;
+                }
+                // the row offsets: word 0 one more lo, words 1 .. NL-1 two lo + two hi, NL two hi
+                t[0] -= GDPF_OFFL;
+                GRNS_UNROLL
+                for (int j = 1; j < NL; j++)
+                    t[j] -= 2 * (GDPF_OFFL + GDPF_OFFH);
+                t[NL] -= 2 * GDPF_OFFH;
+                // t[0] = 0 mod 2^52: shift one limb, its carry into the new word 0
+                const uint64_t c = t[0] >> 52;
+                GRNS_UNROLL
+                for (int j = 0; j < NL; j++)
+                    t[j] = t[j + 1];
+                t[NL] = 0;
+                t[0] += c;
+            }
+            GRNS_UNROLL
+            for (int j = 0; j + KR < NL; j++)
+                yd[j] = yd[j + KR];
+        }
+        // normalize (the result < 2N < 2^(52 NL))
+        uint64_t c = 0;
+        GRNS_UNROLL
+        for (int j = 0; j < NL; j++)
+        {
+            const uint64_t v = t[j] + c;
+            t[j] = v & GMONT_M52;
+            c = v >> 52;
+        }
+        gm_from52<NL, LW>(z.w[s0], t);
+    }
+
+    template <int CNT>
+    GRNS_HDI void mul(const CMulOp<V> (&op)[CNT]) const
+    {
+        GRNS_PROF_START(gp_t);
+        GRNS_PROF_COUNT(GP_ROUNDS, 1);
+        GRNS_PROF_COUNT(GP_PRODS, CNT);
+        for (int s0 = 0; s0 < B::LN; s0++)
+            GRNS_UNROLL
+            for (int k = 0; k < CNT; k++)
+                mul1(*op[k].z, *op[k].x, *op[k].y, s0);
+        GRNS_PROF_MARK(gp_t, GP_P1);
+    }
+    template <int CNT>
+    GRNS_HDI void sqr(const CMulOp<V> (&op)[CNT]) const { mul<CNT>(op); }
 };
 
 #if GMONT_NOINLINE && defined(__CUDACC__)
