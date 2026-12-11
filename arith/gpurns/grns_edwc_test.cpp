@@ -205,10 +205,10 @@ int main(int argc, char **argv)
 
     // every CIOS configuration (GMONT_CONFIGS): the full-size (fs = 1) and the
     // two-spare-bit (fs = 0) modulus of each L, vs option A on the MEng
-    // reference (gmont.h).  128 lanes: a whole number of blocks for any TPI.
+    // reference (gmont.h).  32 GMONT_WPB lanes: a whole number of blocks for any TPI.
     {
         printf("\nall CIOS configurations vs option A (MEng):\n");
-        const int ML = 128;
+        const int ML = 32 * GMONT_WPB;
         static const int ls[] = { 4, 8, 12, 16, 20, 24, 28, 32 };
         for (size_t li = 0; li < sizeof(ls) / sizeof(ls[0]); li++)
             for (int fs = 0; fs < 2; fs++)

@@ -56,6 +56,7 @@
 
 static int g_sms = 0;
 static int g_force_rns = 0;         // -rns: use the RNS kernels even where a CIOS config exists
+static int g_occ = 0;               // -occ K: pad dynamic smem so at most K chain blocks fit per SM (0: no cap)
 
 // the CIOS setup for a b-bit modulus, if one is compiled and not overridden
 static bool cios_cfg(int bits, Cfg &c)
@@ -1003,8 +1004,16 @@ __device__ unsigned long long g_grns_prof[GP_NSLOT];   // phase timers (grns_edw
 
 // one block = 32 curves x R::T warps; the gather buffer is dynamic shared
 // memory (R::shwords() words)
+#ifndef GRNS_LB_MINB
+#define GRNS_LB_MINB 0              // > 0: __launch_bounds__(R::TPB, GRNS_LB_MINB) on the Edwards kernels
+#endif
+
 template <class R>
-__global__ void k_edwc_table(typename R::Par par, uint32_t *buf, int nval, int ntab)
+__global__ void
+#if GRNS_LB_MINB
+__launch_bounds__(R::TPB, GRNS_LB_MINB)
+#endif
+k_edwc_table(typename R::Par par, uint32_t *buf, int nval, int ntab)
 {
     extern __shared__ uint32_t smem[];
     if (UseCT<R>::v)
@@ -1012,10 +1021,6 @@ __global__ void k_edwc_table(typename R::Par par, uint32_t *buf, int nval, int n
     R r(par, smem);
     edw_table_c(r, buf + (size_t)blockIdx.x * R::blk_words(nval), ntab);
 }
-
-#ifndef GRNS_LB_MINB
-#define GRNS_LB_MINB 0              // > 0: __launch_bounds__(32 T, GRNS_LB_MINB) on the chain kernel
-#endif
 
 template <class R>
 __global__ void
@@ -1046,6 +1051,45 @@ k_edwc_chain(typename R::Par par, uint32_t *buf, const int16_t *dig, int nval,
 #endif
 }
 
+// dynamic shared memory for the Edwards kernels: R::shwords() words, padded
+// under -occ K until at most K chain blocks fit on an SM (an occupancy cap
+// for experiments; the padding is never touched).  Sets the kernels' limits.
+template <class R>
+static size_t chain_smem()
+{
+    size_t smem = R::shwords() * 4;
+    int dev = 0, maxblk = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&maxblk, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    if (g_occ > 0)
+    {
+        CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxblk));
+        for (size_t s = smem; s <= (size_t)maxblk; s += 256)
+        {
+            int nb = 0;
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k_edwc_chain<R>, R::TPB, s));
+            smem = s;
+            if (nb <= g_occ)
+                break;
+        }
+    }
+    CK(cudaFuncSetAttribute(k_edwc_table<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    return smem;
+}
+
+// GMONT_NOINLINE: the out-of-line product reads its parameters from c_gmpar (global)
+inline void par_upload(const gmont_par &p)
+{
+#if GMONT_NOINLINE
+    CK(cudaMemcpyToSymbol(c_gmpar, &p, sizeof p));
+#else
+    (void)p;
+#endif
+}
+template <class P>
+inline void par_upload(const P &) {}
+
 // runner for EdwJob::run, option C: state packed block-major (EdwJob::pack_c)
 template <class R>
 struct GpuCRunner
@@ -1068,9 +1112,8 @@ struct GpuCRunner
         CK(cudaMemcpy(dbuf, c.data(), c.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMalloc(&ddig, job.digcap() * sizeof(int16_t)));
         CK(cudaEventCreate(&t0)); CK(cudaEventCreate(&t1));
-        smem = R::shwords() * 4;
-        CK(cudaFuncSetAttribute(k_edwc_table<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-        CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+        smem = chain_smem<R>();
+        par_upload(par);
     }
     ~GpuCRunner()
     {
@@ -1137,10 +1180,11 @@ static void print_kernel_info(const char *name, int nthreads)
     int nb = 0;
     CK(cudaFuncGetAttributes(&fa, k_edwc_chain<R>));
     CK(cudaFuncGetAttributes(&ft, k_edwc_table<R>));
-    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k_edwc_chain<R>, nthreads, R::shwords() * 4));
+    const size_t smem = chain_smem<R>();
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k_edwc_chain<R>, nthreads, smem));
     printf("  %s T=%d (%d threads/block): chain %d regs, %d B stack, %d B static + %d B dynamic smem; "
         "table %d regs, %d B stack; %d blocks/SM; %s tables\n", name, (int)R::T, nthreads, fa.numRegs,
-        (int)fa.localSizeBytes, (int)fa.sharedSizeBytes, (int)(R::shwords() * 4), ft.numRegs,
+        (int)fa.localSizeBytes, (int)fa.sharedSizeBytes, (int)smem, ft.numRegs,
         (int)ft.localSizeBytes, nb, UseCT<R>::v ? "constant" : "global");
 }
 
@@ -1357,8 +1401,7 @@ static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
 
     // one wave = SMs x (resident blocks/SM) x 32 curves fills every SM; below a
     // wave most SMs idle, above it us/curve is flat, so run whole waves
-    size_t smem = R::shwords() * 4;
-    CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    size_t smem = chain_smem<R>();
     int bpsm = 0;
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_edwc_chain<R>, R::TPB, smem));
     if (bpsm < 1) bpsm = 1;
@@ -1468,8 +1511,7 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
         return 0;
     *ran = 1;
 
-    size_t smem = R::shwords() * 4;
-    CK(cudaFuncSetAttribute(k_edwc_chain<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    size_t smem = chain_smem<R>();
     int bpsm = 0;
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_edwc_chain<R>, R::TPB, smem));
     if (bpsm < 1) bpsm = 1;
@@ -1564,7 +1606,7 @@ static int do_prof(int argc, char **argv)
             if (bits > 0 && bits <= g_bandtab[i]) { c.bits = g_bandtab[i]; break; }
     if (!c.bits)
     {
-        printf("usage: grns_gpu prof <bits <= 2048> [-check] [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0] [-rns]\n"
+        printf("usage: grns_gpu prof <bits <= 2048> [-check] [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0] [-rns] [-occ K]\n"
             "  CIOS (exact size) where a configuration is compiled (<= 1024 bits), else the RNS band;\n"
             "  -rns: RNS even where CIOS exists\n"
             "  -check: first the ecmc correctness run for the size (GPU vs host, word for word)\n");
@@ -1711,6 +1753,8 @@ int main(int argc, char **argv)
                 dev = atoi(argv[i] + 2);
             else if (!strcmp(argv[i], "-rns"))
                 g_force_rns = 1;
+            else if (!strcmp(argv[i], "-occ") && i + 1 < argc)
+                g_occ = atoi(argv[++i]);
             else
                 argv[j++] = argv[i];
         }
@@ -1737,12 +1781,15 @@ int main(int argc, char **argv)
     }
     printf("limits: GRNS_S_MAXK %d, GRNS_Y_MAXN %d, GRNS_Y_MAXS %d, GRNS_Y_MAXC %d\n",
         GRNS_S_MAXK, GRNS_Y_MAXN, GRNS_Y_MAXS, GRNS_Y_MAXC);
-    printf("CIOS: %d warps/block, ptx rows %d, sqr %d; configs (L,TPI,fs):", GMONT_WPB, GMONT_V_PTX,
-        GMONT_V_SQR);
+    printf("CIOS: %d warps/block, ptx rows %d, sqr %d, dual %d, noinline %d; configs (L,TPI,fs):",
+        GMONT_WPB, GMONT_V_PTX, GMONT_V_SQR, GMONT_V_DUAL, GMONT_NOINLINE);
 #define X(l, t, f) printf(" (%d,%d,%d)", l, t, f);
     GMONT_CONFIGS(X)
 #undef X
-    printf("%s\n", g_force_rns ? "; -rns: RNS forced" : "");
+    printf("%s", g_force_rns ? "; -rns: RNS forced" : "");
+    if (g_occ > 0)
+        printf("; -occ %d: at most %d chain blocks/SM", g_occ, g_occ);
+    printf("\n");
 
     if (!strcmp(mode, "test") || !strcmp(mode, "all"))
     {
@@ -1790,7 +1837,7 @@ int main(int argc, char **argv)
         }
         if (nstr == NULL)
         {
-            printf("usage: grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev] [-rns]\n"
+            printf("usage: grns_gpu run <N> [-b1 B1] [-c curves] [-o file] [-m0 sigma0] [-q] [-d dev] [-rns] [-occ K]\n"
                 "  CIOS Montgomery for N up to 1024 bits, RNS above (-rns: RNS for every size)\n"
                 "  N <= 2048-bit odd modulus; writes a GMP-ECM resume line per surviving curve\n"
                 "  -c default/rounds to a full wave (SMs x blocks/SM x 32) for peak efficiency\n");

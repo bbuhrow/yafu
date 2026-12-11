@@ -35,7 +35,8 @@
 #include "grns_edw_ops_c.h"
 
 #ifndef GMONT_WPB
-#define GMONT_WPB 4                 // warps per block (block = 32 GMONT_WPB threads)
+#define GMONT_WPB 8                 // warps per block (block = 32 GMONT_WPB threads); A100 run 1:
+                                    // 8 beat 4 (fewer resident warps per SM was faster)
 #endif
 #ifndef GMONT_V_PTX
 #define GMONT_V_PTX 1               // device rows as PTX madc chains (0: portable 64-bit C)
@@ -53,6 +54,20 @@
 #endif
 #ifndef GMONT_V_DUAL
 #define GMONT_V_DUAL 1              // TPI = 1: dual (even / odd position) accumulators, see gm_dual
+#endif
+#ifndef GMONT_LOOP_MINL
+#define GMONT_LOOP_MINL 24          // L >= this: rolled multiplier loop, GMONT_LOOP_K rows per trip
+                                    // (gmp-ecm's GPU code unrolls only up to L = 20); 99: never
+#endif
+#ifndef GMONT_LOOP_K
+#define GMONT_LOOP_K 4              // rows per trip of the rolled loop (falls to 2 or 1 if it
+                                    // does not divide W)
+#endif
+#ifndef GMONT_NOINLINE
+#define GMONT_NOINLINE 0            // device: each product is a call to one out-of-line copy per
+                                    // config (gm_mul_ni) instead of being inlined at every call site
+                                    // of the point formulas: ~10x less kernel code, products no
+                                    // longer interleaved, and a call / argument copy per product
 #endif
 
 // ---------------------------------------------------------------------------
@@ -271,6 +286,23 @@ GRNS_HDI void gm_row(uint32_t (&t)[W + 2], const uint32_t *a, uint32_t b)
 }
 
 // ---------------------------------------------------------------------------
+// GMONT_NOINLINE: one out-of-line product per config; operands and result by
+// value (registers under the call ABI), parameters from global memory
+// (c_gmpar, uploaded by the driver before each launch)
+// ---------------------------------------------------------------------------
+
+template <int W>
+struct GmW
+{
+    uint32_t w[W];
+};
+#if GMONT_NOINLINE && defined(__CUDACC__)
+__device__ gmont_par c_gmpar;            // global (the 64 KB constant bank is full of RNS tables)
+template <class C, int SQ>
+__device__ __noinline__ GmW<C::W> gm_mul_ni(GmW<C::W> x, GmW<C::W> y);
+#endif
+
+// ---------------------------------------------------------------------------
 // the engine
 // ---------------------------------------------------------------------------
 
@@ -280,7 +312,9 @@ struct CMont
     enum {
         L = L_, W = L_ / TPI,
         TPB = 32 * GMONT_WPB, CPB = TPB / TPI, T = GMONT_WPB,
-        NW = L_ / TPI, MONT = 1, CT = 0
+        NW = L_ / TPI, MONT = 1, CT = 0,
+        LOOP = L_ >= GMONT_LOOP_MINL,
+        KR = !LOOP ? L_ / TPI : (L_ / TPI) % GMONT_LOOP_K == 0 ? GMONT_LOOP_K : (L_ / TPI) % 2 == 0 ? 2 : 1
     };
     static_assert(L_ % TPI == 0 && (TPI & (TPI - 1)) == 0 && TPI <= 32, "TPI: a power of 2 dividing L");
     static_assert(TPI == 1 || L_ / TPI >= 2, "W >= 2 when TPI > 1 (overflow resolution)");
@@ -539,62 +573,84 @@ GMONT_NOUNROLL
 #endif
         for (int src = 0; src < TPI; src++)
         {
+            // the y words, KR rows per loop trip (KR = W: one trip, fully
+            // unrolled; LOOP: a rolled loop, the copy shifted down KR words
+            // per trip so the rows index it statically)
+            uint32_t yr[CNT][NR][W];
             GRNS_UNROLL
-            for (int wi = 0; wi < W; wi++)
+            for (int k = 0; k < CNT; k++)
+                GRNS_UNROLL
+                for (int j = 0; j < NR; j++)
+                    GRNS_UNROLL
+                    for (int w = 0; w < W; w++)
+                        yr[k][j][w] = op[k].y->w[s0 + j][w];
+GMONT_NOUNROLL
+            for (int wc = 0; wc < W; wc += KR)
             {
                 GRNS_UNROLL
-                for (int k = 0; k < CNT; k++)
+                for (int kk = 0; kk < KR; kk++)
                 {
-                    uint32_t yv[NR];
                     GRNS_UNROLL
-                    for (int j = 0; j < NR; j++)
-                        yv[j] = op[k].y->w[s0 + j][wi];
-                    const uint32_t bi = G::from(yv, src);
+                    for (int k = 0; k < CNT; k++)
+                    {
+                        uint32_t yv[NR];
+                        GRNS_UNROLL
+                        for (int j = 0; j < NR; j++)
+                            yv[j] = yr[k][j][kk];
+                        const uint32_t bi = G::from(yv, src);
+                        GRNS_UNROLL
+                        for (int j = 0; j < NR; j++)
+                            gm_row<W>(t[k][j], op[k].x->w[s0 + j], bi);
+                    }
                     GRNS_UNROLL
-                    for (int j = 0; j < NR; j++)
-                        gm_row<W>(t[k][j], op[k].x->w[s0 + j], bi);
+                    for (int k = 0; k < CNT; k++)
+                    {
+                        uint32_t t0[NR];
+                        GRNS_UNROLL
+                        for (int j = 0; j < NR; j++)
+                            t0[j] = t[k][j][0];
+                        const uint32_t m = G::from(t0, 0) * P.ninv;
+                        GRNS_UNROLL
+                        for (int j = 0; j < NR; j++)
+                        {
+                            uint32_t nw[W];
+                            GRNS_UNROLL
+                            for (int w = 0; w < W; w++)
+                                nw[w] = Nw(j, w);
+                            gm_row<W>(t[k][j], nw, m);
+                        }
+                    }
+                    // t >>= 32: rank r's top word gets rank r+1's word 0 plus r's overflow
+                    GRNS_UNROLL
+                    for (int k = 0; k < CNT; k++)
+                    {
+                        uint32_t t0[NR], nb[NR];
+                        GRNS_UNROLL
+                        for (int j = 0; j < NR; j++)
+                            t0[j] = t[k][j][0];
+                        GRNS_UNROLL
+                        for (int j = 0; j < NR; j++)
+                            nb[j] = G::down(t0, j);
+                        GRNS_UNROLL
+                        for (int j = 0; j < NR; j++)
+                        {
+                            GRNS_UNROLL
+                            for (int w = 0; w < W - 1; w++)
+                                t[k][j][w] = t[k][j][w + 1];
+                            const uint64_t v = (uint64_t)t[k][j][W] + nb[j];
+                            t[k][j][W - 1] = (uint32_t)v;
+                            t[k][j][W] = t[k][j][W + 1] + (uint32_t)(v >> 32);
+                            t[k][j][W + 1] = 0;
+                        }
+                    }
                 }
                 GRNS_UNROLL
                 for (int k = 0; k < CNT; k++)
-                {
-                    uint32_t t0[NR];
                     GRNS_UNROLL
                     for (int j = 0; j < NR; j++)
-                        t0[j] = t[k][j][0];
-                    const uint32_t m = G::from(t0, 0) * P.ninv;
-                    GRNS_UNROLL
-                    for (int j = 0; j < NR; j++)
-                    {
-                        uint32_t nw[W];
                         GRNS_UNROLL
-                        for (int w = 0; w < W; w++)
-                            nw[w] = Nw(j, w);
-                        gm_row<W>(t[k][j], nw, m);
-                    }
-                }
-                // t >>= 32: rank r's top word gets rank r+1's word 0 plus r's overflow
-                GRNS_UNROLL
-                for (int k = 0; k < CNT; k++)
-                {
-                    uint32_t t0[NR], nb[NR];
-                    GRNS_UNROLL
-                    for (int j = 0; j < NR; j++)
-                        t0[j] = t[k][j][0];
-                    GRNS_UNROLL
-                    for (int j = 0; j < NR; j++)
-                        nb[j] = G::down(t0, j);
-                    GRNS_UNROLL
-                    for (int j = 0; j < NR; j++)
-                    {
-                        GRNS_UNROLL
-                        for (int w = 0; w < W - 1; w++)
-                            t[k][j][w] = t[k][j][w + 1];
-                        const uint64_t v = (uint64_t)t[k][j][W] + nb[j];
-                        t[k][j][W - 1] = (uint32_t)v;
-                        t[k][j][W] = t[k][j][W + 1] + (uint32_t)(v >> 32);
-                        t[k][j][W + 1] = 0;
-                    }
-                }
+                        for (int w = 0; w + KR < W; w++)
+                            yr[k][j][w] = yr[k][j][w + KR];
             }
         }
 
@@ -805,20 +861,20 @@ GMONT_NOUNROLL
     GRNS_HDI void mulx(const CMulOp<V> (&op)[CNT], int s0, GmI<1>) const { mul1_dual<CNT>(op, s0); }
 
     template <int CNT>
-    GRNS_HDI void mul(const CMulOp<V> (&op)[CNT]) const
+    GRNS_HDI void mul_in(const CMulOp<V> (&op)[CNT]) const
     {
         GRNS_PROF_START(gp_t);
         GRNS_PROF_COUNT(GP_ROUNDS, 1);
         GRNS_PROF_COUNT(GP_PRODS, CNT);
         for (int s0 = 0; s0 < LN; s0 += NR)
-            mulx<CNT>(op, s0, GmI<(GMONT_V_DUAL && TPI == 1) ? 1 : 0>());
+            mulx<CNT>(op, s0, GmI<(GMONT_V_DUAL && TPI == 1 && !LOOP) ? 1 : 0>());
         GRNS_PROF_MARK(gp_t, GP_P1);
     }
     template <int CNT>
-    GRNS_HDI void sqr(const CMulOp<V> (&op)[CNT]) const
+    GRNS_HDI void sqr_in(const CMulOp<V> (&op)[CNT]) const
     {
 #if GMONT_V_SQR
-        if (TPI == 1)
+        if (TPI == 1 && !LOOP)
         {
             GRNS_PROF_START(gp_t);
             GRNS_PROF_COUNT(GP_ROUNDS, 1);
@@ -829,8 +885,65 @@ GMONT_NOUNROLL
             return;
         }
 #endif
-        mul<CNT>(op);
+        mul_in<CNT>(op);
     }
+
+    // the point formulas' entry points
+#if GMONT_NOINLINE && defined(__CUDA_ARCH__)
+    template <int SQ, int CNT>
+    __device__ __forceinline__ void mul_ni(const CMulOp<V> (&op)[CNT]) const
+    {
+        GRNS_UNROLL
+        for (int k = 0; k < CNT; k++)
+        {
+            GmW<W> x, y;
+            GRNS_UNROLL
+            for (int w = 0; w < W; w++)
+            {
+                x.w[w] = op[k].x->w[0][w];
+                y.w[w] = op[k].y->w[0][w];
+            }
+            const GmW<W> z = gm_mul_ni<CMont, SQ>(x, y);
+            GRNS_UNROLL
+            for (int w = 0; w < W; w++)
+                op[k].z->w[0][w] = z.w[w];
+        }
+    }
+    template <int CNT>
+    __device__ __forceinline__ void mul(const CMulOp<V> (&op)[CNT]) const { mul_ni<0, CNT>(op); }
+    template <int CNT>
+    __device__ __forceinline__ void sqr(const CMulOp<V> (&op)[CNT]) const { mul_ni<1, CNT>(op); }
+#else
+    template <int CNT>
+    GRNS_HDI void mul(const CMulOp<V> (&op)[CNT]) const { mul_in<CNT>(op); }
+    template <int CNT>
+    GRNS_HDI void sqr(const CMulOp<V> (&op)[CNT]) const { sqr_in<CNT>(op); }
+#endif
 };
+
+#if GMONT_NOINLINE && defined(__CUDACC__)
+template <class C, int SQ>
+__device__ __noinline__ GmW<C::W> gm_mul_ni(GmW<C::W> x, GmW<C::W> y)
+{
+    const C r(c_gmpar, nullptr);
+    typename C::V xv, yv, zv;
+    GRNS_UNROLL
+    for (int w = 0; w < C::W; w++)
+    {
+        xv.w[0][w] = x.w[w];
+        yv.w[0][w] = y.w[w];
+    }
+    const CMulOp<typename C::V> op[1] = {{&zv, &xv, &yv}};
+    if (SQ)
+        r.template sqr_in<1>(op);
+    else
+        r.template mul_in<1>(op);
+    GmW<C::W> z;
+    GRNS_UNROLL
+    for (int w = 0; w < C::W; w++)
+        z.w[w] = zv.w[0][w];
+    return z;
+}
+#endif
 
 #endif

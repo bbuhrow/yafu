@@ -345,3 +345,53 @@ Verification so far (host, WSL g++):
 
 Next: the experiment package (`exp_run.sh`, `EXP_README.md`), then pick
 TPI / variants per L from the numbers, then extend L past 32 toward 2048 bits.
+
+## 10. A100 run 1 (exp_out_20261210_0800, 2026-12-10)
+
+All 49 variant/size checks PASSED on the GPU (word for word vs the host,
+oracle, planted factor): the PTX rows, shuffles and ballots are correct.
+The GPU had 2 other compute processes resident (0-20% utilization); repeats
+agreed within 0.5%.
+
+Best chain µs/curve (B1 = 50000) vs RNS:
+
+| bits | best CIOS | setting | RNS |
+|---|---|---|---|
+| 126 | 5.9 | TPI 1 | |
+| 254 | 21.0 | TPI 1, 8 warps/block | 112 |
+| 382 | 50.1 | TPI 1 | |
+| 510 | 86.0 | TPI 1 (672 B stack) | 216 |
+| 638 | 232 | TPI 4 | |
+| 766 | 255 | TPI 2 | 429 |
+| 894 | 354 | TPI 2 | |
+| 1022 | 448 | TPI 2 | 481 |
+| 1024 (fs = 1) | 715 | TPI 4 (old default) | 481 |
+
+Findings:
+* Fewer threads per curve is better at every size. The run-1 defaults (TPI 2
+  for L 12-20, 4 for L 24-32) were wrong; new defaults TPI 1 up to L = 16, 2
+  above.
+* Fewer resident warps per SM ran faster: 8 warps/block (1 block, 8 warps)
+  beat 4 warps/block (3 blocks, 12 warps) by 1.45x at 510 and 1022 bits, and
+  2 warps/block (6 blocks, 12 warps) matched 4 warps/block exactly. Suspected
+  cause: instruction-cache thrashing. The chain kernels are 140-350 KB of SASS
+  because every product of the point formulas is inlined; blocks at different
+  points of the code evict each other. This also fits L = 32 falling short of
+  L^2 scaling from L = 8 (448 vs ~336 expected).
+* Dual accumulators beat single at TPI 1 (382: 50.1 vs 66.5). PTX rows mostly
+  beat C rows. The squaring product and outer unrolling were mixed or small.
+
+Run 2 package (built 2026-12-10): new defaults (`GMONT_WPB` 8, TPI above);
+`-occ K` caps chain blocks per SM by padding dynamic shared memory;
+`GMONT_NOINLINE=1` makes each product a call to one out-of-line copy per
+config (`gm_mul_ni`, operands and result by value, parameters from a
+`__device__` copy uploaded before each launch; the 64 KB constant bank is
+full). On sm_80 the out-of-line L = 8 chain kernel is 2360 instructions
+(6048 inlined), 25 call sites, no stack. Rolled multiplier loop
+(`GMONT_LOOP_MINL` 24, `GMONT_LOOP_K` 4) from L = 24, as gmp-ecm's GPU code
+does above L = 20: the y words are copied and shifted down K words per trip so
+the rows index statically; the accumulator shift between trips is register
+moves. TPI 1 in loop mode uses the single-accumulator rows (the dual ones
+index by absolute position). Host tests pass with the loop at every L and
+K = 3 (falls back to 2/1), 4, 8. Variants and how to read them:
+`arith/gpurns/EXP_README.md`.

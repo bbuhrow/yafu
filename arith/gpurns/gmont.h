@@ -49,6 +49,7 @@ struct gmont_par
 // b <= 32 L - 2, else FS = 1.  Per-L TPI defaults can be overridden for
 // experiments (-DGMONT_TPI_<L>=k); -DGMONT_LSEL -DGMONT_L_<L>=1 builds only
 // the listed sizes.  Steps of 128 bits up to 1024 for now (plan section 5).
+// Defaults from the first A100 run: TPI 1 up to L = 16, 2 above.
 // ---------------------------------------------------------------------------
 #ifndef GMONT_TPI_4
 #define GMONT_TPI_4 1
@@ -57,22 +58,22 @@ struct gmont_par
 #define GMONT_TPI_8 1
 #endif
 #ifndef GMONT_TPI_12
-#define GMONT_TPI_12 2
+#define GMONT_TPI_12 1
 #endif
 #ifndef GMONT_TPI_16
-#define GMONT_TPI_16 2
+#define GMONT_TPI_16 1
 #endif
 #ifndef GMONT_TPI_20
 #define GMONT_TPI_20 2
 #endif
 #ifndef GMONT_TPI_24
-#define GMONT_TPI_24 4
+#define GMONT_TPI_24 2
 #endif
 #ifndef GMONT_TPI_28
-#define GMONT_TPI_28 4
+#define GMONT_TPI_28 2
 #endif
 #ifndef GMONT_TPI_32
-#define GMONT_TPI_32 4
+#define GMONT_TPI_32 2
 #endif
 
 #if defined(GMONT_LSEL)

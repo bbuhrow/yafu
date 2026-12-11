@@ -27,26 +27,37 @@ NVCC=${NVCC:-nvcc}
 
 cd "$(dirname "$0")"
 
-# name | kind | sizes (bits) | flags
+# name | kind | sizes (bits) | build flags | run flags | binary of
 #   kind cios: built CIOS-only (-DGRNS_NO_RNS=1) with just the L words each
 #              size needs (GMONT_LSEL); run as "prof <bits>" (exact size)
 #   kind rns:  built RNS-only (-DGMONT_NONE=1) with just those bands; run with -rns
+#   run flags: extra grns_gpu arguments, e.g. -occ K (at most K chain blocks
+#              per SM, by padding dynamic shared memory)
+#   binary of: run another variant's binary instead of building one (that
+#              variant must be built in the same run)
 # CIOS sizes: 32 L - 2 bits uses the lazy (fs = 0) engine, 32 L bits the
 # full-size (fs = 1) one, so 1022 vs 1024 compares the two at L = 32.
+# Defaults since run 1: 8 warps/block, TPI 1 up to L = 16 (510 bits), 2 above;
+# rolled multiplier loop (4 rows per trip) from L = 24 (766 bits) up.
 ALLC="126 254 382 510 638 766 894 1022 1024"
+MID="254 510 766 1022"
 VARIANTS=(
-"base   |cios|$ALLC|"
-"rns    |rns |256 512 768 1024|"
-"tpi1   |cios|382 510|-DGMONT_TPI_12=1 -DGMONT_TPI_16=1"
-"tpi2   |cios|126 254 766 894 1022|-DGMONT_TPI_4=2 -DGMONT_TPI_8=2 -DGMONT_TPI_24=2 -DGMONT_TPI_28=2 -DGMONT_TPI_32=2"
-"tpi4   |cios|254 382 510 638|-DGMONT_TPI_8=4 -DGMONT_TPI_12=4 -DGMONT_TPI_16=4 -DGMONT_TPI_20=4"
-"tpi8   |cios|510 766 1022|-DGMONT_TPI_16=8 -DGMONT_TPI_24=8 -DGMONT_TPI_32=8"
-"dual0  |cios|126 254 382|-DGMONT_V_DUAL=0 -DGMONT_TPI_12=1"
-"ptx0   |cios|126 254 382 510 766 1022|-DGMONT_V_PTX=0"
-"sqr    |cios|126 254 382|-DGMONT_V_SQR=1 -DGMONT_TPI_12=1"
-"wpb2   |cios|254 510 1022|-DGMONT_WPB=2"
-"wpb8   |cios|254 510 1022|-DGMONT_WPB=8"
-"unroll |cios|382 510 766 1022|-DGMONT_OUTER_UNROLL=1"
+"base   |cios|$ALLC|||"
+"rns    |rns |256 512 768 1024|||"
+"occ1   |cios|$MID||-occ 1|base"
+"wpb4   |cios|$MID|-DGMONT_WPB=4||"
+"wpb4o1 |cios|$MID||-occ 1|wpb4"
+"wpb4o2 |cios|$MID||-occ 2|wpb4"
+"wpb16  |cios|126 254 510|-DGMONT_WPB=16 -DGRNS_LB_MINB=1||"
+"ni     |cios|$ALLC|-DGMONT_NOINLINE=1||"
+"nio1   |cios|$MID||-occ 1|ni"
+"ni4    |cios|$MID|-DGMONT_NOINLINE=1 -DGMONT_WPB=4||"
+"ni1    |cios|638 766 894 1022|-DGMONT_NOINLINE=1 -DGMONT_TPI_20=1 -DGMONT_TPI_24=1 -DGMONT_TPI_28=1 -DGMONT_TPI_32=1||"
+"unr    |cios|766 894 1022|-DGMONT_LOOP_MINL=99||"
+"lpk2   |cios|766 1022|-DGMONT_LOOP_K=2||"
+"lpk8   |cios|766 1022|-DGMONT_LOOP_K=8||"
+"lp1    |cios|766 894 1022 1024|-DGMONT_TPI_24=1 -DGMONT_TPI_28=1 -DGMONT_TPI_32=1||"
+"lp12   |cios|382 510 638|-DGMONT_LOOP_MINL=12||"
 )
 
 trim() { local x="$*"; x="${x#"${x%%[![:space:]]*}"}"; echo "${x%"${x##*[![:space:]]}"}"; }
@@ -91,8 +102,9 @@ build_one() {
 note "building variants ($JOBS at a time)"
 running=0
 for v in "${VARIANTS[@]}"; do
-    IFS='|' read -r name kind sizes flags <<< "$v"
+    IFS='|' read -r name kind sizes flags rflags binof <<< "$v"
     name=$(trim "$name"); want "$name" || continue
+    [ -n "$(trim "$binof")" ] && continue
     build_one "$name" "$(trim "$kind")" "$sizes" "$(trim "$flags")" &
     running=$((running + 1))
     if [ "$running" -ge "$JOBS" ]; then wait -n; running=$((running - 1)); fi
@@ -119,14 +131,14 @@ chain_us() { sed -n 's/.*, \([0-9.]*\) us\/curve chain.*/\1/p' "$1"; }
 SUM="$OUT/summary.txt"
 printf "%-7s %5s  %-6s %-34s %5s %6s %4s %10s %10s  %s\n" variant bits check config regs stack blk "min us/c" "max us/c" "other procs/util% at start" > "$SUM"
 for v in "${VARIANTS[@]}"; do
-    IFS='|' read -r name kind sizes flags <<< "$v"
-    name=$(trim "$name"); kind=$(trim "$kind"); want "$name" || continue
-    exe="bin/grns_gpu_$name"
+    IFS='|' read -r name kind sizes flags rflags binof <<< "$v"
+    name=$(trim "$name"); kind=$(trim "$kind"); binof=$(trim "$binof"); want "$name" || continue
+    exe="bin/grns_gpu_${binof:-$name}"
     if [ ! -x "$exe" ]; then
-        printf "%-7s %5s  %s\n" "$name" "-" "BUILD FAILED (see build_$name.txt)" >> "$SUM"
+        printf "%-7s %5s  %s\n" "$name" "-" "NO BINARY (see build_${binof:-$name}.txt)" >> "$SUM"
         continue
     fi
-    rf=""; [ "$kind" = rns ] && rf="-rns"
+    rf="$(trim "$rflags")"; [ "$kind" = rns ] && rf="$rf -rns"
     for b in $sizes; do
         f="$OUT/run_${name}_$b.txt"
         note "run $name $b"
@@ -137,7 +149,7 @@ for v in "${VARIANTS[@]}"; do
             timeout 1800 "$exe" -d "$DEV" $rf prof "$b" -b1 "$B1" >> "$f" 2>&1
         done
         chk=$(grep -o "prof check [0-9]* bits: [A-Z]*" "$f" | head -1 | awk '{print $NF}')
-        cfg=$(grep -m1 "^prof " "$f" | sed -n 's/^prof \(.*\) T=.*/\1/p' | tr -s ' ' | cut -c1-34)
+        cfg=$(grep "^prof " "$f" | grep -v "^prof check" | head -1 | sed -n 's/^prof \(.*\) T=.*/\1/p' | tr -s ' ' | cut -c1-34)
         kl=$(grep "threads/block): chain" "$f" | tail -1)
         regs=$(echo "$kl" | sed -n 's/.*chain \([0-9]*\) regs.*/\1/p')
         stk=$(echo "$kl" | sed -n 's/.*regs, \([0-9]*\) B stack.*/\1/p')
