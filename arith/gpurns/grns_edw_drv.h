@@ -344,6 +344,31 @@ struct EdwJob
         S->from_monty(a, w.data());
     }
 
+    // Wider lazy sums can differ by multiples of N. Compare the decoded
+    // field elements only for that experiment, retaining exact checks elsewhere.
+    bool same_value(const uint32_t *a, const uint32_t *b, int idx, int l)
+    {
+        for (int i = 0; i < nw; i++)
+        {
+            size_t o = ((size_t)idx * nw + i) * L + l;
+            if (a[o] == b[o]) continue;
+#if GMONT_LAZY6
+            if (S->mont == 1 && mpz_sizeinbase(N, 2) <= (size_t)(32 * nw - 6))
+            {
+                mpz_t x, y;
+                mpz_inits(x, y, NULL);
+                get_val(x, a, idx, l);
+                get_val(y, b, idx, l);
+                bool equal = mpz_cmp(x, y) == 0;
+                mpz_clears(x, y, NULL);
+                return equal;
+            }
+#endif
+            return false;
+        }
+        return true;
+    }
+
     // R of lane l against the affine oracle [K](x, y) mod n (n = N or a prime
     // factor p of N).  Returns 1 match, 0 mismatch, -1 no verdict (an
     // inversion failed), -2 lane skipped (set up from a factor).  *xzero = the

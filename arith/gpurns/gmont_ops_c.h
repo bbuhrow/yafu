@@ -52,6 +52,13 @@
 #ifndef GMONT_OUTER_UNROLL
 #define GMONT_OUTER_UNROLL 0        // 1: unroll the outer (rank) loop too (more code, TPI > 1)
 #endif
+#ifndef GMONT_INTERLEAVE
+#define GMONT_INTERLEAVE 4
+#endif
+static_assert(GMONT_INTERLEAVE >= 1 && GMONT_INTERLEAVE <= 4, "interleave must be 1..4");
+#ifndef GMONT_DUAL_ROLL
+#define GMONT_DUAL_ROLL 0
+#endif
 #ifndef GMONT_V_DUAL
 #define GMONT_V_DUAL 1              // TPI = 1: dual (even / odd position) accumulators, see gm_dual
 #endif
@@ -536,6 +543,20 @@ struct CMont
         else
         {
             add_cin(s, cin);
+#if GMONT_LAZY6
+            // Edwards only, N < R/64. Subtrahends remain < 2N, so the
+            // existing borrow correction suffices. Sums can reach 6N
+            // (C+G in doubling); products < 36N^2 reduce back below 2N.
+            if (!FS && !P.n52 && (P.N[L_ - 1] >> 26) == 0)
+            {
+                GRNS_UNROLL
+                for (int j = 0; j < NR; j++)
+                    GRNS_UNROLL
+                    for (int w = 0; w < W; w++)
+                        z.w[s0 + j][w] = s[j][w];
+                return;
+            }
+#endif
             uint32_t d[NR][W];
             const uint32_t bt = sub_mod<1>(d, s);
             const bool use_d = top || !bt;
@@ -814,21 +835,51 @@ GMONT_NOUNROLL
             for (int p = 0; p < 2 * L_ + 4; p++)
                 E[k][p] = O[k][p] = 0;
         }
+        // An even tile preserves the parity of both aligned carry chains.
+        enum { K = LOOP ? KR : L_ };
+        static_assert(K == L_ || K % 2 == 0, "dual tiles must preserve parity");
+        uint32_t y[CNT][L_];
         GRNS_UNROLL
-        for (int i = 0; i < L_; i++)
+        for (int k = 0; k < CNT; k++)
+            GRNS_UNROLL
+            for (int w = 0; w < L_; w++)
+                y[k][w] = op[k].y->w[s0][w];
+        GMONT_NOUNROLL
+        for (int row = 0; row < L_; row += K)
         {
             GRNS_UNROLL
-            for (int k = 0; k < CNT; k++)
-                gm_dual_row<L_>(E[k], O[k], op[k].x->w[s0], op[k].y->w[s0][i], i);
+            for (int i = 0; i < K; i++)
+            {
+                GRNS_UNROLL
+                for (int k = 0; k < CNT; k++)
+                    gm_dual_row<L_>(E[k], O[k], op[k].x->w[s0], y[k][i], i);
+                GRNS_UNROLL
+                for (int k = 0; k < CNT; k++)
+                {
+                    const uint32_t m = (E[k][i] + O[k][i] + c[k]) * P.ninv;
+                    gm_dual_row<L_>(E[k], O[k], P.N, m, i);
+                }
+                GRNS_UNROLL
+                for (int k = 0; k < CNT; k++)
+                    c[k] = (uint32_t)(((uint64_t)E[k][i] + O[k][i] + c[k]) >> 32);
+            }
+            // Retire K columns, retaining the two high carry words.
             GRNS_UNROLL
             for (int k = 0; k < CNT; k++)
             {
-                const uint32_t m = (E[k][i] + O[k][i] + c[k]) * P.ninv;
-                gm_dual_row<L_>(E[k], O[k], P.N, m, i);
+                GRNS_UNROLL
+                for (int w = 0; w < L_ + 2; w++)
+                {
+                    E[k][w] = E[k][w + K];
+                    O[k][w] = O[k][w + K];
+                }
+                GRNS_UNROLL
+                for (int w = L_ + 2; w < L_ + 2 + K; w++)
+                    E[k][w] = O[k][w] = 0;
+                GRNS_UNROLL
+                for (int w = 0; w < L_ - K; w++)
+                    y[k][w] = y[k][w + K];
             }
-            GRNS_UNROLL
-            for (int k = 0; k < CNT; k++)
-                c[k] = (uint32_t)(((uint64_t)E[k][i] + O[k][i] + c[k]) >> 32);
         }
         GRNS_UNROLL
         for (int k = 0; k < CNT; k++)
@@ -838,15 +889,15 @@ GMONT_NOUNROLL
             GRNS_UNROLL
             for (int w = 0; w < L_; w++)
             {
-                v += (uint64_t)E[k][L_ + w] + O[k][L_ + w];
+                v += (uint64_t)E[k][w] + O[k][w];
                 s[0][w] = (uint32_t)v;
                 v >>= 32;
             }
             if (FS)
             {
                 // the bit(s) above 32 L
-                const uint32_t ctop = (uint32_t)v | E[k][2 * L_] | O[k][2 * L_] | E[k][2 * L_ + 1] |
-                    O[k][2 * L_ + 1];
+                const uint32_t ctop = (uint32_t)v | E[k][L_] | O[k][L_] | E[k][L_ + 1] |
+                    O[k][L_ + 1];
                 uint32_t d[NR][W];
                 const uint32_t bt = sub_mod<0>(d, s);
                 const bool use_d = ctop || !bt;
@@ -866,6 +917,21 @@ GMONT_NOUNROLL
     template <int CNT>
     GRNS_HDI void mulx(const CMulOp<V> (&op)[CNT], int s0, GmI<1>) const { mul1_dual<CNT>(op, s0); }
 
+    // Edwards rounds have independent outputs. Split at compile time so
+    // each group retains static register indexing, including the short tail.
+    template <int START, int CNT>
+    GRNS_HDI void group(const CMulOp<V> (&op)[CNT], int s0, GmI<1>) const
+    {
+        enum { N = CNT - START < GMONT_INTERLEAVE ? CNT - START : GMONT_INTERLEAVE };
+        CMulOp<V> part[N];
+        GRNS_UNROLL
+        for (int i = 0; i < N; i++) part[i] = op[START + i];
+        mulx<N>(part, s0, GmI<(GMONT_V_DUAL && TPI == 1 && (!LOOP || GMONT_DUAL_ROLL)) ? 1 : 0>());
+        group<START + N>(op, s0, GmI<(START + N < CNT) ? 1 : 0>());
+    }
+    template <int START, int CNT>
+    GRNS_HDI void group(const CMulOp<V> (&)[CNT], int, GmI<0>) const {}
+
     template <int CNT>
     GRNS_HDI void mul_in(const CMulOp<V> (&op)[CNT]) const
     {
@@ -873,7 +939,7 @@ GMONT_NOUNROLL
         GRNS_PROF_COUNT(GP_ROUNDS, 1);
         GRNS_PROF_COUNT(GP_PRODS, CNT);
         for (int s0 = 0; s0 < LN; s0 += NR)
-            mulx<CNT>(op, s0, GmI<(GMONT_V_DUAL && TPI == 1 && !LOOP) ? 1 : 0>());
+            group<0>(op, s0, GmI<1>());
         GRNS_PROF_MARK(gp_t, GP_P1);
     }
     template <int CNT>

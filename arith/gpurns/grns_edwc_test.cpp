@@ -75,14 +75,7 @@ static int run_c(EdwJob &job, Setup &, const typename R::Par &par, const std::ve
         {
             if (!EdwJob::c_kept(idx))
                 continue;
-            int diff = 0;
-            for (int i = 0; i < job.nw; i++)
-            {
-                size_t o = ((size_t)idx * job.nw + i) * job.L + l;
-                if (cbuf[o] != abuf[o])
-                    diff = 1;
-            }
-            if (diff)
+            if (!job.same_value(cbuf.data(), abuf.data(), idx, l))
             {
                 if (nd < 4)
                     printf("  lane %d value %d differs from option A\n", l, idx);
@@ -103,7 +96,7 @@ static int run_c(EdwJob &job, Setup &, const typename R::Par &par, const std::ve
         bad = 1;
     printf("  %-5s T=%2d (%3d slots/block, %2d words/value/thread): %s  (%d lanes differ, p found %d, "
         "factor test disagree %d)\n", R::kind(), (int)R::T, (int)R::TPB, (int)R::NW,
-        bad ? "FAILED" : "ok, bit-identical", nd, nfound, nmis);
+        bad ? "FAILED" : "ok", nd, nfound, nmis);
     return bad;
 }
 
@@ -225,7 +218,10 @@ int main(int argc, char **argv)
             for (int fs = 0; fs < 2; fs++)
             {
                 Cfg c; c.yao = 0; c.wb = 32; c.n = 0; c.mont = 1;
-                c.bits = fs ? 32 * ls[li] : 32 * ls[li] - 2;
+                c.bits = 32 * ls[li] - (fs ? 0 : 2);
+#if GMONT_LAZY6
+                if (!fs) c.bits -= 4;
+#endif
                 int mL, mfs, mtpi;
                 if (!gmont_choose(c.bits, &mL, &mfs, &mtpi) || mL != ls[li])
                     continue;                       // L not compiled in (GMONT_LSEL)

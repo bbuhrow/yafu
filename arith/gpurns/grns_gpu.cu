@@ -1311,11 +1311,7 @@ static int ecmc_one(Setup &S, int mode, mpz_t p, int L, uint64_t b1, int *ran)
                 {
                     if (!EdwJob::c_kept(idx))
                         continue;
-                    for (int i = 0; i < job.nw; i++)
-                    {
-                        size_t o = ((size_t)idx * job.nw + i) * L + l;
-                        if (gbuf[o] != hbuf[o]) { nd++; idx = job.nval; break; }
-                    }
+                    if (!job.same_value(gbuf.data(), hbuf.data(), idx, l)) { nd++; break; }
                 }
             if (nd)
             {
@@ -1346,9 +1342,15 @@ static int ecmc_one(Setup &S, int mode, mpz_t p, int L, uint64_t b1, int *ran)
             printf("  FAIL %s T=%d: no lane found p\n", S.name, (int)R::T);
             bad++;
         }
-        printf("%-46s T=%-2d %6d lanes B1=%llu: %s  (word-for-word %d lanes, oracle mod N %d ok/%d no "
+        printf("%-46s T=%-2d %6d lanes B1=%llu: %s  (%s %d lanes, oracle mod N %d ok/%d no "
             "verdict, p found %d, factor test ok %d disagree %d)\n", S.name, (int)R::T, L,
-            (unsigned long long)b1, bad ? "FAILED" : "ok", nhost, checked, nov, nfound, nok, nmis);
+            (unsigned long long)b1, bad ? "FAILED" : "ok",
+#if GMONT_LAZY6
+            "mod N",
+#else
+            "word-for-word",
+#endif
+            nhost, checked, nov, nfound, nok, nmis);
         job.done();
     }
     else
@@ -1590,6 +1592,15 @@ static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
 // k_edwc_chain launch after the first few (the launch length ramps up).
 // ---------------------------------------------------------------------------
 
+template<class R, class P>
+static void print_rows(const P &) {}
+template<class R>
+static void print_rows(const gmont_par &)
+{
+    printf("arithmetic: effective rows/trip=%d rolled=%d interleave_limit=%d\n",
+        (int)R::KR, (int)R::LOOP, GMONT_INTERLEAVE);
+}
+
 static const int g_bandtab[] = { 256, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048 };
 
 template <class R>
@@ -1632,6 +1643,7 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
         table_ms = gr.ms_table;
         launches = gr.launches;
     }
+    print_rows<R>(hp);
     printf("prof %s T=%d: %d curves (wave %d = %d SMs x %d blk/SM x %d), B1=%llu, w<=%d, mixed=%d\n",
         S.name, (int)R::T, L, wave, g_sms, bpsm, (int)R::CPB, (unsigned long long)o.b1, wmax, job.mixed);
     printf("  time: chain %.1f ms, table %.1f ms, %d launches; %.2f us/curve total, %.2f us/curve chain\n",
@@ -1738,6 +1750,8 @@ static int do_prof(int argc, char **argv)
         printf("prof check %d bits: %s\n", c.bits, bad ? "FAILED" : "PASSED");
         mpz_clears(N, p, NULL);
     }
+    // Make the timed modulus identical with and without -check.
+    gmp_randseed_ui(rs, 12345);
     Setup S;
     int ran = 0;
     if (!S.init(c, rs))
@@ -1848,7 +1862,7 @@ int main(int argc, char **argv)
         {
             if (!strcmp(argv[i], "-d") && i + 1 < argc)
                 dev = atoi(argv[++i]);
-            else if (!strncmp(argv[i], "-d", 2) && argv[i][2])
+            else if (!strncmp(argv[i], "-d", 2) && argv[i][2] >= '0' && argv[i][2] <= '9')
                 dev = atoi(argv[i] + 2);
             else if (!strcmp(argv[i], "-rns"))
                 g_force_rns = 1;
