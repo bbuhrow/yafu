@@ -7,7 +7,7 @@ GMP_PREFIX ?= ../../../../gmp-install/6.2.1
 CC ?= gcc
 ARCH ?= -march=native
 CFLAGS ?= -O3 -g
-CPPFLAGS += -I$(GMP_PREFIX)/include
+CPPFLAGS += -I$(GMP_PREFIX)/include -I../../../arith/limb
 LDLIBS = $(GMP_PREFIX)/lib/libgmp.a -lm
 
 AE_DIR = ..

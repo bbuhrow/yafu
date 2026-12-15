@@ -109,32 +109,24 @@ void vecaddmod52(vec_bignum_t *a, vec_bignum_t *b, vec_bignum_t *c, vec_monty_t*
     // n is the montgomery base
     int i;
     int NWORDS = (int)mdata->NWORDS; // a->WORDS_ALLOC;
-    __mmask8 carry = 0;
-    __mmask8 carryout = 0;
-    __mmask8 mask = 0;
-    UNUSED_VAR __mmask8 mask2 = 0;
-    __m512i avec;
-    __m512i bvec;
-    __m512i cvec;
-    __m512i nvec;
-    __m512i lomask = _mm512_set1_epi64(0xfffffffffffffULL);
+    // Each normalized digit is below 2^52. Keep the carry in vector
+    // registers until the last limb, then select lanes for reduction.
+    __m512i carry = _mm512_setzero_si512();
+    __mmask8 mask;
+    UNUSED_VAR __mmask8 mask2;
+    __m512i cvec, nvec;
+    const __m512i lomask = _mm512_set1_epi64(0xfffffffffffffULL);
 
-    // add
     for (i = 0; i < NWORDS; i++)
     {
-        avec = _mm512_load_epi64(a->data + i * VECLEN_I);
-        bvec = _mm512_load_epi64(b->data + i * VECLEN_I);
-        
-        //cvec = _mm512_adc_epi52(avec, carry, bvec, &carry);
-        __m512i t = _mm512_add_epi64(avec, bvec);
-        t = _mm512_add_epi64(t, _mm512_maskz_set1_epi64(carry, 1));
-        carry = _mm512_cmpgt_epu64_mask(t, lomask);
-        cvec = _mm512_and_epi64(t, lomask);
-
-        _mm512_store_epi64(c->data + i * VECLEN_I, cvec);
+        __m512i x = _mm512_load_epi64(a->data + i * VECLEN_I);
+        __m512i y = _mm512_load_epi64(b->data + i * VECLEN_I);
+        __m512i t = _mm512_add_epi64(_mm512_add_epi64(x, y), carry);
+        carry = _mm512_srli_epi64(t, 52);
+        _mm512_store_epi64(c->data + i * VECLEN_I, _mm512_and_epi64(t, lomask));
     }
 
-    mask = carry;	// sub mask
+    mask = _mm512_test_epi64_mask(carry, carry);
     mask2 = mask;	// keep looking mask
 
 #ifndef USE_AMM
@@ -161,117 +153,57 @@ void vecaddmod52(vec_bignum_t *a, vec_bignum_t *b, vec_bignum_t *c, vec_monty_t*
     mask |= (~mask2);
 #endif
 
-    // subtract n from c when c is not less than n, as indicated by a 1 bit in mask
-    carry = 0;
-    for (i = 0; (i < NWORDS) && (mask > 0); i++)
+    if (mask)
     {
-        cvec = _mm512_load_epi64(c->data + i * VECLEN_I);
-        nvec = _mm512_load_epi64(mdata->n->data + i * VECLEN_I);
-        
-        //bvec = _mm512_mask_sbb_epi52(cvec, mask, carry, nvec, &carry);
-        __m512i t = _mm512_mask_sub_epi64(cvec, mask, cvec, nvec);
-        carryout = _mm512_mask_cmpgt_epu64_mask(mask, nvec, cvec);
-        __m512i t2 = _mm512_mask_sub_epi64(cvec, mask, t, _mm512_maskz_set1_epi64(carry, 1));
-        carry = _kor_mask8(carryout, _mm512_cmpgt_epu64_mask(t2, t));
-        bvec = _mm512_and_epi64(t2, lomask);
-
-        _mm512_store_epi64(c->data + i * VECLEN_I, bvec);
+        __m512i borrow = _mm512_setzero_si512();
+        for (i = 0; i < NWORDS; i++)
+        {
+            cvec = _mm512_load_epi64(c->data + i * VECLEN_I);
+            nvec = _mm512_load_epi64(mdata->n->data + i * VECLEN_I);
+            __m512i t = _mm512_mask_sub_epi64(cvec, mask, cvec, nvec);
+            t = _mm512_add_epi64(t, borrow);
+            borrow = _mm512_srai_epi64(t, 52);
+            _mm512_store_epi64(c->data + i * VECLEN_I, _mm512_and_epi64(t, lomask));
+        }
     }
-    return;
 }
 
 void vecsubmod52(vec_bignum_t *a, vec_bignum_t *b, vec_bignum_t *c, vec_monty_t* mdata)
 {
-    // assumptions:
-    // a, b, c are of length VECLEN_I * NWORDS
-    // s1 is of length VECLEN_I
-    // a, b, c, n, and s1 are aligned
-    // a and b are both positive
-    // a >= b
-    // n is the montgomery base
-    int i;
-    int NWORDS = (int)mdata->NWORDS; // a->WORDS_ALLOC;
-    __mmask8 carry = 0;
-    __mmask8 carryout = 0;
-    __mmask8 mask = 0;
-    //__mmask8 mask2 = 0;
-    __m512i nvec;
-    __m512i avec;
-    __m512i bvec;
-    __m512i cvec;
-    __m512i lomask = _mm512_set1_epi64(0xfffffffffffffULL);
+    const int NWORDS = (int)mdata->NWORDS;
+    const __m512i lomask = _mm512_set1_epi64(0xfffffffffffffULL);
+    __m512i borrow = _mm512_setzero_si512();
+    int i, pass;
 
-    // subtract
-    carry = 0;
+    // -2^52 <= x - y + borrow < 2^52, so the arithmetic shift
+    // gives exactly -1 or 0 to add to the next difference.
     for (i = 0; i < NWORDS; i++)
     {
-        avec = _mm512_load_epi64(a->data + i * VECLEN_I);
-        bvec = _mm512_load_epi64(b->data + i * VECLEN_I);
-        //cvec = _mm512_sbb_epi52(avec, carry, bvec, &carry);
-
-        __m512i t = _mm512_sub_epi64(avec, bvec);
-        carryout = _mm512_cmpgt_epu64_mask(bvec, avec);
-        __m512i t2 = _mm512_sub_epi64(t, _mm512_maskz_set1_epi64(carry, 1));
-        carry = _kor_mask8(carryout, _mm512_cmpgt_epu64_mask(t2, t));
-        cvec = _mm512_and_epi64(t2, lomask);
-
-        _mm512_store_epi64(c->data + i * VECLEN_I, cvec);
+        __m512i x = _mm512_load_epi64(a->data + i * VECLEN_I);
+        __m512i y = _mm512_load_epi64(b->data + i * VECLEN_I);
+        __m512i t = _mm512_add_epi64(_mm512_sub_epi64(x, y), borrow);
+        borrow = _mm512_srai_epi64(t, 52);
+        _mm512_store_epi64(c->data + i * VECLEN_I, _mm512_and_epi64(t, lomask));
     }
 
-    // if we had a final carry, then b was bigger than a so we need to re-add n.
-    mask = carry;
-    carry = 0;
-    for (i = 0; (i < NWORDS) && (mask > 0); i++)
+    // AMM can require up to three additions of N when Edwards doubling
+    // subtracts the square of a lazy sum (docs/avxecm_edwards_plan.md, E).
+    // A carry out cancels the original borrow in that lane.
+    __mmask8 mask = _mm512_test_epi64_mask(borrow, borrow);
+    for (pass = 0; mask && pass < 3; pass++)
     {
-        avec = _mm512_load_epi64(c->data + i * VECLEN_I);
-        nvec = _mm512_load_epi64(mdata->n->data + i * VECLEN_I);
-        //cvec = _mm512_mask_adc_epi52(avec, mask, carry, nvec, &carry);
-
-        __m512i t = _mm512_mask_add_epi64(avec, mask, avec, nvec);
-        t = _mm512_mask_add_epi64(avec, mask, t, _mm512_maskz_set1_epi64(carry, 1));
-        carry = _mm512_mask_cmpgt_epu64_mask(mask, t, lomask);
-        cvec = _mm512_and_epi64(t, lomask);
-
-        _mm512_store_epi64(c->data + i * VECLEN_I, cvec);
+        __m512i carry = _mm512_setzero_si512();
+        for (i = 0; i < NWORDS; i++)
+        {
+            __m512i x = _mm512_load_epi64(c->data + i * VECLEN_I);
+            __m512i n = _mm512_load_epi64(mdata->n->data + i * VECLEN_I);
+            __m512i t = _mm512_mask_add_epi64(x, mask, x, n);
+            t = _mm512_add_epi64(t, carry);
+            carry = _mm512_srli_epi64(t, 52);
+            _mm512_store_epi64(c->data + i * VECLEN_I, _mm512_and_epi64(t, lomask));
+        }
+        mask &= ~_mm512_test_epi64_mask(carry, carry);
     }
-
-    // if we did not have a final carry, then we still are not in
-    // positive territory.  add n again.  Necessary with AMM.
-    mask = (~carry) & mask;
-    carry = 0;
-    for (i = 0; (i < NWORDS) && (mask > 0); i++)
-    {
-        avec = _mm512_load_epi64(c->data + i * VECLEN_I);
-        nvec = _mm512_load_epi64(mdata->n->data + i * VECLEN_I);
-        //cvec = _mm512_mask_adc_epi52(avec, mask, carry, nvec, &carry);
-
-        __m512i t = _mm512_mask_add_epi64(avec, mask, avec, nvec);
-        t = _mm512_mask_add_epi64(avec, mask, t, _mm512_maskz_set1_epi64(carry, 1));
-        carry = _mm512_mask_cmpgt_epu64_mask(mask, t, lomask);
-        cvec = _mm512_and_epi64(t, lomask);
-
-        _mm512_store_epi64(c->data + i * VECLEN_I, cvec);
-    }
-
-    // still negative: a third n, so b may be up to a + 3n.  The Edwards
-    // doubling (avxecm_edwards.c) subtracts the square of a lazy sum, which
-    // can exceed 2n (arith/avxecm_edwards_plan.md, part E); the x-only
-    // arithmetic never gets here.
-    mask = (~carry) & mask;
-    carry = 0;
-    for (i = 0; (i < NWORDS) && (mask > 0); i++)
-    {
-        avec = _mm512_load_epi64(c->data + i * VECLEN_I);
-        nvec = _mm512_load_epi64(mdata->n->data + i * VECLEN_I);
-
-        __m512i t = _mm512_mask_add_epi64(avec, mask, avec, nvec);
-        t = _mm512_mask_add_epi64(avec, mask, t, _mm512_maskz_set1_epi64(carry, 1));
-        carry = _mm512_mask_cmpgt_epu64_mask(mask, t, lomask);
-        cvec = _mm512_and_epi64(t, lomask);
-
-        _mm512_store_epi64(c->data + i * VECLEN_I, cvec);
-    }
-    return;
 }
 
 void vecsignedaddmod52(vec_bignum_t *a, vec_bignum_t *b, vec_bignum_t *c, vec_bignum_t *n)
