@@ -118,11 +118,15 @@ ifeq ($(DETECTED_OS),Windows)
     SYS_INC_PATHS := /mingw64/include /mingw32/include /usr/include
     SYS_LIB_PATHS := /mingw64/lib     /mingw32/lib     /usr/lib
 else
+    MULTIARCH := $(shell $(CC) -print-multiarch 2>/dev/null)
     SYS_INC_PATHS := /usr/include /usr/local/include /opt/local/include
     SYS_LIB_PATHS := /usr/lib /usr/lib64 /usr/local/lib \
                      /usr/lib/x86_64-linux-gnu
+    ifneq ($(strip $(MULTIARCH)),)
+        SYS_INC_PATHS += /usr/include/$(MULTIARCH)
+        SYS_LIB_PATHS += /usr/lib/$(MULTIARCH)
+    endif
 endif
-
 
 # ---- 4a. GMP  (required) ---------------------------------------------------
 ifdef GMP_PREFIX
