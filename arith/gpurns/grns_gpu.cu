@@ -1475,6 +1475,7 @@ static int do_ecmc(int L, int tL, uint64_t b1)
 struct DrvOpts
 {
     uint64_t b1, m0;        // B1, first curve parameter (GKL family index)
+    int waves = 1;           // prof only, overridden by an explicit curve count
     int ncurves;
     const char *out;        // resume-line file (NULL: none)
     int verbose;
@@ -1598,7 +1599,7 @@ template<class R>
 static void print_rows(const gmont_par &)
 {
     printf("arithmetic: effective rows/trip=%d rolled=%d interleave_limit=%d\n",
-        (int)R::KR, (int)R::LOOP, GMONT_INTERLEAVE);
+        (int)R::KR, (int)R::LOOP, !strcmp(R::kind(), "dpf") ? 1 : GMONT_INTERLEAVE);
 }
 
 static const int g_bandtab[] = { 256, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048 };
@@ -1617,7 +1618,7 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
     CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, k_edwc_chain<R>, R::TPB, smem));
     if (bpsm < 1) bpsm = 1;
     const int wave = g_sms * bpsm * R::CPB;
-    const int L = o.ncurves > 0 ? (o.ncurves + R::CPB - 1) / R::CPB * R::CPB : wave;
+    const int L = o.ncurves > 0 ? (o.ncurves + R::CPB - 1) / R::CPB * R::CPB : wave * o.waves;
     int wmax = 7;
     while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * (size_t)L * 4 > (size_t)1500 << 20)
         wmax--;
@@ -1652,7 +1653,7 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
 
     // MACs per product per curve (RNS: folds and add/sub not counted; CIOS: 2 L^2 + L)
     const double macs = R::macs(hp);
-    printf("  MACs/product/curve (no folds) %.0f\n", macs);
+    printf("  Reference MACs/product/curve (no folds) %.0f\n", macs);
 #if defined(GRNS_PROF) && GRNS_PROF
     {
         unsigned long long g[GP_NSLOT];
@@ -1696,6 +1697,7 @@ static int do_prof(int argc, char **argv)
     for (int i = 2; i < argc; i++)
     {
         if (!strcmp(argv[i], "-check")) check = 1;
+        else if (!strcmp(argv[i], "-waves") && i + 1 < argc) o.waves = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-b1") && i + 1 < argc) o.b1 = (uint64_t)atoll(argv[++i]);
         else if (!strcmp(argv[i], "-c") && i + 1 < argc) o.ncurves = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-m0") && i + 1 < argc) o.m0 = (uint64_t)atoll(argv[++i]);
@@ -1706,12 +1708,12 @@ static int do_prof(int argc, char **argv)
     if (bits <= 0 || !cios_cfg(bits, c))
         for (size_t i = 0; i < sizeof(g_bandtab) / sizeof(g_bandtab[0]); i++)
             if (bits > 0 && bits <= g_bandtab[i]) { c.bits = g_bandtab[i]; break; }
-    if (!c.bits)
+    if (!c.bits || o.waves < 1 || o.waves > 8)
     {
-        printf("usage: grns_gpu prof <bits <= 2048> [-check] [-b1 B1 (50000)] [-c curves (1 wave)] [-m0 sigma0] [-rns] [-dpf] [-occ K]\n"
-            "  CIOS (exact size) where a configuration is compiled (<= 1024 bits), else the RNS band;\n"
+        printf("usage: grns_gpu prof <bits <= 2048> [-check] [-b1 B1 (50000)] [-waves 1..8] [-c curves] [-m0 sigma0] [-rns] [-dpf] [-occ K]\n"
+            "  CIOS (exact size) where a configuration is compiled (<= 2048 bits), else the RNS band;\n"
             "  -rns: RNS even where CIOS exists\n"
-            "  -check: first the ecmc correctness run for the size (GPU vs host, word for word)\n");
+            "  -check: first the ecmc correctness run for the size (GPU vs host, modulo N for lazy6)\n");
         return 2;
     }
     gmp_randstate_t rs;

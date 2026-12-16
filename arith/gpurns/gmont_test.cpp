@@ -18,6 +18,9 @@
 #define GDPF_N_15 1
 #define GDPF_N_18 1
 #define GDPF_N_20 1
+#define GDPF_N_25 1
+#define GDPF_N_30 1
+#define GDPF_N_40 1
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +28,41 @@
 #include "gmont_ops_c.h"
 
 static int g_bad = 0;
+
+// Exercise the raw 52-bit Yao convolution before folding, including
+// leading partial limbs and maximum carries across all column boundaries.
+template<int S>
+static void check_channel52(gmp_randstate_t rs)
+{
+    mpz_t a, b, want, got;
+    mpz_inits(a, b, want, got, NULL);
+    uint32_t x[S], y[S], product[2 * S + 1];
+    for (int i = 0; i < 256; i++)
+    {
+        mpz_urandomb(a, rs, 32 * S);
+        mpz_urandomb(b, rs, 32 * S);
+        if (i < 3)
+        {
+            mpz_set_ui(a, 1);
+            mpz_mul_2exp(a, a, 32 * S);
+            mpz_sub_ui(a, a, 1);
+            if (i == 0) mpz_set(b, a);
+            else mpz_set_ui(b, i - 1);
+        }
+        gmont_put(x, S, a);
+        gmont_put(y, S, b);
+        cw_product52<S>(product, x, y);
+        mpz_import(got, 2 * S + 1, -1, sizeof(uint32_t), 0, 0, product);
+        mpz_mul(want, a, b);
+        if (mpz_cmp(got, want))
+        {
+            printf("FAIL: 52-bit channel product S=%d sample=%d\n", S, i);
+            g_bad++;
+            break;
+        }
+    }
+    mpz_clears(a, b, want, got, NULL);
+}
 
 static void rnd_val(uint32_t *x, const gmont_ctx *c, gmp_randstate_t rs, int kind)
 {
@@ -164,7 +202,14 @@ int main(int argc, char **argv)
     gmp_randstate_t rs;
     gmp_randinit_default(rs);
     gmp_randseed_ui(rs, argc > 1 ? (unsigned long)atol(argv[1]) : 7);
-    static const int ls[] = { 4, 8, 12, 16, 20, 24, 28, 32 };
+    check_channel52<3>(rs);
+    check_channel52<5>(rs);
+    check_channel52<6>(rs);
+    check_channel52<7>(rs);
+    check_channel52<10>(rs);
+    check_channel52<11>(rs);
+    check_channel52<40>(rs);
+    static const int ls[] = { 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 64 };
     for (size_t li = 0; li < sizeof(ls) / sizeof(ls[0]); li++)
         for (int fs = 0; fs < 2; fs++)
             for (int nrep = 0; nrep < 3; nrep++)
@@ -209,7 +254,7 @@ int main(int argc, char **argv)
                 mpz_clear(N);
             }
     // the FP64 engine (52-bit radix): reference vs GMP, CDpf vs the reference
-    static const int ns[] = { 3, 5, 8, 10, 13, 15, 18, 20 };
+    static const int ns[] = { 3, 5, 8, 10, 13, 15, 18, 20, 25, 30, 40 };
     for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ni++)
         for (int nrep = 0; nrep < 3; nrep++)
         {

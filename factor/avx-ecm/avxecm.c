@@ -4485,7 +4485,9 @@ int batch_invert_pt_inplace(ecm_pt* pts_to_Zinvert,
 int batch_invert_pt_to_bignum(ecm_pt* pts_to_Zinvert, vec_bignum_t** out,
     vec_bignum_t** tmp_vec, vec_monty_t* mdata, ecm_work* work, int startid, int stopid)
 {
-    vec_bignum_t** B;
+    // The output slice is unused until the reverse pass. Store inverse
+    // prefix products there and convert them to affine X in place.
+    vec_bignum_t** B = out + startid;
     vec_bignum_t** A = tmp_vec;
     int i;
     int j;
@@ -4501,20 +4503,13 @@ int batch_invert_pt_to_bignum(ecm_pt* pts_to_Zinvert, vec_bignum_t** out,
 
     work->numinv++;
 
-    // here, we have temporary space for B, A is put into the unused Pbprod, and C is Pb.Z.
+    // A holds the prefix products of the projective Z coordinates.
     // faster batch inversion in three phases, as follows:
     // first, set A1 = z1 and Ai = zi * A(i-1) so that Ai = prod(j=1,i,zj).
     vecCopy(pts_to_Zinvert[startid].Z, A[0]);
     for (i = 1; i < num; i++)
     {
         vecmulmod_ptr(pts_to_Zinvert[startid + i].Z, A[i - 1], A[i], work->n, work->tt4, mdata);
-    }
-
-    B = (vec_bignum_t **)malloc((size_t)num * sizeof(vec_bignum_t*));
-
-    for (j = 0; j < num; j++)
-    {
-        B[j] = vecInit(NWORDS);
     }
 
     // now we have to take An out of monty rep so we can invert it.
@@ -4579,11 +4574,10 @@ int batch_invert_pt_to_bignum(ecm_pt* pts_to_Zinvert, vec_bignum_t** out,
     // Now we have Bi = prod(j=1,i,zj^-1).
     // finally, set C1 = B1 and Ci = A(i-1) * B(i) for i > 1.
     // Then Ci = zi^-1 for i > 1.
-    vecCopy(B[0], out[startid + 0]);
 
     for (i = 1; i < num; i++)
     {
-        vecmulmod_ptr(B[i], A[i - 1], out[startid + i], work->n, work->tt4, mdata);
+        vecmulmod_ptr(B[i], A[i - 1], B[i], work->n, work->tt4, mdata);
     }
 
     // each phase takes n-1 multiplications so we have 3n-3 total multiplications
@@ -4591,15 +4585,29 @@ int batch_invert_pt_to_bignum(ecm_pt* pts_to_Zinvert, vec_bignum_t** out,
     // but we still have to combine with the X coord.
     for (i = 0; i < num; i++)
     {
-        vecmulmod_ptr(pts_to_Zinvert[startid + i].X, out[startid + i], out[startid + i],
+        vecmulmod_ptr(pts_to_Zinvert[startid + i].X, B[i], B[i],
             work->n, work->tt4, mdata);
     }
 
-    for (j = 0; j < num; j++)
+    // CROSS_PRODUCT_INV subtracts many baby X values from each giant X.
+    // Bias the latter by 2N once so most subtractions need no correction.
+    // With AMM, adding N either raises the representative by N or leaves
+    // it unchanged on radix overflow. Do this twice, since adding 2N at
+    // once could need two corrections. The residue and final gcd are unchanged.
+#if defined(USE_AVX512F)
+    if (vecaddmod_ptr == vecaddmod52 && vecsubmod_ptr == vecsubmod52)
+#elif defined(USE_AVX2)
+    if (vecaddmod_ptr == vecaddmod52_avx2 && vecsubmod_ptr == vecsubmod52_avx2)
+#endif
+#if defined(USE_AVX512F) || defined(USE_AVX2)
     {
-        vecFree(B[j]);
+        for (i = 0; i < num; i++)
+        {
+            vecaddmod_ptr(B[i], mdata->n, B[i], mdata);
+            vecaddmod_ptr(B[i], mdata->n, B[i], mdata);
+        }
     }
-    free(B);
+#endif
 
     mpz_clear(gmptmp);
     mpz_clear(gmptmp2);
@@ -4860,6 +4868,8 @@ void vec_ecm_stage2_pair(uint32_t pairmap_steps, uint32_t* pairmap_v, uint32_t* 
             printf("Pad = [%"PRIu64"]Q\n", work->A - (uint32_t)wscale * w);
 
         vecaddmod_ptr(Pa[0].X, Pa[0].Z, work->sum1, mdata);
+        // Pd is fixed. vec_add and batch inversion leave sum2/diff2 intact
+        // throughout both the initial table and all subsequent shifts.
         vecaddmod_ptr(Pd->X, Pd->Z, work->sum2, mdata);
         vecsubmod_ptr(Pa[0].X, Pa[0].Z, work->diff1, mdata);
         vecsubmod_ptr(Pd->X, Pd->Z, work->diff2, mdata);
@@ -4878,7 +4888,6 @@ void vec_ecm_stage2_pair(uint32_t pairmap_steps, uint32_t* pairmap_v, uint32_t* 
             //x- = [a-d]x
             //z- = [a-d]z
             vecaddsubmod_ptr(Pa[i - 1].X, Pa[i - 1].Z, work->sum1, work->diff1, mdata);
-            vecaddsubmod_ptr(Pd->X, Pd->Z, work->sum2, work->diff2, mdata);
             vec_add(mdata, work, &Pa[i - 2], &Pa[i]);
 
 #ifndef DO_STAGE2_INV
@@ -4926,21 +4935,23 @@ void vec_ecm_stage2_pair(uint32_t pairmap_steps, uint32_t* pairmap_v, uint32_t* 
 
         if ((pairmap_u[mapid] == 0) && (pairmap_v[mapid] == 0))
         {
-            int shiftdist = 2;
-
-            // shift out uneeded A's.
-            // update amin by U * 2 * w.
-            // each point-add increments by w, so shift 2 * U times;
-            for (i = 0; i < 2 * L - (uint32_t)shiftdist * U; i++)
+            // Move retained giant steps down and recycle the displaced buffers
+            // for the new points. Forward swaps also work for overlapping ranges.
+            const uint32_t shift = 2 * U;
+            const int retained = (int)(2 * L - shift);
+            for (i = 0; i < retained; i++)
             {
-                vecCopy(Pa[(uint32_t)i + (unsigned int)shiftdist * (uint32_t)U].X, Pa[i].X);
-                vecCopy(Pa[(uint32_t)i + (unsigned int)shiftdist * (uint32_t)U].Z, Pa[i].Z);
-                vecCopy(work->Pa_inv[(uint32_t)i + (unsigned int)shiftdist * (uint32_t)U], work->Pa_inv[i]);
+                ecm_pt point = Pa[i];
+                vec_bignum_t *affine = work->Pa_inv[i];
+                Pa[i] = Pa[i + shift];
+                work->Pa_inv[i] = work->Pa_inv[i + shift];
+                Pa[i + shift] = point;
+                work->Pa_inv[i + shift] = affine;
             }
 
             // make new A's: need at least two previous points;
             // therefore we can't have U = 1
-            for (i = (int)(2 * L - (uint32_t)((uint32_t)shiftdist * U)); i < 2 * L; i++)
+            for (i = retained; i < 2 * L; i++)
             {
                 //giant step - use the addition formula for ECM
                 //Pa + Pd
@@ -4949,7 +4960,6 @@ void vec_ecm_stage2_pair(uint32_t pairmap_steps, uint32_t* pairmap_v, uint32_t* 
                 //x- = [a-d]x
                 //z- = [a-d]z
                 vecaddsubmod_ptr(Pa[i - 1].X, Pa[i - 1].Z, work->sum1, work->diff1, mdata);
-                vecaddsubmod_ptr(Pd->X, Pd->Z, work->sum2, work->diff2, mdata);
                 vec_add(mdata, work, &Pa[i - 2], &Pa[i]);
 
 #ifndef DO_STAGE2_INV
@@ -4966,7 +4976,7 @@ void vec_ecm_stage2_pair(uint32_t pairmap_steps, uint32_t* pairmap_v, uint32_t* 
 
 #ifdef DO_STAGE2_INV
             foundDuringInv = batch_invert_pt_to_bignum(Pa, work->Pa_inv,
-                work->Paprod, mdata, work, (int)(2 * L - (uint32_t)((uint32_t)shiftdist * U)), (int)(2 * L));
+                work->Paprod, mdata, work, retained, (int)(2 * L));
 #endif
         }
         else

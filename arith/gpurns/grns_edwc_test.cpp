@@ -19,6 +19,9 @@
 #define GDPF_N_15 1
 #define GDPF_N_18 1
 #define GDPF_N_20 1
+#define GDPF_N_25 1
+#define GDPF_N_30 1
+#define GDPF_N_40 1
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -213,7 +216,7 @@ int main(int argc, char **argv)
     {
         printf("\nall CIOS configurations vs option A (MEng):\n");
         const int ML = 32 * GMONT_WPB;
-        static const int ls[] = { 4, 8, 12, 16, 20, 24, 28, 32 };
+        static const int ls[] = { 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 64 };
         for (size_t li = 0; li < sizeof(ls) / sizeof(ls[0]); li++)
             for (int fs = 0; fs < 2; fs++)
             {
@@ -272,7 +275,7 @@ int main(int argc, char **argv)
     {
         printf("\nall FP64 configurations vs option A (MEng, 52-bit radix):\n");
         const int ML = 32 * GMONT_WPB;
-        static const int ns[] = { 3, 5, 8, 10, 13, 15, 18, 20 };
+        static const int ns[] = { 3, 5, 8, 10, 13, 15, 18, 20, 25, 30, 40 };
         for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ni++)
             for (int big = 0; big < 2; big++)
             {

@@ -58,6 +58,15 @@
 #define GRNS_HDI inline
 #endif
 
+#include "gpu_limb52.h"
+
+#ifndef GRNS_Y_FP52
+#define GRNS_Y_FP52 0
+#endif
+#ifndef GRNS_Y_COLUMNS
+#define GRNS_Y_COLUMNS 0
+#endif
+
 #define GRNS_MAXR 4             // products per round (gather buffer width)
 
 // The gather buffers live in the kernel's dynamic shared memory.  On the device
@@ -613,12 +622,59 @@ GRNS_FN void cw_fold(uint32_t (&dig)[LEN], uint32_t d, int wb, uint32_t mask)
 #endif
 }
 
+// Exact channel product, still in the original 32-bit Yao basis. Split
+// 52x52 into adjacent 52-bit columns. At most 2*M halves per column
+// (M <= 25 for S <= 40), so normalized carries and sums fit in 64 bits.
+// Unsigned wrap of the double bit-pattern offsets cancels modulo 2^64.
+template <int S>
+GRNS_FN void cw_product52(uint32_t *dig, const uint32_t *x, const uint32_t *y)
+{
+    enum { M = (32 * S + 51) / 52 };
+    static_assert(M <= 25, "check the column bound for larger Yao channels");
+    uint64_t a[M], b[M], col[2 * M + 1] = {};
+    gdpf_t ax[M], by[M];
+    gm_to52<M, S>(a, x);
+    gm_to52<M, S>(b, y);
+    GRNS_UNROLL
+    for (int i = 0; i < M; i++)
+    {
+        ax[i] = gdpf_of(a[i]);
+        by[i] = gdpf_of(b[i]);
+    }
+    GRNS_UNROLL
+    for (int i = 0; i < M; i++)
+    {
+        GRNS_UNROLL
+        for (int j = 0; j < M; j++)
+        {
+            uint64_t hi, lo;
+            gdpf_prod(ax[i], by[j], hi, lo);
+            col[i + j] += lo;
+            col[i + j + 1] += hi;
+        }
+    }
+    GRNS_UNROLL
+    for (int k = 0; k < 2 * M; k++)
+    {
+        const int nl = k < M ? k + 1 : 2 * M - 1 - k;
+        const int nh = k < M ? k : 2 * M - k;
+        col[k] -= nl * GDPF_OFFL + nh * GDPF_OFFH;
+        col[k + 1] += col[k] >> 52;
+        col[k] &= GMONT_M52;
+    }
+    gm_from52<2 * M, 2 * S>(dig, col);
+    dig[2 * S] = 0;
+}
+
 // out = fold(x y), S-word operands (product-scanning)
 template <int S>
 GRNS_FN void cw_chmul(uint32_t *out, const uint32_t *x, const uint32_t *y, uint32_t d, int wb,
     uint32_t mask)
 {
     uint32_t dig[2 * S + 1];
+#if GRNS_Y_FP52
+    cw_product52<S>(dig, x, y);
+#else
     CAcc a;
     ca_clear(a);
     GRNS_UNROLL
@@ -633,6 +689,7 @@ GRNS_FN void cw_chmul(uint32_t *out, const uint32_t *x, const uint32_t *y, uint3
         }
         dig[p] = ca_emit(a);
     }
+#endif
     cw_fold<2 * S + 1, S>(dig, d, wb, mask);
     GRNS_UNROLL
     for (int u = 0; u < S; u++)
@@ -678,6 +735,12 @@ GRNS_FN void cw_cmul_dig(uint32_t (&dg)[S + 2], const uint32_t *a, const uint32_
     GRNS_UNROLL
     for (int t = 0; t < S + 2; t++)
     {
+#if GRNS_Y_COLUMNS
+        // Let each F1 / G1+G2 column start independently. Merge the
+        // previous column's two carry words only after its dot product.
+        const uint64_t carry = ((uint64_t)r.a1 << 32) | r.a0;
+        ca_clear(r);
+#endif
         if (t < S)
         {
             GRNS_UNROLL
@@ -690,6 +753,13 @@ GRNS_FN void cw_cmul_dig(uint32_t (&dg)[S + 2], const uint32_t *a, const uint32_
                     ca_mac(r, a2[k], tab2[k * S + t]);
             }
         }
+#if GRNS_Y_COLUMNS
+        const uint64_t low = (uint64_t)r.a0 + (uint32_t)carry;
+        const uint64_t high = (uint64_t)r.a1 + (carry >> 32) + (low >> 32);
+        r.a0 = (uint32_t)low;
+        r.a1 = (uint32_t)high;
+        r.a2 += (uint32_t)(high >> 32);
+#endif
         dg[t] = ca_emit(r);
     }
 }

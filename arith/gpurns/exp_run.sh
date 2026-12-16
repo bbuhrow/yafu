@@ -10,9 +10,10 @@
 # Environment knobs:
 #   JOBS=4          parallel variant builds (each nvcc needs ~2-4 GB RAM)
 #   B1=50000        stage-1 bound of the timed runs (one wave of curves)
+#   OFFLINE=1       compile and link without opening a CUDA device
 #   ONLY="a b"      build/run only these variants (names from the table below)
 #   DEV=0           CUDA device
-#   REPS=3          timed runs per variant and size (min and max reported)
+#   REPS=3          timed runs per variant and size (min/median/max reported)
 # Variants that fail to build or fail the check are reported, not fatal.
 
 set -u
@@ -23,7 +24,8 @@ if [[ ${1:-} == --gpu ]]; then
     shift 2
 fi
 SM=${1:-80}
-GMP=${2:-}
+GMP=${2:-${GMP_PREFIX:-}}
+OFFLINE=${OFFLINE:-0}
 JOBS=${JOBS:-4}
 B1=${B1:-50000}
 ONLY=${ONLY:-}
@@ -45,30 +47,35 @@ cd "$(dirname "$0")" || exit 2
 #              variant must be built in the same run)
 # CIOS sizes: 32 L - 2 bits uses the lazy (fs = 0) engine, 32 L bits the
 # full-size (fs = 1) one, so 1022 vs 1024 compares the two at L = 32.
-# Run 3. Use an identical unrolled baseline through L=28 and K=8 at L=32.
-ALLC="126 254 382 510 638 766 894 1022 1024"
-LAZY="250 378 506 762 1018"
-STD="-DGMONT_LOOP_MINL=32 -DGMONT_LOOP_K=8"
-ONE="-DGMONT_TPI_20=1 -DGMONT_TPI_24=1 -DGMONT_TPI_28=1"
-ROLL="$ONE -DGMONT_LOOP_MINL=16 -DGMONT_INTERLEAVE=2 -DGMONT_DUAL_ROLL=1"
+# Run 4. Keep crossovers on exact-width inputs and lazy comparisons on
+# the same modulus. Separate wide builds keep peak compiler memory down.
+ONE="-DGMONT_TPI_20=1 -DGMONT_TPI_24=1 -DGMONT_TPI_28=1 -DGMONT_TPI_32=1 -DGMONT_TPI_40=1 -DGMONT_TPI_48=1"
+ROLL="$ONE -DGMONT_LOOP_MINL=8 -DGMONT_DUAL_ROLL=1"
+D4="$ROLL -DGMONT_INTERLEAVE=2 -DGMONT_LOOP_K=4"
+D8="$ROLL -DGMONT_INTERLEAVE=2 -DGMONT_LOOP_K=8"
+LAZY="506 634 762 890 1018"
 VARIANTS=(
-"base|cios|$ALLC $LAZY 256 512 768|$STD||"
-"rns|rns|256 512 768 1024|||"
-"dpf|dpf|$ALLC|||"
-"ilp1|cios|254 382 510 638 766|$STD -DGMONT_INTERLEAVE=1||"
-"ilp2|cios|254 382 510 638 766 894 1022 1024|$STD -DGMONT_INTERLEAVE=2||"
-"ilp3|cios|382 510 638 766|$STD -DGMONT_INTERLEAVE=3||"
-"t1ilp1|cios|638 766 894|$STD $ONE -DGMONT_INTERLEAVE=1||"
-"t1ilp2|cios|638 766 894|$STD $ONE -DGMONT_INTERLEAVE=2||"
-"dual2|cios|510 638 766|$ROLL -DGMONT_LOOP_K=2||"
-"dual4|cios|510 638 766|$ROLL -DGMONT_LOOP_K=4||"
-"dual8|cios|510 766|$ROLL -DGMONT_LOOP_K=8||"
-"k6|cios|766|-DGMONT_LOOP_K=6||"
-"k7|cios|894|-DGMONT_LOOP_K=7||"
-"k4|cios|1022 1024|-DGMONT_LOOP_K=4||"
-"unr|cios|1022 1024|-DGMONT_LOOP_MINL=99||"
-"lazy6|cios|$LAZY|$STD -DGMONT_LAZY6=1||"
-"wpb16|cios|126 254|$STD -DGMONT_WPB=16 -DGRNS_LB_MINB=1||"
+"dual4|cios|256 506 510 512 634 638 640 762 766 768|$D4||"
+"large4|cios|890 894 896 1018 1022 1024|$D4||"
+"wide4|cios|1280|$D4||"
+"wide1|cios|1280 1536|$ROLL -DGMONT_LOOP_K=4 -DGMONT_INTERLEAVE=1||"
+"dual8|cios|510 512 766 768 1022 1024|$D8||"
+"lazy6|cios|$LAZY|$D4 -DGMONT_LAZY6=1||"
+"solo|cios|510 638 766 768 894 1022 1024|$ROLL -DGMONT_LOOP_K=4 -DGMONT_INTERLEAVE=1||"
+"k6|cios|766 768|$ROLL -DGMONT_LOOP_K=6 -DGMONT_INTERLEAVE=2||"
+"k12|cios|766 768|$ROLL -DGMONT_LOOP_K=12 -DGMONT_INTERLEAVE=2||"
+"k10|cios|638 640|$ROLL -DGMONT_LOOP_K=10 -DGMONT_INTERLEAVE=2||"
+"k2|cios|894 1022|$ROLL -DGMONT_LOOP_K=2 -DGMONT_INTERLEAVE=2||"
+"wpb4|cios|766 1022|$D4 -DGMONT_WPB=4||"
+"wave2|cios|766 768||-waves 2|dual4"
+"big2|cios|1022 1024||-waves 2|large4"
+"tpi2|cios|1022 1024 1280 1536 2048|-DGMONT_LOOP_K=8 -DGMONT_INTERLEAVE=2||"
+"dpf|dpf|254 256 382 510 512 638 766 768 1024|-DGDPF_LOOP_MINN=5||"
+"fpwide|dpf|1280 1536 2048|-DGDPF_LOOP_MINN=5||"
+"rns|rns|1024 1280 1536 2048|||"
+"yfp|rns|1024 1280 1536 2048|-DGRNS_Y_FP52=1||"
+"ycol|rns|1024 1280 1536 2048|-DGRNS_Y_COLUMNS=1||"
+"yboth|rns|1024 1280 1536 2048|-DGRNS_Y_COLUMNS=1 -DGRNS_Y_FP52=1||"
 )
 
 trim() { local x="$*"; x="${x#"${x%%[![:space:]]*}"}"; echo "${x%"${x##*[![:space:]]}"}"; }
@@ -79,14 +86,19 @@ for n in "$JOBS" "$B1" "$REPS"; do [[ $n =~ ^[1-9][0-9]*$ ]] || die "JOBS, B1 an
 for o in $ONLY; do
     [[ " ${VARIANTS[*]%%|*} " == *" $o "* ]] || die "Unknown variant $o"
 done
+[[ -z "$GMP" || ( -f "$GMP/include/gmp.h" && -f "$GMP/lib/libgmp.a" ) ]] || die "GMP prefix must contain include/gmp.h and lib/libgmp.a"
+[[ $OFFLINE == 0 || $OFFLINE == 1 ]] || die "OFFLINE must be 0 or 1"
 for tool in "$NVCC" make timeout tar; do command -v "$tool" >/dev/null || die "Missing $tool"; done
 OUT=exp_out_$(date +%Y%m%d_%H%M%S)_gpu${DEV}_$$
 BIN=bin/$OUT
 mkdir "$OUT" && mkdir -p "$BIN" || die "Cannot create run directories"
 LOG="$OUT/run_log.txt"
 note() { echo "== $*" | tee -a "$LOG"; }
-note "run 3 start $(date) SM=$SM JOBS=$JOBS B1=$B1 DEV=$DEV REPS=$REPS ONLY=${ONLY:-all}"
-cp exp_run.sh "$OUT/" || die "Cannot save settings"
+note "run 4 OFFLINE=$OFFLINE start $(date) SM=$SM JOBS=$JOBS B1=$B1 DEV=$DEV REPS=$REPS ONLY=${ONLY:-all}"
+cp exp_run.sh EXP_README.md "$OUT/" || die "Cannot save settings"
+if (( OFFLINE )); then
+    "$NVCC" --version > "$OUT/env.txt"
+else
 # Map the CUDA ordinal to a PCI address before querying nvidia-smi. Respect
 # CUDA_VISIBLE_DEVICES, including remapped devices on scheduled nodes.
 cat > "$BIN/probe.cu" <<'EOF'
@@ -109,6 +121,7 @@ note "CUDA device $DEV, PCI $BUS"
     nvidia-smi -i "$BUS" --query-gpu=name,compute_cap,memory.total,clocks.max.sm,clocks.sm,power.limit --format=csv
     "$NVCC" --version
 } > "$OUT/env.txt" 2>&1
+fi
 
 if [ -n "$GMP" ]; then
     CPP=("-I$GMP/include"); LIBS=("$GMP/lib/libgmp.a" -lm); MK=("GMP_PREFIX=$GMP")
@@ -121,14 +134,14 @@ want() { [ -z "$ONLY" ] && return 0; for o in $ONLY; do [ "$o" = "$1" ] && retur
 
 # ---- builds (parallel) ----------------------------------------------------
 build_one() {
-    local name="$1" kind="$2" sizes="$3" flags="$4" sel b
+    local name="$1" kind="$2" sizes="$3" flags="$4" sel b n
     if [ "$kind" = rns ]; then
         sel="-DGMONT_NONE=1 -DGRNS_BANDSEL"
         for b in $sizes; do sel="$sel -DGRNS_BAND_$b=1"; done
     elif [ "$kind" = dpf ]; then
         sel="-DGRNS_NO_RNS=1 -DGMONT_LSEL"
         for b in $sizes; do
-            for n in 3 5 8 10 13 15 18 20; do
+            for n in 3 5 8 10 13 15 18 20 25 30 40; do
                 if [ $((52 * n - 2)) -ge "$b" ]; then
                     case " $sel " in *" -DGDPF_N_$n=1 "*) ;; *) sel="$sel -DGDPF_N_$n=1";; esac
                     break
@@ -137,21 +150,42 @@ build_one() {
         done
     else
         sel="-DGRNS_NO_RNS=1 -DGMONT_LSEL"
-        for b in $sizes; do sel="$sel -DGMONT_L_$(( ((b + 31) / 32 + 3) / 4 * 4 ))=1"; done
+        for b in $sizes; do
+            local def="-DGMONT_L_$(( (b + 127) / 128 * 4 ))=1"
+            [[ " $sel " == *" $def "* ]] || sel="$sel $def"
+        done
     fi
     local t0=$(date +%s)
     "$NVCC" -O3 -arch=sm_$SM -lineinfo -Xptxas -v -DGRNS_Y_MAXS=40 "${CPP[@]}" $sel $flags \
         -o "$BIN/grns_gpu_$name" grns_gpu.cu grns_setup_gpu.o grns_edw_gpu.o "${LIBS[@]}" \
         > "$OUT/build_$name.txt" 2>&1
     local rc=$?
-    if (( rc == 0 )); then touch "$BIN/$name.ok"; fi
+    if (( rc == 0 )) && [[ -x "$BIN/grns_gpu_$name" ]]; then touch "$BIN/$name.ok"; fi
     echo "build $name: exit $rc, $(( $(date +%s) - t0 )) s  [$sel $flags]" >> "$LOG"
 }
 note "building variants ($JOBS at a time)"
 running=0
-for v in "${VARIANTS[@]}"; do
+# Start the large builds early. Keep the timing order independent of scheduling.
+BUILD_ORDER=()
+for group in heavy regular; do
+    for v in "${VARIANTS[@]}"; do
+        case "${v%%|*}" in
+            tpi2|fpwide|rns|yfp|ycol|yboth) size=heavy;;
+            *) size=regular;;
+        esac
+        [[ $size == "$group" ]] && BUILD_ORDER+=("$v")
+    done
+done
+for v in "${BUILD_ORDER[@]}"; do
     IFS='|' read -r name kind sizes flags rflags binof <<< "$v"
-    name=$(trim "$name"); want "$name" || continue
+    name=$(trim "$name")
+    if ! want "$name"; then
+        case "$name" in
+            dual4) want wave2 || continue;;
+            large4) want big2 || continue;;
+            *) continue;;
+        esac
+    fi
     [ -n "$(trim "$binof")" ] && continue
     build_one "$name" "$(trim "$kind")" "$sizes" "$(trim "$flags")" &
     running=$((running + 1))
@@ -163,6 +197,28 @@ note "builds done $(date)"
 awk '/Function properties for .*k_edwc_chain/ { kernel=$NF; next }
      kernel && /bytes spill stores/ { print FILENAME, kernel, $0; kernel="" }' "$OUT"/build_*.txt > "$OUT/spills.txt"
 failed=0
+finish_run() {
+    note "done $(date)"
+    cat "$SUM" | tee -a "$LOG"
+    tar czf "$OUT.tar.gz" "$OUT" || die "Archive failed; results remain in $OUT"
+    echo "send back: $(pwd)/$OUT.tar.gz"
+    if (( failed )); then echo "Some tests failed. Please return the archive for diagnosis."; exit 1; fi
+    exit 0
+}
+SUM="$OUT/summary.txt"
+if (( OFFLINE )); then
+    : > "$SUM"
+    for f in "$OUT"/build_*.txt; do
+        build=${f##*/build_}; build=${build%.txt}
+        if [[ -f "$BIN/$build.ok" ]]; then
+            echo "$build BUILT" >> "$SUM"
+        else
+            echo "$build FAILED" >> "$SUM"
+            failed=1
+        fi
+    done
+    finish_run
+fi
 
 # ---- runs (sequential: one GPU) --------------------------------------------
 # Timings are only comparable on an otherwise idle GPU.  Recorded per run: the
@@ -181,14 +237,16 @@ if [ "${nb:-0}" -gt 0 ] || [[ $ub != unknown && $ub -gt 5 ]]; then
     note "         timings will be inflated and noisy.  Best run when nothing else uses the GPU."
 fi
 chain_us() { sed -n 's/.*, \([0-9.]*\) us\/curve chain.*/\1/p' "$1"; }
-SUM="$OUT/summary.txt"
-printf "%-7s %5s  %-6s %-34s %5s %6s %4s %10s %10s  %s\n" variant bits check config regs stack blk "min us/c" "max us/c" "other procs/util% at start" > "$SUM"
+CSV="$OUT/chain_results.csv"
+echo "variant,bits,check,min_us,median_us,max_us,chain_regs,chain_stack_bytes,table_regs,table_stack_bytes,blocks_per_sm,curves,wave_size,window,mixed" > "$CSV"
+printf "%-7s %5s  %-6s %-34s %5s %6s %4s %10s %10s %10s  %s\n" variant bits check config regs stack blk "min us/c" "med us/c" "max us/c" "other procs/util% at start" > "$SUM"
 for v in "${VARIANTS[@]}"; do
     IFS='|' read -r name kind sizes flags rflags binof <<< "$v"
     name=$(trim "$name"); kind=$(trim "$kind"); binof=$(trim "$binof"); want "$name" || continue
     exe="$BIN/grns_gpu_${binof:-$name}"
     if [[ ! -x "$exe" || ! -f "$BIN/${binof:-$name}.ok" ]]; then
         failed=1
+        for b in $sizes; do echo "$name,$b,BUILD_FAILED,,,,,,,,,,,," >> "$CSV"; done
         printf "%-7s %5s  %s\n" "$name" "-" "NO BINARY (see build_${binof:-$name}.txt)" >> "$SUM"
         continue
     fi
@@ -218,18 +276,26 @@ for v in "${VARIANTS[@]}"; do
         cfg=$(grep "^prof " "$f" | grep -v "^prof check" | head -1 | sed -n 's/^prof \(.*\) T=.*/\1/p' | tr -s ' ' | cut -c1-34)
         kl=$(grep "threads/block): chain" "$f" | tail -1)
         regs=$(echo "$kl" | sed -n 's/.*chain \([0-9]*\) regs.*/\1/p')
-        stk=$(echo "$kl" | sed -n 's/.*regs, \([0-9]*\) B stack.*/\1/p')
+        stk=$(echo "$kl" | sed -n 's/.*chain [0-9]* regs, \([0-9]*\) B stack.*/\1/p')
         blk=$(echo "$kl" | sed -n 's/.* \([0-9]*\) blocks\/SM.*/\1/p')
-        mn=$(chain_us "$f" | sort -g | head -1); mx=$(chain_us "$f" | sort -g | tail -1)
-        if [[ $chk != PASSED ]]; then mn=-; mx=-; fi
-        printf "%-7s %5s  %-6s %-34s %5s %6s %4s %10s %10s  %s\n" "$name" "$b" "${chk:-?}" "${cfg:-?}" "${regs:-?}" "${stk:-?}" \
-            "${blk:-?}" "${mn:-?}" "${mx:-?}" "$nb/$ub" >> "$SUM"
+        treg=$(echo "$kl" | sed -n 's/.*table \([0-9]*\) regs.*/\1/p')
+        tstk=$(echo "$kl" | sed -n 's/.*table [0-9]* regs, \([0-9]*\) B stack.*/\1/p')
+        shape=$(sed -n 's/^prof .* T=[0-9]*: \([0-9]*\) curves (wave \([0-9]*\) .*w<=\([0-9]*\), mixed=\([01]\).*/\1,\2,\3,\4/p' "$f" | sort -u)
+        mn=; med=; mx=
+        if [[ $chk == PASSED && $shape =~ ^[0-9]+,[0-9]+,[0-9]+,[01]$ && -n $stk && -n $regs && -n $blk ]]; then
+            read -r mn med mx < <(chain_us "$f" | sort -g | awk '{v[NR]=$1} END {printf "%.2f %.3f %.2f\n", v[1], (v[int((NR+1)/2)]+v[int((NR+2)/2)])/2, v[NR]}')
+        else
+            failed=1; chk=FAILED; shape=,,,
+        fi
+        echo "$name,$b,$chk,$mn,$med,$mx,$regs,$stk,$treg,$tstk,$blk,$shape" >> "$CSV"
+        printf "%-7s %5s  %-6s %-34s %5s %6s %4s %10s %10s %10s  %s\n" "$name" "$b" "${chk:-?}" "${cfg:-?}" "${regs:-?}" "${stk:-?}" \
+            "${blk:-?}" "${mn:-?}" "${med:-?}" "${mx:-?}" "$nb/$ub" >> "$SUM"
     done
 done
 
 # pipe microbenchmark (FP64 52-bit vs IMAD.WIDE 32-bit products, alone and
 # mixed) and the older MAC / barrier micro numbers, from any built binary
-for v in base dpf "${VARIANTS[@]%%|*}"; do
+for v in dual4 dpf "${VARIANTS[@]%%|*}"; do
     v=$(trim "$v")
     if [[ -x "$BIN/grns_gpu_$v" && -f "$BIN/$v.ok" ]]; then
         note "micro ($BIN/grns_gpu_$v)"
@@ -238,9 +304,4 @@ for v in base dpf "${VARIANTS[@]%%|*}"; do
     fi
 done
 
-note "done $(date)"
-cat "$SUM" | tee -a "$LOG"
-tar czf "$OUT.tar.gz" "$OUT" || die "Archive failed; results remain in $OUT"
-echo
-echo "send back: $(pwd)/$OUT.tar.gz"
-if (( failed )); then echo "Some tests failed. Please return the archive for diagnosis."; exit 1; fi
+finish_run

@@ -33,7 +33,11 @@
 #define GMONT_HD
 #endif
 
+#if defined(GDPF_N_40) && GDPF_N_40
+#define GMONT_MAXL 65               // 40 * 52 bits in the FP64-only wide build
+#else
 #define GMONT_MAXL 64
+#endif
 #define GMONT_MAXN52 40             // 52-bit limbs (2080 bits)
 #define GMONT_M52 0xfffffffffffffull
 
@@ -57,7 +61,7 @@ struct gmont_par
 // A modulus of b bits uses the smallest L with b <= 32 L: FS = 0 if
 // b <= 32 L - 2, else FS = 1.  Per-L TPI defaults can be overridden for
 // experiments (-DGMONT_TPI_<L>=k); -DGMONT_LSEL -DGMONT_L_<L>=1 builds only
-// the listed sizes.  Steps of 128 bits up to 1024 for now (plan section 5).
+// the listed sizes.  Defaults through 1024 bits, opt-in L=40,48,64 for larger inputs.
 // Defaults from the first A100 run: TPI 1 up to L = 16, 2 above.
 // ---------------------------------------------------------------------------
 #ifndef GMONT_TPI_4
@@ -85,6 +89,24 @@ struct gmont_par
 #define GMONT_TPI_32 2
 #endif
 
+#ifndef GMONT_TPI_40
+#define GMONT_TPI_40 2
+#endif
+#ifndef GMONT_L_40
+#define GMONT_L_40 0
+#endif
+#ifndef GMONT_TPI_48
+#define GMONT_TPI_48 2
+#endif
+#ifndef GMONT_L_48
+#define GMONT_L_48 0
+#endif
+#ifndef GMONT_TPI_64
+#define GMONT_TPI_64 2
+#endif
+#ifndef GMONT_L_64
+#define GMONT_L_64 0
+#endif
 #if defined(GMONT_LSEL)
 #define GMONT_LON(l) GMONT_L_##l
 #ifndef GMONT_L_4
@@ -124,6 +146,12 @@ struct gmont_par
 #define GMONT_SEL(X, l, t) X(l, t, 0) X(l, t, 1)
 #endif
 
+// Larger sizes are opt-in to keep default CUDA build times bounded.
+#ifdef GMONT_LSEL
+#define GMONT_WIDE(X) GMONT_SEL(X, 40, GMONT_TPI_40) GMONT_SEL(X, 48, GMONT_TPI_48) GMONT_SEL(X, 64, GMONT_TPI_64)
+#else
+#define GMONT_WIDE(X)
+#endif
 #define GMONT_CONFIGS(X)               \
     GMONT_SEL(X,  4, GMONT_TPI_4)      \
     GMONT_SEL(X,  8, GMONT_TPI_8)      \
@@ -132,7 +160,7 @@ struct gmont_par
     GMONT_SEL(X, 20, GMONT_TPI_20)     \
     GMONT_SEL(X, 24, GMONT_TPI_24)     \
     GMONT_SEL(X, 28, GMONT_TPI_28)     \
-    GMONT_SEL(X, 32, GMONT_TPI_32)
+    GMONT_SEL(X, 32, GMONT_TPI_32) GMONT_WIDE(X)
 
 // -DGMONT_NONE=1: no CIOS configurations (RNS-only build, for comparisons)
 #if defined(GMONT_NONE) && GMONT_NONE
@@ -142,8 +170,8 @@ struct gmont_par
 
 // ---------------------------------------------------------------------------
 // The FP64 (52-bit limb) configurations, X(n): n limbs, TPI 1, lazy.  None by
-// default; -DGDPF_N_<n>=1 builds the listed ones (n = 3 5 8 10 13 15 18 20,
-// one per 128-bit step: 52 n - 2 >= 32 L).  Selected at run time by -dpf.
+// default; -DGDPF_N_<n>=1 builds the listed ones (n = 3 5 8 10 13 15 18 20
+// and 25 30 40 for the wide experiments).  Selected at run time by -dpf.
 // ---------------------------------------------------------------------------
 #define GDPF_ON(n) GDPF_ON_(GDPF_N_##n)
 #define GDPF_ON_(v) GDPF_ON__(v)
@@ -157,10 +185,14 @@ struct gmont_par
 #define GDPF_IF_GDPF_N_15(X, n)
 #define GDPF_IF_GDPF_N_18(X, n)
 #define GDPF_IF_GDPF_N_20(X, n)
+#define GDPF_IF_GDPF_N_25(X, n)
+#define GDPF_IF_GDPF_N_30(X, n)
+#define GDPF_IF_GDPF_N_40(X, n)
 #define GDPF_SEL(X, n) GDPF_ON(n)(X, n)
 #define GDPF_CONFIGS(X) \
     GDPF_SEL(X, 3) GDPF_SEL(X, 5) GDPF_SEL(X, 8) GDPF_SEL(X, 10) \
-    GDPF_SEL(X, 13) GDPF_SEL(X, 15) GDPF_SEL(X, 18) GDPF_SEL(X, 20)
+    GDPF_SEL(X, 13) GDPF_SEL(X, 15) GDPF_SEL(X, 18) GDPF_SEL(X, 20) \
+    GDPF_SEL(X, 25) GDPF_SEL(X, 30) GDPF_SEL(X, 40)
 
 // the FP64 configuration for a b-bit modulus (smallest n with b <= 52 n - 2)
 static inline int gdpf_choose(int b, int *n)
@@ -444,6 +476,7 @@ static inline gmont_ctx *gmont_ctx_new_dpf(mpz_srcptr N, int n)
     if (mpz_sizeinbase(N, 2) > (size_t)(52 * n - 2))
         return NULL;
     const int L = (52 * n + 31) / 32;
+    if (L > GMONT_MAXL) return NULL;
     gmont_ctx *c = new gmont_ctx;
     memset(&c->P, 0, sizeof c->P);
     c->P.L = L;

@@ -1,59 +1,92 @@
-# GPU Edwards ECM stage 1, run 3
+# GPU Edwards ECM, run 4
 
-On Linux or WSL2 with CUDA nvcc, a compatible driver, Bash 4.3+, Make, a C/C++ toolchain,
-GNU coreutils, tar and GMP development files, extract and run on e.g. CUDA device 2:
+Extract into a fresh directory on the RHEL machine. For example, on the A100
+with CUDA ordinal 0 and the GMP prefix used in run 3, run
 
     tar xzf grns_exp_pkg.tar.gz
     cd gpurns
-    bash exp_run.sh --gpu 2
+    ./exp_run.sh --gpu 0 80 ../../../gmp-install/6.2.0-gcc/
 
-Defaults are CUDA device 0, SM 80 (A100), system GMP, B1=50000, three repeats
-and four concurrent builds. For a custom static GMP prefix use
-`bash exp_run.sh --gpu 2 80 /opt/gmp`. The original `DEV=2 bash exp_run.sh 80`
-also works. Use the CUDA ordinal visible to the process. If CUDA_VISIBLE_DEVICES
-exposes only one card, select 0. The probe maps that ordinal to a PCI bus ID
-for nvidia-smi. No GPU settings are changed. Prefer an idle card.
+The prefix is relative to the extracted gpurns directory. Omit it for system
+GMP, or set GMP_PREFIX. For a prefix, include/gmp.h and lib/libgmp.a are
+required. The Linux runner needs Bash 4.3+, nvcc, a compatible C/C++ toolchain,
+Make, tar, GNU coreutils and awk. The GPU run needs an NVIDIA driver.
+Use an idle GPU if available. Ordinals follow CUDA_VISIBLE_DEVICES.
+The PCI bus ID connects the selected CUDA device to nvidia-smi monitoring.
 
-The script checks the selected GPU, builds variants in parallel and runs them
-sequentially. Set JOBS=2 if compiler memory is limited. NVCC, B1 and REPS
-are environment overrides. To run a subset use e.g.
-`ONLY="base ilp2 dpf" JOBS=2 bash exp_run.sh --gpu 1`.
-Run concurrent experiments in separate extractions to avoid sharing host objects.
+The default runs 84 cases across 21 variants. It builds the selected binaries four at a time and benchmarks them
+sequentially. The first invocation per case checks 1024 curves at B1=2000
+against the host reference, affine oracle and planted factor. Each timed
+invocation uses the same seed and B1=50000. This is GPU chain time only.
+The check exercises the projective path by default. The timed workload uses
+mixed additions. Keep GRNS_EDW_CHUNKED and GRNS_EDW_MIXED unset for comparability.
 
-Return the printed **exp_out_*.tar.gz**. The corresponding directory contains
-summary.txt (min/max chain microseconds per curve), run_log.txt (build flags),
-env.txt, spills.txt (static ptxas reports for chain kernels), full build logs,
-per-case output, micro.txt and the runner. Per-case output includes the effective
-rows per trip for Montgomery kernels. Stack and spill sizes are compiler data,
-not measurements of memory traffic. Binaries stay under bin/ outside the archive.
+Send back the printed **exp_out_*.tar.gz**. The matching directory includes
+summary.txt, chain_results.csv, raw case logs, build flags and ptxas logs,
+spills.txt, device and toolkit information, and micro.txt. The CSV separates
+chain and table resources and records the wave size, window cap and mixed flag.
+Build failures, incorrect dispatches, failed checks and missing repetitions
+do not produce valid timings. Exit 1 after packaging means a partial failure.
+Return that archive too. Exit 2 indicates a setup or packaging failure.
 
-Each case starts with a 1024-curve B1=2000 check against the host, affine oracle
-and planted factor. The timed runs use a fixed seed and one resident wave with
-the default mixed affine table at B1=50000. Chain timings exclude host setup.
-The runner checks device, engine, size, exit status and timing count. A bad
-case is marked FAILED without valid timings. Other cases continue. Exit 1 after
-archiving means partial failure, please still return the archive. Exit 2 means
-a setup or packaging failure.
+## Options
 
-## Matrix
+* DEV=0, JOBS=4, REPS=3, B1=50000 and NVCC=nvcc are the defaults. --gpu
+  overrides DEV. Reduce JOBS on memory-limited systems.
+* Use `ONLY="large4 solo tpi2 dpf rns yfp" ./exp_run.sh --gpu 1 80 /opt/gmp`
+  for a subset. ONLY names are space-separated. Dependent binaries build automatically.
+* `OFFLINE=1 ONLY="k6 yfp" ./exp_run.sh 80 /opt/gmp` builds and links without
+  a device. The archive reports build status and compiler resources only.
+  The GPU run always rebuilds in a fresh bin subdirectory. Use separate
+  extractions for concurrent runs because Make shares the host objects.
 
-| Variant | Experiment |
+## Experiments
+
+| Names | Comparison |
 |---|---|
-| base | 8 warps/block, TPI 1 through L=16 then 2, unrolled through L=28, K=8 at L=32. Includes exact 256/512/768/1024 and matched lazy6 controls. |
-| rns | Yao RNS at those four exact sizes |
-| dpf | FP64 52-bit products with corrected -dpf dispatch |
-| ilp1, ilp2, ilp3 | Limit independent products per inline group. Base allows four. |
-| t1ilp1, t1ilp2 | TPI 1 at 638/766/894 bits with one or two products per group |
-| dual2, dual4, dual8 | TPI 1, two products per group, even/odd dual accumulators rolled by 2/4/8 rows. Compare to ilp2 at 510 and t1ilp2 above. |
-| k6, k7 | TPI 2, six rows at 766 bits and seven at 894 |
-| k4, unr | L=32 controls for base K=8 at 1022 and 1024 bits |
-| lazy6 | Skip reduction after Edwards sums at 250/378/506/762/1018 bits. Compare with base at identical sizes. |
-| wpb16 | 16 warps/block with launch bounds at 126/254 bits |
+| dual4, large4, wide4 | TPI 1, two independent products, even/odd carry chains, four rows per trip. The first two split the build through 1024 bits. wide4 probes 1280. |
+| solo, wide1 | One product at a time with the same four-row loop. Compare with dual4, large4 and wide4. |
+| dual8, k6, k10, k12, k2 | Test loop lengths that exactly divide the number of words per thread. |
+| lazy6 | Omit intermediate sum correction with six spare bits. Compare to dual4 or large4 at identical bit lengths. |
+| wpb4 | Four-warps-per-block control for dual4 and large4. |
+| wave2, big2 | Two resident waves with the identical dual4 or large4 binary. Compare window and mixed mode in the CSV. |
+| tpi2 | Two threads per curve, single-accumulator CIOS and two products interleaved. The requested eight rows fall back to two at 1280 bits. |
+| dpf, fpwide | FP64 Montgomery. Roll from five limbs, using the largest divisor at most four. fpwide uses 25, 30 and 40 limbs for 1280, 1536 and 2048 bits. |
+| rns, yfp, ycol, yboth | Matched Yao baseline, FP64 channel products, independent integer dot products, and both changes together. |
 
-GMONT_LAZY6 is an Edwards experiment only. For N < R/64, point coordinates
-and products are below 2N. Cached sums stay below 4N. In doubling C and H
-are below 4N, G below 2N and F below 6N. In addition D is below 4N and
-D+C below 6N. Every subtrahend is below 2N, so the existing borrow correction
-suffices. Products below 36N^2 reduce below 2N. The check compares retained
-values modulo N for this variant because redundant representatives may differ.
-Other variants retain exact word comparisons.
+## Arithmetic and interpretation
+
+The Yao cases use the same basis, 32-bit storage, base extensions and folds.
+GRNS_Y_FP52 packs each ordinary channel multiply into M = ceil(32 S / 52)
+limbs. Each 52x52 product yields exact adjacent high/low halves using two
+round-toward-zero FMAs and a subtraction. Each 64-bit column receives at most
+2M halves. Even with M=25 the offset-corrected sum and carry fit in 58 bits.
+Fixed offsets cancel modulo 2^64. One carry pass precedes conversion back to
+32-bit words. GRNS_Y_COLUMNS computes each F1 or G1+G2 dot product independently
+in 96 bits and merges the previous carry at the end. Table products and base
+extension remain integer operations in all four variants.
+
+GMONT_LAZY6 is specific to these Edwards formulas. For N < R/64, products
+and point coordinates stay below 2N, cached sums below 4N and intermediate
+sums below 6N. Each subtrahend is below 2N. Products below 36N^2 reduce below
+2N. Compare retained values modulo N in this case and word-for-word elsewhere.
+
+The accompanying offline_run4.csv is a preselection study on sm_80. Its
+compiler spill sizes and static SASS counts are per generated function.
+They do not measure dynamic traffic, achieved occupancy or throughput.
+The WSL sweep used CUDA 13.1.115 and targeted the chain kernels via nvcc
+PTX, ptxas and cuobjdump. The wide FP64 binary and the 1280-bit wide4
+control also received full compile/link checks. The static counts include
+alignment padding. CIOS labels dL_K_I_T_W encode words, requested loop
+width, interleave limit, threads per curve and warps per block. The numeric
+rows_per_trip field is the effective width. solo40 is wide1 at 1280 bits.
+Yao yref is the runner's rns baseline.
+
+Three-product interleaving and 16 warps per block were dropped after
+the compiler reported 3780 and 12064 bytes of spill loads at 766 bits,
+respectively. Single-product groups used 32 bytes at that size. The
+1536-bit, two-product TPI 1 kernel also showed heavy spilling, so the
+package retains a single-product TPI 1 probe there. Some rows cover both final-subtraction
+modes from a single compile. Use the returned build logs for the binaries
+actually timed. The earlier run 3 summary mixed the table stack with chain
+registers. Use chain_results.csv for the separate values in run 4.

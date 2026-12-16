@@ -25,7 +25,7 @@ endif
 GPU_DEFS = -DGRNS_Y_MAXS=40
 
 HDRS = grns.h grns_core.h grns_eng.h grns_edw.h grns_edw_ops.h grns_edw_ops_c.h grns_edw_drv.h \
-	gmont.h gmont_ops_c.h
+	gmont.h gmont_ops_c.h gpu_limb52.h
 
 all: grns_test grns_edw_test grns_edwc_test gmont_test
 
