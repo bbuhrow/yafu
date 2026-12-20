@@ -2873,19 +2873,20 @@ int feval(int funcnum, int nargs, meta_t *metadata)
         print_factors(fobj);
         break;
     case 63:
-        // lucas lehmer test
+        // primality of 2^p - 1: Fermat PRP on the DWT engine, Lucas-Lehmer
+        // below the crossover
         if (check_args(funcnum, nargs)) break;
 
-        if (llt((uint32_t)mpz_get_ui(operands[0]), fobj->VFLAG))
+        if (mersenne_prp((uint32_t)mpz_get_ui(operands[0]), fobj->VFLAG))
         {
             if (fobj->VFLAG > 1)
-                gmp_printf("%Zd is prime!\n", operands[0]);
+                gmp_printf("2^%Zd-1 is prime or probable prime\n", operands[0]);
             mpz_set_ui(operands[0], 1);
         }
         else
         {
             if (fobj->VFLAG > 1)
-                gmp_printf("%Zd is composite.\n", operands[0]);
+                gmp_printf("2^%Zd-1 is composite.\n", operands[0]);
             mpz_set_ui(operands[0], 0);
         }
         break;

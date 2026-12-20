@@ -47,7 +47,9 @@ code to the public domain.
 
 /********************* a few gmp-based utilities **********************/
 double zlog(mpz_t x);
-int llt(uint32_t exp, int vflag);
+// Primality of 2^exp - 1: DWT Fermat PRP where available, Lucas-Lehmer
+// below the crossover. 1 = prime / probable prime, 0 = composite.
+int mersenne_prp(uint32_t exp, int vflag);
 int gmp_base10(mpz_t x);
 int is_mpz_prp(mpz_t n, int num_witnesses);
 uint64_t mpz_get_64(mpz_t src);

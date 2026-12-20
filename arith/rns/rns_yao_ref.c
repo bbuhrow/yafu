@@ -146,6 +146,13 @@ static int fit_constants(uint64_t out[MAXN][MAXN], int *z, mpz_t full[MAXN][MAXN
 
 rnsy_fixed_t *rnsy_fixed_init_n(int maxbits, int n)
 {
+    if (n < 2 || n > MAXN || capacity_s(maxbits, n) > RNSY_MAXS)
+        return NULL;
+    return rnsy_fixed_init_dwt(maxbits, n);
+}
+
+rnsy_fixed_t *rnsy_fixed_init_dwt(int maxbits, int n)
+{
     rnsy_fixed_t *fx;
     uint64_t dpool[2 * MAXN];
     mpz_t pool[2 * MAXN], full[MAXN][MAXN], t, u, bound;
@@ -155,10 +162,9 @@ rnsy_fixed_t *rnsy_fixed_init_n(int maxbits, int n)
     if (n < 2 || n > MAXN)
         return NULL;
     s = capacity_s(maxbits, n);
-    if (s > RNSY_MAXS)
-        return NULL;
 
     fx = (rnsy_fixed_t *)calloc(1, sizeof(rnsy_fixed_t));
+    if (!fx) return NULL;
     for (i = 0; i < MAXN; i++)
     {
         mpz_init(fx->b[i]); mpz_init(fx->c[i]);
@@ -412,13 +418,17 @@ static void digits_mpz(uint64_t *v, int ndig, int stride, mpz_t X)
 static void build_vconst(rnsy_ctx_t *ctx)
 {
     rnsy_fixed_t *fx = ctx->fx;
-    int s = fx->s, nvec = 7 * s + 23 + 2 * s + 3 * s * s, i, j, k;
+    // above RNSY_MAXS_UNROLL the kernel is the loop form in rns_yao_big1.h,
+    // which does without the quadratic rotated-constant tables
+    int big = fx->s > RNSY_MAXS_UNROLL;
+    int s = fx->s, nvec = 7 * s + 23 + 2 * s + (big ? 0 : 3 * s * s), i, j, k;
     uint64_t *p;
     mpz_t t;
 
-    if (fx->n != NCH || fx->shifted || !fx->cneg || fx->s > RNSY_MAXS_UNROLL)
+    if (fx->n != NCH || fx->shifted || !fx->cneg || fx->s > RNSY_MAXS)
     {
         ctx->vblock = NULL;
+        ctx->vbig = NULL;
         return;
     }
 
@@ -438,9 +448,14 @@ static void build_vconst(rnsy_ctx_t *ctx)
     ctx->vbt = p; p += NCH * NCH;
     ctx->vct = p; p += NCH * NCH;
     ctx->vscratch = p; p += 2 * s * NCH;
-    ctx->vF1 = p; p += s * s * NCH;
-    ctx->vG1 = p; p += s * s * NCH;
-    ctx->vG2 = p; p += s * s * NCH;
+    ctx->vF1 = ctx->vG1 = ctx->vG2 = NULL;
+    if (!big)
+    {
+        ctx->vF1 = p; p += s * s * NCH;
+        ctx->vG1 = p; p += s * s * NCH;
+        ctx->vG2 = p; p += s * s * NCH;
+    }
+    ctx->vbig = big ? rns_aligned_alloc(RNSY_BIG1_VECS(s) * NCH) : NULL;
 
     for (i = 0; i < NCH; i++)
     {
@@ -460,12 +475,13 @@ static void build_vconst(rnsy_ctx_t *ctx)
         mpz_addmul_ui(t, fx->c[i], 2);
         digits_mpz(ctx->vEc + i, s + 1, NCH, t);
 
-        for (k = 0; k < s; k++)
-        {
-            digits_mpz(ctx->vF1 + k * s * NCH + i, s, NCH, ctx->F1[i][k]);
-            digits_mpz(ctx->vG1 + k * s * NCH + i, s, NCH, ctx->G1[i][k]);
-            digits_mpz(ctx->vG2 + k * s * NCH + i, s, NCH, ctx->G2[i][k]);
-        }
+        if (!big)
+            for (k = 0; k < s; k++)
+            {
+                digits_mpz(ctx->vF1 + k * s * NCH + i, s, NCH, ctx->F1[i][k]);
+                digits_mpz(ctx->vG1 + k * s * NCH + i, s, NCH, ctx->G1[i][k]);
+                digits_mpz(ctx->vG2 + k * s * NCH + i, s, NCH, ctx->G2[i][k]);
+            }
 
         ctx->vBrN[i] = ctx->BrN[i];
         ctx->vCr[i] = fx->Cr[i];
@@ -570,6 +586,7 @@ rnsy_ctx_t *rnsy_ctx_init(rnsy_fixed_t *fx, mpz_t N)
     mpz_t t, u;
     int i, j;
 
+    if (fx->s > RNSY_MAXS) return NULL;
     if (mpz_even_p(N) || (int)mpz_sizeinbase(N, 2) > fx->maxbits)
     {
         fprintf(stderr, "rnsy: N must be odd and < 2^%d\n", fx->maxbits);
@@ -663,6 +680,8 @@ void rnsy_ctx_free(rnsy_ctx_t *ctx)
     rns_vfree(ctx->one);
     if (ctx->vblock)
         rns_vfree(ctx->vblock);
+    if (ctx->vbig)
+        rns_vfree(ctx->vbig);
     rns_vfree(ctx->bblock);
     if (ctx->bbig)
         rns_vfree(ctx->bbig);

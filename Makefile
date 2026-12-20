@@ -441,6 +441,8 @@ CFLAGS += \
     -I. \
     -Iinclude \
     -Iarith/limb \
+    -Iarith/yaodwt \
+    -Iarith/rns \
     -Ims_include \
     -Itop/aprcl \
     -Itop/cmdParser \
@@ -976,6 +978,7 @@ ECM_SRCS = \
     arith/rns/rns_yao_avx512.c \
     arith/rns/rns_yaob_avx512.c \
     arith/rns/rns_yaob_avx2.c \
+    arith/yaodwt/yd_mers.c \
     arith/vecpoly/vp_setup.c \
     arith/vecpoly/vp_kern.c \
     arith/vecpoly/vp_poly.c \
@@ -991,6 +994,11 @@ ECM_SRCS = \
 # floating-point code and change its results.
 FP_KERNEL_OBJS = arith/vecmont/vecarith52_tmpl$(OBJ_EXT) arith/rns/rns_yaob_avx2$(OBJ_EXT) \
     arith/vecpoly/vp_kern$(OBJ_EXT)
+
+# The DWT engine (arith/yaodwt) predates this build's -Wconversion and
+# carries int/size_t mixing throughout. Keep its warnings out of yafu's build
+# rather than churn the engine.
+arith/yaodwt/yd_mers$(OBJ_EXT): CFLAGS += -Wno-conversion -Wno-sign-conversion -Wno-unused-function
 $(FP_KERNEL_OBJS): CFLAGS += -frounding-math
 ifeq ($(USE_AVX2),1)
 $(FP_KERNEL_OBJS): CFLAGS += -mfma

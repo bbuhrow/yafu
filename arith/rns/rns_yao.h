@@ -41,6 +41,8 @@
                             // loop forms (and karatsuba) above
 // vectors of large-s batch scratch (ctx->bbig) for s words per channel
 #define RNSYB_BIG_VECS(s) (32 * (size_t)(s) + 256)
+// the same, for the one-number large-s kernel (ctx->vbig)
+#define RNSY_BIG1_VECS(s) (32 * (size_t)(s) + 256)
 // words per vector of the batch kernel this build has (bkconst layout)
 #ifdef RNS_HAVE_AVX2
 #define RNSYB_KVEC 4
@@ -102,6 +104,10 @@ typedef struct
     uint64_t *vct;                      // 8 vectors: vct[j] lane i = Ct[j][i]
     uint64_t *vscratch;                 // 2*s vectors
     uint64_t *vF1, *vG1, *vG2;          // s*s vectors each, (i*s + digit)*8 + lane
+                                        // NULL for s > RNSY_MAXS_UNROLL: at that
+                                        // size the large-s kernel multiplies by
+                                        // the plain digits (vf1 / vg1 / vg2)
+    uint64_t *vbig;                     // one-number large-s scratch, else NULL
 
     // batch kernel: per-channel scalar constants (broadcast in the kernel),
     // the alpha' table and scratch, in one aligned block
@@ -119,6 +125,8 @@ typedef struct
 
 // fixed setup for n channels per base; NULL if the extension constants
 // can't be made to fit 52 bits (even after the trailing-zero shift)
+// Fixed CRT data only. Large bases cannot be used by word kernels.
+rnsy_fixed_t *rnsy_fixed_init_dwt(int maxbits, int n);
 rnsy_fixed_t *rnsy_fixed_init_n(int maxbits, int n);
 // n = 8 (required by the one-number kernel)
 rnsy_fixed_t *rnsy_fixed_init(int maxbits);

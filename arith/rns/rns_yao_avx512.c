@@ -212,6 +212,9 @@ INL void vaddsub_s(rnsy_ctx_t *ctx, uint64_t *z, uint64_t *x, uint64_t *y,
 INSTANCES(1) INSTANCES(2) INSTANCES(3) INSTANCES(4) INSTANCES(5)
 INSTANCES(6) INSTANCES(7) INSTANCES(8) INSTANCES(9) INSTANCES(10)
 
+#include "rns_yao_cols.h"
+#include "rns_yao_big1.h"
+
 typedef void (*opfn)(rnsy_ctx_t *, uint64_t *, uint64_t *, uint64_t *);
 #define TABLE(op) static const opfn op##_tab[MAXS + 1] = { NULL, \
     op##_1, op##_2, op##_3, op##_4, op##_5, op##_6, op##_7, op##_8, op##_9, op##_10 }
@@ -228,23 +231,29 @@ static int check_s(rnsy_ctx_t *ctx)
     return ctx->fx->s;
 }
 
+// ctx->vbig is non-NULL exactly when s > RNSY_MAXS_UNROLL, where there is no
+// unrolled instance and the loop form in rns_yao_big1.h takes over
 void rnsy_vmulmod_avx512(rnsy_ctx_t *ctx, uint64_t *z, uint64_t *x, uint64_t *y)
 {
+    if (ctx->vbig) { vmulmod_big(ctx, z, x, y, 0); return; }
     mul_tab[check_s(ctx)](ctx, z, x, y);
 }
 
 void rnsy_vsqrmod_avx512(rnsy_ctx_t *ctx, uint64_t *z, uint64_t *x)
 {
+    if (ctx->vbig) { vmulmod_big(ctx, z, x, x, 1); return; }
     sqr_tab[check_s(ctx)](ctx, z, x, x);
 }
 
 void rnsy_vaddmod_avx512(rnsy_ctx_t *ctx, uint64_t *z, uint64_t *x, uint64_t *y)
 {
+    if (ctx->vbig) { vaddsub_big(ctx, z, x, y, 0); return; }
     add_tab[check_s(ctx)](ctx, z, x, y);
 }
 
 void rnsy_vsubmod_avx512(rnsy_ctx_t *ctx, uint64_t *z, uint64_t *x, uint64_t *y)
 {
+    if (ctx->vbig) { vaddsub_big(ctx, z, x, y, 1); return; }
     sub_tab[check_s(ctx)](ctx, z, x, y);
 }
 
