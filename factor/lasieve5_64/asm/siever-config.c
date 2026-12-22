@@ -39,13 +39,32 @@ const ulong schedule_primebounds[N_PRIMEBOUNDS]=
        1    1.11 GB, 278 s   1.11 GB, 269 s
        2    1.29 GB, 264 s   1.29 GB, 255 s
 
-   The default is 2 for 14e and 15e, which use little memory, and 1 for
-   16e: about two thirds of the gain, so that more tasks fit on 8 GB Macs
-   under BOINC's memory limits.  Build with -DSCHED_SIZEBITS_SHIFT=n to
-   choose another. */
+   The arm64 default is 2 for 14e and 15e, which use little memory, and 1
+   for 16e: about two thirds of the gain, so that more tasks fit on 8 GB
+   Macs under BOINC's memory limits.
+
+   x86-64, measured 2026-12-21 on a Xeon Gold 6230 (Cascade Lake), a
+   Ryzen 7 8745HS (Zen 4) and under Rosetta, I14 nfs512 and I16 nfs631,
+   output identical at every shift:
+
+     shift +1 vs 0:  generic flavour  -5 to -7 % wall (all three CPUs)
+                     AVX-512 flavour  -3 % (Zen 4), 0 to -2 % (Cascade Lake)
+     shift +2 vs +1: no further AVX-512 gain, slower on Cascade Lake
+     memory at +1:   about +20 MB for 14e/15e, +85 MB for 16e on the
+                     test jobs, roughly +0.2 GB on a large 16e job
+
+   The AVX-512 scheduler already fills a schedule about a third faster
+   than the generic one, so it has less to recover from a larger region.
+   The x86-64 default is therefore 1 for 14e and 15e and 0 for 16e, where
+   the memory cost matters on hosts running several tasks.  Build with
+   -DSCHED_SIZEBITS_SHIFT=n (make SCHED_SHIFT=n) to choose another. */
 #ifndef SCHED_SIZEBITS_SHIFT
 #if defined(__x86_64__)
+#if I_bits >= 16
 #define SCHED_SIZEBITS_SHIFT 0
+#else
+#define SCHED_SIZEBITS_SHIFT 1
+#endif
 #elif I_bits >= 16
 #define SCHED_SIZEBITS_SHIFT 1
 #else

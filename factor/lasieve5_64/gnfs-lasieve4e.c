@@ -1148,8 +1148,8 @@ int main(int argc, char** argv)
             p[-1] = '\0';              /* trim the trailing comma */
 
         if (verbose) { /* first rudimentary test of automatic $Rev reporting */
-            fprintf(stderr, "gnfs-lasieve4I%de (%s): L1_BITS=%d\n",
-                I_bits, features, L1_BITS);
+            fprintf(stderr, "gnfs-lasieve4I%de (%s): L1_BITS=%d sizebits_shift=%d\n",
+                I_bits, features, L1_BITS, SCHED_SIZEBITS_SHIFT);
         }
 
 #define LINE_BUF_SIZE 300
