@@ -144,6 +144,128 @@ static inline u32_t setup_root_redc(u32_t p, u32_t r, i32_t a0, i32_t a1, i32_t 
 #define SETUP_REDC_OK(p) 0
 #define setup_root_redc(p, r, a0, a1, b0, b1) 0
 #endif
+#if defined(AVX2_LASIEVE_SETUP) && defined(AVX512_LASIEVE_SETUP)
+#error "AVX2_LASIEVE_SETUP and AVX512_LASIEVE_SETUP are exclusive; the AVX-512 one would win silently"
+#endif
+#ifdef AVX2_LASIEVE_SETUP
+#include "asm/setup-avx2.h"
+
+/* The scalar root transform of the blocks below, for any p: what the
+   vector batch falls back to and is checked against. */
+static u32_t setup_root_scalar(u32_t p, u32_t r, i32_t a0, i32_t a1, i32_t b0, i32_t b1)
+{
+	u32_t x, A0, A1, B0, B1;
+
+	modulo32 = p;
+	if (SETUP_REDC_OK(p) && r != p)
+		return setup_root_redc(p, r, a0, a1, b0, b1);
+	B0 = (u32_t)b0 % p; B1 = (u32_t)b1 % p;
+	if (r == p) {
+		x = B0;
+		if (x == 0) return p;
+		x = modmul32(modinv32(x), B1);
+		return x > 0 ? p - x : x;
+	}
+	A0 = (u32_t)(a0 >= 0 ? (i64_t)a0 : -(i64_t)a0) % p; if (a0 < 0 && A0) A0 = p - A0;
+	A1 = (u32_t)(a1 >= 0 ? (i64_t)a1 : -(i64_t)a1) % p; if (a1 < 0 && A1) A1 = p - A1;
+	x = modsub32(A0, modmul32(r, B0));
+	if (x == 0) return p;
+	return modmul32(asm_modinv32(x), modsub32(modmul32(r, B1), A1));
+}
+
+/* x mod p for the clean broadcast x < 2^31 (xd its double): the quotient
+   estimate x*(1/p) is within 2^-21 of x/p, so the remainder lands in (-p,
+   2p) and one correction each way makes it exact. */
+static inline __m256i setup_avx2_red(__m256i x, __m256d xd, __m256i p, __m256i pm1, __m256d pinv)
+{
+	__m256i q = s4_floor_lo(_mm256_mul_pd(xd, pinv));
+	__m256i rem = _mm256_sub_epi64(x, _mm256_mul_epu32(q, p));
+	rem = _mm256_add_epi64(rem, _mm256_and_si256(s4_gt(s4_zero(), rem), p));
+	rem = _mm256_sub_epi64(rem, _mm256_and_si256(s4_gt(rem, pm1), p));
+	return rem;
+}
+
+/* -x mod p for the clean x < p */
+static inline __m256i setup_avx2_neg(__m256i x, __m256i p)
+{
+	return _mm256_andnot_si256(_mm256_cmpeq_epi64(x, s4_zero()), _mm256_sub_epi64(p, x));
+}
+
+/* The root transform and get_recurrence_info for SETUP_AVX2_LANES
+   consecutive factor-base primes below 2^31 (the caller checks), with the
+   scalar code's results (asm/setup-avx2.h says why): x = (r*b1 - a1) /
+   (a0 - r*b0) mod p, or p when the denominator vanishes.  The lattice
+   coordinates are first reduced mod p (so the primes may be below them);
+   a projective root r == p, and a prime not coprime to its denominator,
+   are done by the scalar code and merged in.  Returns the advance of
+   ri_ptr. */
+static u32_t lasieve_setup_avx2_batch(const u32_t* FB, const u32_t* proots,
+	i32_t a0, i32_t a1, i32_t b0, i32_t b1, u32_t* ri_ptr, u32_t FBsize)
+{
+	enum { NV = SETUP_AVX2_NV, L = SETUP_AVX2_LANES };
+	__m256i p[NV], pm1[NV], den[NV], num[NV], act[NV], inv[NV], bad[NV], zd[NV], fix[NV];
+	__m256d pinv[NV];
+	__m256i zero = s4_zero(), allset = _mm256_set1_epi64x(-1);
+	u32_t absa0 = (u32_t)(a0 >= 0 ? (i64_t)a0 : -(i64_t)a0);
+	u32_t absa1 = (u32_t)(a1 >= 0 ? (i64_t)a1 : -(i64_t)a1);
+	__m256i a0v = _mm256_set1_epi64x(absa0), a1v = _mm256_set1_epi64x(absa1);
+	__m256i b0v = _mm256_set1_epi64x((u32_t)b0), b1v = _mm256_set1_epi64x((u32_t)b1);
+	__m256d a0d = _mm256_set1_pd(absa0), a1d = _mm256_set1_pd(absa1);
+	__m256d b0d = _mm256_set1_pd(b0), b1d = _mm256_set1_pd(b1), ones = _mm256_set1_pd(1.0);
+	__m256i idx = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+	u32_t xm[L], fixm = 0;
+	int v, l;
+
+#pragma GCC unroll 8
+	for (v = 0; v < NV; v++) {
+		__m256i r = s4_load(proots + 4 * v), w, A0, A1, B0, B1;
+		__m256d rd = s4_to_pd(r);
+		p[v] = s4_load(FB + 4 * v);
+		pm1[v] = _mm256_sub_epi64(p[v], s4_one());
+		pinv[v] = _mm256_div_pd(ones, s4_to_pd(p[v]));
+		/* the lattice coordinates mod p */
+		A0 = setup_avx2_red(a0v, a0d, p[v], pm1[v], pinv[v]);
+		A1 = setup_avx2_red(a1v, a1d, p[v], pm1[v], pinv[v]);
+		B0 = setup_avx2_red(b0v, b0d, p[v], pm1[v], pinv[v]);
+		B1 = setup_avx2_red(b1v, b1d, p[v], pm1[v], pinv[v]);
+		if (a0 < 0) A0 = setup_avx2_neg(A0, p[v]);
+		if (a1 < 0) A1 = setup_avx2_neg(A1, p[v]);
+		w = s4_lin_mod(r, rd, B0, s4_to_pd(B0), A0, s4_to_pd(A0), p[v], pm1[v], pinv[v]);  /* (r*b0 - a0) mod p */
+		zd[v] = _mm256_cmpeq_epi64(w, zero);
+		den[v] = _mm256_andnot_si256(zd[v], _mm256_sub_epi64(p[v], w));                   /* (a0 - r*b0) mod p */
+		num[v] = s4_lin_mod(r, rd, B1, s4_to_pd(B1), A1, s4_to_pd(A1), p[v], pm1[v], pinv[v]);  /* (r*b1 - a1) mod p */
+		fix[v] = _mm256_cmpeq_epi64(r, p[v]);                                             /* projective root */
+		act[v] = _mm256_andnot_si256(_mm256_or_si256(zd[v], fix[v]), allset);
+	}
+	s4_inv_n(den, p, act, inv, bad);
+#pragma GCC unroll 8
+	for (v = 0; v < NV; v++) {
+		__m256i x = s4_mul_mod(num[v], inv[v], p[v], pm1[v], pinv[v]);
+		x = s4_sel(x, p[v], zd[v]);
+		_mm_storeu_si128((__m128i*)(xm + 4 * v), _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(x, idx)));
+		fixm |= (u32_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_or_si256(fix[v], bad[v]))) << (4 * v);
+	}
+	for (l = 0; fixm != 0; l++, fixm >>= 1)
+		if (fixm & 1)
+			xm[l] = setup_root_scalar(FB[l], proots[l], a0, a1, b0, b1);
+#ifdef AVX2_SETUP_SELFTEST
+	/* make SETUP_AVX2=selftest: every root against the scalar code; the
+	   stderr log counts the batches so that it shows the path is taken */
+	{
+		static u64_t calls = 0;
+		for (l = 0; l < L; l++) {
+			u32_t y = setup_root_scalar(FB[l], proots[l], a0, a1, b0, b1);
+			if (xm[l] != y)
+				Schlendrian("lasieve_setup_avx2: p=%u r=%u a0=%d a1=%d b0=%d b1=%d: %u vs scalar %u\n",
+					FB[l], proots[l], a0, a1, b0, b1, xm[l], y);
+		}
+		if (++calls % 1000000 == 0) fprintf(stderr, "lasieve_setup_avx2: %llu batches, all agree\n", (unsigned long long)calls);
+	}
+#endif
+	return get_recurrence_info_avx2(ri_ptr, FB, xm, FBsize);
+}
+#endif
+
 #pragma STDC FENV_ACCESS ON
 
 #ifdef _MSC_VER
@@ -791,7 +913,15 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				}
 
 #else
-				for (fbi = 0; fbi < fbsz && FB[fbi] <= fbp_bound; fbi++)/*6:*/
+				fbi = 0;
+#ifdef AVX2_LASIEVE_SETUP
+				/* batches of consecutive primes up to the bound (asm/setup-avx2.h);
+				   the scalar loop below does the rest */
+				for (; fbi + SETUP_AVX2_LANES <= fbsz && FB[fbi + SETUP_AVX2_LANES - 1] <= fbp_bound;
+					fbi += SETUP_AVX2_LANES)
+					ri_ptr += lasieve_setup_avx2_batch(FB + fbi, proots + fbi, a0, a1, b0, b1, ri_ptr, FBsize);
+#endif
+				for (; fbi < fbsz && FB[fbi] <= fbp_bound; fbi++)/*6:*/
 #line 129 "lasieve-prepn.w"
 
 				{
@@ -928,6 +1058,13 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				}
 
 #else
+#ifdef AVX2_LASIEVE_SETUP
+				/* batches of consecutive primes below 2^31 (asm/setup-avx2.h);
+				   the scalar loop below does the rest */
+				for (; fbi + SETUP_AVX2_LANES <= fbsz && FB[fbi + SETUP_AVX2_LANES - 1] < 0x80000000u;
+					fbi += SETUP_AVX2_LANES)
+					ri_ptr += lasieve_setup_avx2_batch(FB + fbi, proots + fbi, a0, a1, b0, b1, ri_ptr, FBsize);
+#endif
 				for (; fbi < fbsz; fbi++)/*6:*/
 #line 129 "lasieve-prepn.w"
 
@@ -1100,7 +1237,15 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				}
 
 #else
-				for (fbi = 0; fbi < fbsz && FB[fbi] <= fbp_bound; fbi++)/*6:*/
+				fbi = 0;
+#ifdef AVX2_LASIEVE_SETUP
+				/* batches of consecutive primes up to the bound (asm/setup-avx2.h);
+				   the scalar loop below does the rest */
+				for (; fbi + SETUP_AVX2_LANES <= fbsz && FB[fbi + SETUP_AVX2_LANES - 1] <= fbp_bound;
+					fbi += SETUP_AVX2_LANES)
+					ri_ptr += lasieve_setup_avx2_batch(FB + fbi, proots + fbi, a0, a1, b0, b1, ri_ptr, FBsize);
+#endif
+				for (; fbi < fbsz && FB[fbi] <= fbp_bound; fbi++)/*6:*/
 #line 129 "lasieve-prepn.w"
 
 				{
@@ -1232,6 +1377,13 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				}
 
 #else
+#ifdef AVX2_LASIEVE_SETUP
+				/* batches of consecutive primes below 2^31 (asm/setup-avx2.h);
+				   the scalar loop below does the rest */
+				for (; fbi + SETUP_AVX2_LANES <= fbsz && FB[fbi + SETUP_AVX2_LANES - 1] < 0x80000000u;
+					fbi += SETUP_AVX2_LANES)
+					ri_ptr += lasieve_setup_avx2_batch(FB + fbi, proots + fbi, a0, a1, b0, b1, ri_ptr, FBsize);
+#endif
 				for (; fbi < fbsz; fbi++)/*6:*/
 #line 129 "lasieve-prepn.w"
 
@@ -1410,7 +1562,15 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				}
 
 #else
-				for (fbi = 0; fbi < fbsz && FB[fbi] <= fbp_bound; fbi++)/*6:*/
+				fbi = 0;
+#ifdef AVX2_LASIEVE_SETUP
+				/* batches of consecutive primes up to the bound (asm/setup-avx2.h);
+				   the scalar loop below does the rest */
+				for (; fbi + SETUP_AVX2_LANES <= fbsz && FB[fbi + SETUP_AVX2_LANES - 1] <= fbp_bound;
+					fbi += SETUP_AVX2_LANES)
+					ri_ptr += lasieve_setup_avx2_batch(FB + fbi, proots + fbi, a0, a1, b0, b1, ri_ptr, FBsize);
+#endif
+				for (; fbi < fbsz && FB[fbi] <= fbp_bound; fbi++)/*6:*/
 #line 129 "lasieve-prepn.w"
 
 				{
@@ -1544,6 +1704,13 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				}
 #else
 
+#ifdef AVX2_LASIEVE_SETUP
+				/* batches of consecutive primes below 2^31 (asm/setup-avx2.h);
+				   the scalar loop below does the rest */
+				for (; fbi + SETUP_AVX2_LANES <= fbsz && FB[fbi + SETUP_AVX2_LANES - 1] < 0x80000000u;
+					fbi += SETUP_AVX2_LANES)
+					ri_ptr += lasieve_setup_avx2_batch(FB + fbi, proots + fbi, a0, a1, b0, b1, ri_ptr, FBsize);
+#endif
 				for (; fbi < fbsz; fbi++)/*6:*/
 #line 129 "lasieve-prepn.w"
 
@@ -1716,7 +1883,15 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				}
 
 #else
-				for (fbi = 0; fbi < fbsz && FB[fbi] <= fbp_bound; fbi++)/*6:*/
+				fbi = 0;
+#ifdef AVX2_LASIEVE_SETUP
+				/* batches of consecutive primes up to the bound (asm/setup-avx2.h);
+				   the scalar loop below does the rest */
+				for (; fbi + SETUP_AVX2_LANES <= fbsz && FB[fbi + SETUP_AVX2_LANES - 1] <= fbp_bound;
+					fbi += SETUP_AVX2_LANES)
+					ri_ptr += lasieve_setup_avx2_batch(FB + fbi, proots + fbi, a0, a1, b0, b1, ri_ptr, FBsize);
+#endif
+				for (; fbi < fbsz && FB[fbi] <= fbp_bound; fbi++)/*6:*/
 #line 129 "lasieve-prepn.w"
 
 				{
@@ -1852,6 +2027,13 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 #else
 
 
+#ifdef AVX2_LASIEVE_SETUP
+				/* batches of consecutive primes below 2^31 (asm/setup-avx2.h);
+				   the scalar loop below does the rest */
+				for (; fbi + SETUP_AVX2_LANES <= fbsz && FB[fbi + SETUP_AVX2_LANES - 1] < 0x80000000u;
+					fbi += SETUP_AVX2_LANES)
+					ri_ptr += lasieve_setup_avx2_batch(FB + fbi, proots + fbi, a0, a1, b0, b1, ri_ptr, FBsize);
+#endif
 				for (; fbi < fbsz; fbi++)/*6:*/
 #line 129 "lasieve-prepn.w"
 

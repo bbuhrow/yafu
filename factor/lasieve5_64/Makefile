@@ -45,7 +45,8 @@
 # AVX-512 feature flags (set individually or use AVX512_ALL=1 for all):
 #   AVX512_ALL        Enable all AVX-512 sieve paths
 #   AVX512_ECM        AVX-512 ECM
-#   AVX512_LASETUP    AVX-512 lasieve setup
+#   AVX512_LASETUP    AVX-512 lasieve setup (not in AVX512_ALL since the
+#                     AVX2 setup is faster; opt-in)
 #   AVX512_LASCHED    AVX-512 scheduler  (also forwarded to asm/)
 #   AVX512_TD         AVX-512 trial division  (ICC only)
 #   AVX512_TDSCHED    AVX-512 TD bucket re-scan (opt-in, not in AVX512_ALL)
@@ -58,6 +59,7 @@
 #   AVX2_ALL          Enable all AVX2 paths
 #   AVX2_LASCHED      AVX2 scheduler (lasched + medsched, 8 lanes; also
 #                     forwarded to asm/)
+#   AVX2_LASETUP      AVX2 lattice setup (root transform + recurrence, 16 lanes)
 #   LASTATS           Gather statistics
 #   L1_BITS           log2 of the sieve block (default 15 = 32 KB; try 16)
 #   SCHED_SHIFT       shift applied to schedule_sizebits (default per platform)
@@ -205,10 +207,20 @@ ifeq ($(AVX2_LASCHED),1)
     CFLAGS    += -DAVX2_LASCHED
     ASM_FLAGS += AVX2_LASCHED=1
 endif
+ifeq ($(AVX2_LASETUP),1)
+    CFLAGS    += -DAVX2_LASIEVE_SETUP
+endif
 ifeq ($(AVX2_ALL),1)
-    CFLAGS    += -DAVX2_LASCHED
+    CFLAGS    += -DAVX2_LASCHED -DAVX2_LASIEVE_SETUP
     ASM_FLAGS += AVX2_LASCHED=1
 endif
+# SETUP_AVX2=selftest: check every AVX2 lattice-setup result against the
+# scalar code at run time (abort on a difference).
+ifeq ($(SETUP_AVX2),selftest)
+    CFLAGS += -DAVX2_SETUP_SELFTEST
+endif
+# EXTRA_CFLAGS: anything else for experiments, e.g. -DSETUP_AVX2_NV=2
+CFLAGS += $(EXTRA_CFLAGS)
 
 # Opt-in; see the note above AVX512_ALL.
 ifeq ($(AVX512_TDSCHED),1)
@@ -278,15 +290,19 @@ endif
 # (Cascade Lake, Skylake-SP, Zen 4: TD 13-18% slower, output identical).
 # Pass AVX512_TDSCHED=1 explicitly to try it on a new CPU.
 
+# The lattice setup is the AVX2 one (AVX2_LASIEVE_SETUP) in this flavour
+# too: it is faster than the AVX-512 setup on every CPU measured (Zen 4
+# I14 Sieve-Change 2120 -> 1112 ms, wall -8%; OPTIMIZATION_PLAN.md 3.2b).
+# AVX512_LASETUP=1 still selects the AVX-512 setup on its own.
 ifeq ($(AVX512_ALL),1)
     ifeq ($(COMPILER_FAMILY),icc)
-        CFLAGS    += -DUSE_AVX512F -DAVX512_LASIEVE_SETUP -DAVX512_LASCHED \
+        CFLAGS    += -DUSE_AVX512F -DAVX2_LASIEVE_SETUP -DAVX512_LASCHED \
                      -DAVX512_TD -DAVX512_ECM -DAVX512_SIEVE1 \
                      -DAVX512_SIEVE_SEARCH -DAVX512_TDS0
         ASM_FLAGS += AVX512_TD=1
     else
         # gcc / clang: all AVX-512 paths except TD (which requires ICC codegen)
-        CFLAGS    += -DAVX512_LASIEVE_SETUP -DAVX512_ECM -DAVX512_LASCHED \
+        CFLAGS    += -DAVX2_LASIEVE_SETUP -DAVX512_ECM -DAVX512_LASCHED \
                      -DAVX512_SIEVE1 -DAVX512_SIEVE_SEARCH \
                      -DAVX512_TDS0
     endif
@@ -341,13 +357,13 @@ fbgen.o lasieve-prepn.o: asm/32bit.h
 redu2.o: redu2.h
 primgen32.o fbgen.o: primgen32.h
 gnfs-lasieve4e.c: la-cs.c
-lasieve-prepn.o: lasieve-prepn.h recurrence6.h
+lasieve-prepn.o: lasieve-prepn.h recurrence6.h asm/setup-avx2.h
 mpqs3.o: asm/mpqs-config.h
 
 
 # --- Per-I-value compile rules -----------------------------------------------
 
-recurrence6I%.o: recurrence6.c recurrence6.h if.h asm/siever-config.h
+recurrence6I%.o: recurrence6.c recurrence6.h if.h asm/siever-config.h asm/setup-avx2.h
 	$(CC) $(CFLAGS) -c -DI_bits=$* -o $@ $<
 
 gnfs-lasieve4eI%.o: gnfs-lasieve4e.c if.h primgen32.h asm/32bit.h redu2.h \

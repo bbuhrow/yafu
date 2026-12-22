@@ -1147,8 +1147,16 @@ int main(int argc, char** argv)
         else
             p--;                       /* trim the trailing comma */
         *p = '\0';
+#if defined(AVX2_LASIEVE_SETUP) || defined(AVX2_LASCHED)
+        p += sprintf(p, ",avx2 ");
+#ifdef AVX2_LASIEVE_SETUP
+        p += sprintf(p, "lasetup,");
+#endif
 #ifdef AVX2_LASCHED
-        p += sprintf(p, ",avx2 lasched");
+        p += sprintf(p, "lasched,");
+#endif
+        p--;                           /* trim the trailing comma */
+        *p = '\0';
 #endif
 
         if (verbose) { /* first rudimentary test of automatic $Rev reporting */

@@ -17,5 +17,9 @@ u32_t get_recurrence_info_n(u32_t* res_ptr, const u32_t* p, const u32_t* r, u32_
 #ifdef AVX512_LASIEVE_SETUP
 u32_t get_recurrence_info_16(u32_t* res_ptr, __m512i p, __m512i r, u32_t FBsize);
 #endif
+#ifdef AVX2_LASIEVE_SETUP
+/* SETUP_AVX2_LANES primes at once (asm/setup-avx2.h) */
+u32_t get_recurrence_info_avx2(u32_t* res_ptr, const u32_t* p, const u32_t* x, u32_t FBsize);
+#endif
 
 /*:8*/

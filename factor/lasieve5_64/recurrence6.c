@@ -413,6 +413,117 @@ done:
 }
 #endif
 
+#ifdef AVX2_LASIEVE_SETUP
+#include "asm/setup-avx2.h"
+
+/* get_recurrence_info for SETUP_AVX2_LANES primes p, ascending, with sieve
+   roots x, with exactly its results (asm/setup-avx2.h says how).  The
+   reduction loop runs in lockstep for all of them; the special roots x ==
+   0 and x >= p take their constants, as in the scalar function.  Primes
+   below A, where the scalar arithmetic wraps, go through the scalar
+   function; so does a batch whose result would not fit in 32 bits, which
+   the scalar function then reports (I16 only, as there). */
+u32_t get_recurrence_info_avx2(u32_t* res_ptr, const u32_t* p, const u32_t* x, u32_t FBsize)
+{
+    enum { NV = SETUP_AVX2_NV, L = SETUP_AVX2_LANES };
+    __m256i pv[NV], xv[NV], act[NV], b[NV], s[NV], c[NV], t[NV];
+    __m256i zero = s4_zero(), one = s4_one(), Av = _mm256_set1_epi64x(A);
+    __m256i ub2 = _mm256_set1_epi64x(2 * ub), ub2p2 = _mm256_set1_epi64x(2 * ub + 2);
+    /* the constants of the special roots, as (s << A_bits) + b and (t << A_bits) - c */
+    __m256i z0 = _mm256_set1_epi64x(((u64_t)(2 * ub + 1) << A_bits) + 1);
+    __m256i z1 = _mm256_set1_epi64x(((u64_t)(2 * ub) << A_bits) - (A - 3));
+    __m256i g0 = _mm256_set1_epi64x(1);
+    __m256i g1 = _mm256_set1_epi64x(((u64_t)(2 * ub + 1) << A_bits) - (A - 1));
+    int v, l;
+#ifdef CONTIGUOUS_RI
+    const u32_t stride = 1;
+#else
+    const u32_t stride = 2;
+#endif
+
+    if (p[0] < A) {
+        for (l = 0; l < L; l++)
+            get_recurrence_info(res_ptr + stride * l, p[l], x[l], FBsize);
+        return stride * L;
+    }
+#pragma GCC unroll 8
+    for (v = 0; v < NV; v++) {
+        __m256i zr, ge;
+        pv[v] = s4_load(p + 4 * v);
+        xv[v] = s4_load(x + 4 * v);
+        zr = _mm256_cmpeq_epi64(xv[v], zero);                   /* x == 0 */
+        ge = _mm256_andnot_si256(s4_gt(pv[v], xv[v]), _mm256_set1_epi64x(-1));  /* x >= p */
+        act[v] = _mm256_andnot_si256(_mm256_or_si256(zr, ge), _mm256_set1_epi64x(-1));
+    }
+    s4_ri_reduce_n(pv, xv, act, Av, b, s, c, t);
+#pragma GCC unroll 8
+    for (v = 0; v < NV; v++) {
+        __m256i d, s1, t1, dbad, res0, res1, zr, ge;
+        /* the post-processing of get_recurrence_info */
+        d = _mm256_sub_epi64(t[v], s[v]);
+        s1 = s4_sel(s[v], _mm256_sub_epi64(ub2p2, _mm256_and_si256(s[v], one)), s4_gt(s[v], ub2));
+        dbad = _mm256_or_si256(s4_gt(zero, d), s4_gt(d, ub2));
+        d = s4_sel(d, _mm256_sub_epi64(_mm256_add_epi64(ub2p2, _mm256_and_si256(s1, one)),
+            _mm256_and_si256(t[v], one)), dbad);
+        t1 = s4_sel(t[v], _mm256_add_epi64(s1, d), s4_gt(t[v], ub2));
+        res0 = _mm256_add_epi64(_mm256_slli_epi64(s1, A_bits), b[v]);
+        res1 = _mm256_sub_epi64(_mm256_slli_epi64(t1, A_bits), c[v]);
+#if I_bits == 16
+        {
+            __m256i lim = _mm256_set1_epi64x((i64_t)1 << 32);
+            __m256i big = _mm256_or_si256(_mm256_or_si256(s4_gt(res0, lim), s4_gt(zero, res0)),
+                _mm256_or_si256(s4_gt(res1, lim), s4_gt(zero, res1)));
+            big = _mm256_and_si256(big, act[v]);
+            if (!s4_none(big)) {
+                for (l = 0; l < L; l++)
+                    get_recurrence_info(res_ptr + stride * l, p[l], x[l], FBsize);
+                return stride * L;
+            }
+        }
+#endif
+        /* the special roots */
+        zr = _mm256_cmpeq_epi64(xv[v], zero);
+        ge = _mm256_andnot_si256(s4_gt(pv[v], xv[v]), _mm256_set1_epi64x(-1));
+        res0 = s4_sel(s4_sel(res0, z0, zr), g0, ge);
+        res1 = s4_sel(s4_sel(res1, z1, zr), g1, ge);
+#ifdef CONTIGUOUS_RI
+        {
+            __m256i idx = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+            _mm_storeu_si128((__m128i*)(res_ptr + 4 * v),
+                _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(res0, idx)));
+            _mm_storeu_si128((__m128i*)(res_ptr + FBsize + 4 * v),
+                _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(res1, idx)));
+        }
+#else
+        /* lane l of res0 and res1 are res_ptr[2l] and res_ptr[2l+1] */
+        _mm256_storeu_si256((__m256i*)(res_ptr + 8 * v),
+            _mm256_or_si256(s4_clean(res0), _mm256_slli_epi64(res1, 32)));
+#endif
+    }
+#ifdef AVX2_SETUP_SELFTEST
+    {
+        static u64_t calls = 0;
+        u32_t chk[2 * L];
+        for (l = 0; l < L; l++) {
+            get_recurrence_info(chk, p[l], x[l], L);
+#ifdef CONTIGUOUS_RI
+            if (chk[0] != res_ptr[l] || chk[L] != res_ptr[l + FBsize])
+                Schlendrian("get_recurrence_info_avx2: p=%u x=%u: %u %u vs scalar %u %u\n",
+                    p[l], x[l], res_ptr[l], res_ptr[l + FBsize], chk[0], chk[L]);
+#else
+            if (chk[0] != res_ptr[2 * l] || chk[1] != res_ptr[2 * l + 1])
+                Schlendrian("get_recurrence_info_avx2: p=%u x=%u: %u %u vs scalar %u %u\n",
+                    p[l], x[l], res_ptr[2 * l], res_ptr[2 * l + 1], chk[0], chk[1]);
+#endif
+        }
+        if (++calls % 1000000 == 0)
+            fprintf(stderr, "get_recurrence_info_avx2: %llu batches, all agree\n", (unsigned long long)calls);
+    }
+#endif
+    return stride * L;
+}
+#endif
+
 #ifdef AVX512_LASIEVE_SETUP
 
 #if defined(INTEL_COMPILER) || defined(INTEL_LLVM_COMPILER)
