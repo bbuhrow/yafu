@@ -109,7 +109,7 @@ combine() {
 }
 
 # EXTRA_MAKE: additional make variables for both flavours, for experiments,
-# e.g. EXTRA_MAKE="AVX512_TDSCHED=0 LASTATS=1".  Pair it with an outdir
+# e.g. EXTRA_MAKE="AVX512_TDSCHED=1 LASTATS=1".  Pair it with an outdir
 # argument so the experimental build doesn't overwrite boinc-win/.
 build_flavour generic ARCH=x86-64 TUNE=generic $EXTRA_MAKE
 build_flavour avx512  ARCH=x86-64-v4 TUNE=generic AVX512_ALL=1 $EXTRA_MAKE

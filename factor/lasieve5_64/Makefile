@@ -48,7 +48,7 @@
 #   AVX512_LASETUP    AVX-512 lasieve setup
 #   AVX512_LASCHED    AVX-512 scheduler  (also forwarded to asm/)
 #   AVX512_TD         AVX-512 trial division  (ICC only)
-#   AVX512_TDSCHED    AVX-512 TD scheduler
+#   AVX512_TDSCHED    AVX-512 TD bucket re-scan (opt-in, not in AVX512_ALL)
 #   AVX512_SIEVE1     AVX-512 sieve pass 1
 #   AVX512_TDS0       AVX-512 TDS0
 #   AVX512_SIEVE_SEARCH  AVX-512 sieve search
@@ -190,6 +190,7 @@ ifeq ($(AVX512_TD),1)
     endif
 endif
 
+# Opt-in; see the note above AVX512_ALL.
 ifeq ($(AVX512_TDSCHED),1)
     CFLAGS += -DAVX512_TDSCHED
 endif
@@ -214,26 +215,22 @@ ifeq ($(MPQS),1)
     CFLAGS += -DGGNFS_MPQS
 endif
 
-# AVX512_TDSCHED=0 leaves the gather-based trial-division bucket re-scan out
-# of AVX512_ALL.  It was measured slower than the scalar re-scan on Cascade
-# Lake (I14 reference job: TD 3.4 s against 2.3 s).
-ifeq ($(AVX512_TDSCHED),0)
-    AVX512_TDSCHED_FLAG :=
-else
-    AVX512_TDSCHED_FLAG := -DAVX512_TDSCHED
-endif
+# AVX512_TDSCHED is not part of AVX512_ALL: the gather-based trial-division
+# bucket re-scan measured slower than the scalar one on every CPU tested
+# (Cascade Lake, Skylake-SP, Zen 4: TD 13-18% slower, output identical).
+# Pass AVX512_TDSCHED=1 explicitly to try it on a new CPU.
 
 ifeq ($(AVX512_ALL),1)
     ifeq ($(COMPILER_FAMILY),icc)
         CFLAGS    += -DUSE_AVX512F -DAVX512_LASIEVE_SETUP -DAVX512_LASCHED \
                      -DAVX512_TD -DAVX512_ECM -DAVX512_SIEVE1 \
-                     -DAVX512_SIEVE_SEARCH -DAVX512_TDS0 $(AVX512_TDSCHED_FLAG)
+                     -DAVX512_SIEVE_SEARCH -DAVX512_TDS0
         ASM_FLAGS += AVX512_TD=1
     else
         # gcc / clang: all AVX-512 paths except TD (which requires ICC codegen)
         CFLAGS    += -DAVX512_LASIEVE_SETUP -DAVX512_ECM -DAVX512_LASCHED \
                      -DAVX512_SIEVE1 -DAVX512_SIEVE_SEARCH \
-                     -DAVX512_TDS0 $(AVX512_TDSCHED_FLAG)
+                     -DAVX512_TDS0
     endif
     ASM_FLAGS += AVX512_LASCHED=1
 endif

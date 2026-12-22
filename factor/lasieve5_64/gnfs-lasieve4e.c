@@ -5866,9 +5866,13 @@ nzss[2]++;
                     if (sieve_interval[*x] != 0)*(b0++) = x;
                 }
 #endif
+                /* Target of the buffer-full gotos in the two scans above
+                   (AVX-512 and scalar).  It sits inside this #else branch
+                   because the tdsieve_sched2buf path has no goto, and an
+                   unused label would warn. */
+                sched_tds1: ;
 #endif
 #line 4240 "gnfs-lasieve4e.w"
-                sched_tds1:
                 for (b1 = sched_tds_buffer; b1 < b0; b1++) {
                     u16_t* y;
                     u32_t fbi;
