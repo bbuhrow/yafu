@@ -54,6 +54,7 @@
 #   AVX512_SIEVE_SEARCH  AVX-512 sieve search
 #   LASTATS           Gather statistics
 #   L1_BITS           log2 of the sieve block (default 15 = 32 KB; try 16)
+#   SCHED_SHIFT       shift applied to schedule_sizebits (default per platform)
 #   MPQS              Enable MPQS
 #
 # Standalone usage examples:
@@ -210,6 +211,15 @@ endif
 
 ifeq ($(LASTATS),1)
     CFLAGS += -DGATHER_STAT
+endif
+
+# SCHED_SHIFT=n: add n to every entry of schedule_sizebits (the number of
+# strips each schedule covers before its buckets are emptied; see the table
+# in asm/siever-config.c).  Negative values are allowed.  Unset means the
+# per-platform default in siever-config.c (0 on x86-64, 1-2 on arm64).
+SCHED_SHIFT ?=
+ifneq ($(SCHED_SHIFT),)
+    CFLAGS += -DSCHED_SIZEBITS_SHIFT=$(SCHED_SHIFT)
 endif
 
 # L1_BITS=16: 64 KB sieve block instead of 32 KB (asm/siever-config.h and
