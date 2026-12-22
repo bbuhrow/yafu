@@ -222,6 +222,15 @@ ifneq ($(SCHED_SHIFT),)
     CFLAGS += -DSCHED_SIZEBITS_SHIFT=$(SCHED_SHIFT)
 endif
 
+# SETUP_REDC=0: classical root transform in lasieve_setup instead of the
+# Montgomery one (lasieve-prepn.c), for A/B measurements.
+ifeq ($(SETUP_REDC),0)
+    CFLAGS += -DLASIEVE_SETUP_NO_REDC
+endif
+ifeq ($(SETUP_REDC),selftest)
+    CFLAGS += -DSETUP_REDC_SELFTEST
+endif
+
 # L1_BITS=16: 64 KB sieve block instead of 32 KB (asm/siever-config.h and
 # asm/ls-defs.asm default to 15).  Forwarded to asm/ so the m4-generated
 # line sievers and schedulers use the same block size as the C code.

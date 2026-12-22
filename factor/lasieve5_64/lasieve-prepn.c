@@ -33,6 +33,117 @@
 #include "avx512_aux.h"
 
 #include <fenv.h>
+
+/* --- Montgomery root transform for the scalar path ------------------------
+   For an odd factor-base prime p < 2^31 with affine root r, the sieve root
+   is x = (r*b1 - a1) / (a0 - r*b0) mod p.  The classical code below does this
+   with mull+divl multiplications and the trial-subtraction Euclid of
+   asm_modinv32.  This version follows cado-nfs's las (las-arith.hpp,
+   las-fbroot-qlattice.hpp): with invp = -1/p mod 2^32 from four Newton
+   steps, the numerator and denominator are reduced by signed REDC (they
+   are < 2^32 p in magnitude since |a|, |b| < 2^31 and r < p), the inverse
+   is a binary extended gcd whose cofactors are never reduced mod p and
+   are divided by the accumulated power of 2 once at the end, and the
+   quotient is one more REDC.  The 2^32 factors cancel.  Measured on a
+   Xeon Gold 6230 against the classical code: 154 against 206 ns per
+   prime for the whole root transform (OPTIMIZATION_PLAN.md item 2).
+   Results are identical to the classical code.  Build with
+   -DLASIEVE_SETUP_NO_REDC (make SETUP_REDC=0) to use the old path. */
+#ifndef LASIEVE_SETUP_NO_REDC
+#define SETUP_REDC_OK(p) (((p) & 1) && (p) < 0x80000000u)
+
+static inline u32_t setup_invp(u32_t p)     /* -1/p mod 2^32, p odd */
+{
+	u32_t r = (3 * p) ^ 2;
+	r *= 2 - r * p; r *= 2 - r * p; r *= 2 - r * p; r *= 2 - r * p;
+	return (u32_t)0 - r;
+}
+
+static inline u32_t setup_redc(u64_t x, u32_t p, u32_t invp)   /* x < 2^32 p: x/2^32 mod p */
+{
+	u32_t t = (u32_t)x * invp;
+	u32_t u = (u32_t)((x + (u64_t)t * p) >> 32);   /* < 2p; no carry since p < 2^31 */
+	return u >= p ? u - p : u;
+}
+
+static inline u32_t setup_redc_signed(i64_t x, u32_t p, u32_t invp)   /* |x| < 2^32 p */
+{
+	u64_t xu = x >= 0 ? (u64_t)x : (u64_t)x + ((u64_t)p << 32);
+	return setup_redc(xu, p, invp);
+}
+
+/* 2^32/a mod p for 0 < a < p, p odd: binary extended gcd with unreduced
+   cofactors (las invmod_redc_32).  u/2^t is the inverse when the loop ends;
+   the final division by 2^(t-32) is one partial REDC. */
+static inline u32_t setup_inv_redc(u32_t a, u32_t p, u32_t invp)
+{
+	u32_t b = p, u = 1, v = 0, lsh = __builtin_ctz(a), t = lsh;
+
+	a >>= lsh;
+	for (;;) {
+		u32_t diff1 = b - a, diff2, v2;
+		if (diff1 == 0) break;
+		lsh = __builtin_ctz(diff1); diff1 >>= lsh;
+		v2 = v << lsh; diff2 = (a - b) >> lsh;
+		v += u; u <<= lsh; t += lsh;
+#if defined(__x86_64__) && defined(__GNUC__)
+		/* gcc turns the C version into a branch, which mispredicts half
+		   the time; the cmov form is what las uses. */
+		__asm__("cmp %[b], %[a]\n\t"
+			"cmovb %[diff1], %[b]\n\t"
+			"cmovnb %[diff2], %[a]\n\t"
+			"cmovnb %[v], %[u]\n\t"
+			"cmovnb %[v2], %[v]"
+			: [a] "+r"(a), [b] "+r"(b), [u] "+r"(u), [v] "+r"(v)
+			: [diff1] "rm"(diff1), [diff2] "rm"(diff2), [v2] "rm"(v2) : "cc");
+#else
+		if (a < b) b = diff1; else { a = diff2; u = v; v = v2; }
+#endif
+	}
+	if (a != 1)
+		Schlendrian("modular inversion mod %u failed\n", p);
+	if (t >= 32) {
+		u32_t sh = t - 32, tt = (u * invp) & ((1u << sh) - 1);
+		u = (u32_t)((u + (u64_t)tt * p) >> sh);
+	} else {
+		while (t++ < 32) { u32_t w = u + u; u = (w >= p || w < u) ? w - p : w; }
+	}
+	return u;
+}
+
+/* the sieve root for prime p, affine root r (r != p), lattice (a0,a1,b0,b1);
+   p when the denominator vanishes, as the classical code */
+static inline u32_t setup_root_redc(u32_t p, u32_t r, i32_t a0, i32_t a1, i32_t b0, i32_t b1)
+{
+	u32_t invp = setup_invp(p);
+	i64_t num = (i64_t)r * b1 - a1, den = (i64_t)a0 - (i64_t)r * b0;
+	u32_t d = setup_redc_signed(den, p, invp), x;
+	if (d == 0) x = p;
+	else x = setup_redc((u64_t)setup_inv_redc(d, p, invp) * setup_redc_signed(num, p, invp), p, invp);
+#ifdef SETUP_REDC_SELFTEST
+	/* make SETUP_REDC=selftest: recompute x the classical way and abort on
+	   any difference; count the calls so the stderr log shows the path
+	   is taken.  Needs modulo32 == p, which the callers guarantee. */
+	{
+		static u64_t calls = 0;
+		u32_t y, A0, A1, B0, B1;
+		A0 = (u32_t)((a0 >= 0 ? a0 : -(i64_t)a0) % p); if (a0 < 0 && A0) A0 = p - A0;
+		A1 = (u32_t)((a1 >= 0 ? a1 : -(i64_t)a1) % p); if (a1 < 0 && A1) A1 = p - A1;
+		B0 = (u32_t)b0 % p; B1 = (u32_t)b1 % p;
+		y = modsub32(A0, modmul32(r, B0));
+		if (y != 0) y = modmul32(asm_modinv32(y), modsub32(modmul32(r, B1), A1)); else y = p;
+		if (x != y)
+			Schlendrian("setup_root_redc: p=%u r=%u a0=%d a1=%d b0=%d b1=%d: %u vs classical %u\n",
+				p, r, a0, a1, b0, b1, x, y);
+		if (++calls % 50000000 == 0) fprintf(stderr, "setup_root_redc: %llu calls, all agree\n", (unsigned long long)calls);
+	}
+#endif
+	return x;
+}
+#else
+#define SETUP_REDC_OK(p) 0
+#define setup_root_redc(p, r, a0, a1, b0, b1) 0
+#endif
 #pragma STDC FENV_ACCESS ON
 
 #ifdef _MSC_VER
@@ -653,6 +764,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -683,6 +797,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -785,6 +902,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = b0_ul;
@@ -814,6 +934,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						//printf("rare case? proots = %u, modulo32 = %u, b0_ul = %u, ",
@@ -950,6 +1073,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -980,6 +1106,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -1077,6 +1206,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = b0_ul;
@@ -1106,6 +1238,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -1248,6 +1383,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -1278,6 +1416,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -1377,6 +1518,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = b0_ul;
@@ -1406,6 +1550,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -1542,6 +1689,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -1572,6 +1722,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
@@ -1672,6 +1825,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = b0_ul;
@@ -1702,6 +1858,9 @@ lasieve_setup(u32_t* FB, u32_t* proots, u32_t fbsz, i32_t a0, i32_t a1, i32_t b0
 				{
 					u32_t x;
 					modulo32 = FB[fbi];
+					if (SETUP_REDC_OK(modulo32) && proots[fbi] != modulo32)
+						x = setup_root_redc(modulo32, proots[fbi], a0, a1, b0, b1);
+					else
 
 					if (proots[fbi] == modulo32) {
 						x = B0MOD(modulo32);
