@@ -72,8 +72,7 @@ build_flavour() {
     mkdir -p "$bdir" "$OUT/$flavour"
     # Copy the sources, leaving out prebuilt binaries and any output tree.
     (cd "$SRC" && tar --exclude=./bin --exclude='./gnfs-lasieve4I1*' \
-        --exclude=./boinc-win --exclude=./boinc-mac --exclude=./boinc-linux \
-        --exclude="./$(basename "$OUT")" -cf - .) |
+        --exclude='./boinc-*' --exclude="./$(basename "$OUT")" -cf - .) |
         (cd "$bdir" && tar -xf -)
 
     vars="GMP_INCDIR=$GMP_PREFIX/include GMP_LIBDIR=$GMP_PREFIX/lib BOINC=1 \
