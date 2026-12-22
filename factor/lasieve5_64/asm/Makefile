@@ -100,6 +100,11 @@ ifeq ($(AVX512_TD),1)
     CFLAGS += -DAVX512_TD
 endif
 
+# AVX2 scheduler (lasched.c, medsched.c), forwarded likewise.
+ifeq ($(AVX2_LASCHED),1)
+    CFLAGS += -DAVX2_LASCHED
+endif
+
 
 # --- m4 OS definition --------------------------------------------------------
 #
@@ -249,10 +254,10 @@ medsched0I%.s: ls-defs-os.asm medsched0.asm
 
 # --- I-parameterised .o compilation rules ------------------------------------
 # ../if.h resolves to factor/lasieve5_64/if.h
-laschedI%.o: lasched.c lasched.h siever-config.h ../if.h
+laschedI%.o: lasched.c lasched.h sched-avx2.h siever-config.h ../if.h
 	$(CC) $(CFLAGS) -DI_bits=$* -c -o $@ $<
 
-medschedI%.o: medsched.c medsched.h siever-config.h ../if.h
+medschedI%.o: medsched.c medsched.h sched-avx2.h siever-config.h ../if.h
 	$(CC) $(CFLAGS) -DI_bits=$* -c -o $@ $<
 
 

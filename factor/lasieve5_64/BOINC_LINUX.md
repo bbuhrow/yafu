@@ -3,10 +3,12 @@
 How to build `gnfs-lasieve4I14e`, `gnfs-lasieve4I15e` and `gnfs-lasieve4I16e`
 for NFS@Home's `x86_64-pc-linux-gnu` platform.
 
-As on Windows, each executable holds two complete copies of the siever. One
-is built for plain x86-64, the other for x86-64-v4 with the AVX-512 code
-paths. A small dispatcher picks one at startup. `build_boinc_linux.sh` does
-all of this; its header comment explains how the two copies are combined.
+As on Windows, each executable holds three complete copies of the siever:
+one built for plain x86-64, one for x86-64-v3 with the AVX2 code paths
+(`AVX2_ALL=1`), one for x86-64-v4 with the AVX-512 code paths. A small
+dispatcher picks the best one the CPU can run at startup.
+`build_boinc_linux.sh` does all of this; its header comment explains how the
+copies are combined.
 
 The build runs on **CentOS 7 (glibc 2.17) with GCC 11**, in the
 `quay.io/pypa/manylinux2014_x86_64` container. A Linux executable runs only on
@@ -200,7 +202,7 @@ It takes under a minute on 8 cores. `JOBS` sets the parallelism (default
 | Output | What it is |
 |---|---|
 | `boinc-linux/gnfs-lasieve4I{14,15,16}e` | the combined executables; **these are what get deployed** |
-| `boinc-linux/generic/`, `boinc-linux/avx512/` | single-flavour builds, for testing and comparison |
+| `boinc-linux/generic/`, `boinc-linux/avx2/`, `boinc-linux/avx512/` | single-flavour builds, for testing and comparison |
 | `boinc-linux/build/` | the build trees, with unstripped executables |
 
 The script ends by checking what each executable needs from the system. It
@@ -228,12 +230,14 @@ each flavour in its own copy of the sources.
   they don't need `libgcc_s.so.1`.
 - **Any x86-64 CPU.** The AVX-512 copy runs only when the CPU has AVX-512
   F/BW/CD/DQ/VL and the rest of x86-64-v4, *and* the kernel saves the AVX-512
-  registers (`XCR0`). Upstream Linux has done so since 3.15. On an older
-  kernel the dispatcher picks the generic copy.
+  registers (`XCR0`). Upstream Linux has done so since 3.15. Otherwise the
+  AVX2 copy runs when the CPU has x86-64-v3 (AVX2, BMI1/2, FMA, LZCNT,
+  MOVBE, F16C) and the kernel saves the AVX registers; otherwise the
+  generic copy.
 - **Not musl.** Alpine and other musl systems need a glibc compatibility
   layer, as they did for 1.11.
 
-The `--cpu=auto|generic|avx512` option works as on Windows; see
+The `--cpu=auto|generic|avx2|avx512` option works as on Windows; see
 `BOINC_WINDOWS.md`, section 5. The dispatcher prints its choice ("cpu path:
 ...") on stderr.
 
@@ -287,9 +291,9 @@ byte-identical to the Xeon Gold's generic runs.
 section 6, on `boinc-linux/build/generic/gnfs-lasieve4I16e`. The Linux generic
 copy prints nothing at all; it doesn't have the libstdc++ `movddup`s that the
 MSYS2 build has. Run it on the single-flavour build, not the combined one.
-Only global symbols get the `avx512_` prefix, so in the combined executable
-the AVX-512 copy's `static` functions (`find_triples`, `tecm_*`, `mpqs3_*`, …)
-keep their names and show up in the scan. That's expected: calls to static
+Only global symbols get the `avx2_` / `avx512_` prefix, so in the combined
+executable the AVX2 and AVX-512 copies' `static` functions (`find_triples`,
+`tecm_*`, `mpqs3_*`, …) keep their names and show up in the scan. That's expected: calls to static
 functions were resolved inside each copy's partial link.
 
 **Floating-point mode.** The single-flavour executables are linked with

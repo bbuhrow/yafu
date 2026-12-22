@@ -3,10 +3,11 @@
 How to build `gnfs-lasieve4I14e.exe`, `gnfs-lasieve4I15e.exe` and
 `gnfs-lasieve4I16e.exe` for NFS@Home's `windows_x86_64` platform.
 
-Each executable holds two complete copies of the siever. One is built for
-plain x86-64, the other for x86-64-v4 with the AVX-512 code paths. A small
-dispatcher picks one at startup. `build_boinc_windows.sh` does all of this; its
-header comment explains how the two copies are combined.
+Each executable holds three complete copies of the siever: one built for
+plain x86-64, one for x86-64-v3 with the AVX2 code paths (`AVX2_ALL=1`), one
+for x86-64-v4 with the AVX-512 code paths. A small dispatcher picks the best
+one the CPU can run at startup. `build_boinc_windows.sh` does all of this;
+its header comment explains how the copies are combined.
 
 ## 1. Toolchain: MSYS2 UCRT64
 
@@ -70,7 +71,7 @@ to `/ucrt64`. The optional argument is the output directory, which defaults to
 | Output | What it is |
 |---|---|
 | `boinc-win/gnfs-lasieve4I{14,15,16}e.exe` | the combined executables; **these are what get deployed** |
-| `boinc-win/generic/`, `boinc-win/avx512/` | single-flavour builds, for testing and comparison |
+| `boinc-win/generic/`, `boinc-win/avx2/`, `boinc-win/avx512/` | single-flavour builds, for testing and comparison |
 | `boinc-win/build/` | the build trees |
 
 **Don't run `make clean` in this directory.** It deletes the prebuilt Linux
@@ -79,7 +80,7 @@ flavour in its own copy of the sources, so it never needs to clean here.
 
 The Makefile's own BOINC switches, in case you build by hand: `BOINC=1` (plus
 `BOINC_INC_DIR`, `BOINC_LIB_DIR`), `ARCH=` and `TUNE=` (which replace
-`-march=native`), and `AVX512_ALL=1`. The `gnfs-lasieve4I<n>e.ro` target
+`-march=native`), `AVX2_ALL=1` and `AVX512_ALL=1`. The `gnfs-lasieve4I<n>e.ro` target
 produces the partially linked object that the combining step uses.
 
 ## 4. What the executables need at run time
@@ -93,7 +94,9 @@ produces the partially linked object that the combining step uses.
   MSYS2's prebuilt libstdc++ string-buffer code, which the siever is not known
   to use. The AVX-512 copy is used only when the CPU has AVX-512 F/BW/CD/DQ/VL
   (and the rest of x86-64-v4) *and* the OS saves the AVX-512 registers.
-  Windows versions before 10 don't, so they get the generic copy.
+  Windows versions before 10 don't, so they get the AVX2 copy (x86-64-v3:
+  AVX2, BMI1/2, FMA, LZCNT, MOVBE, F16C, with the AVX registers saved) or,
+  failing that, the generic copy.
 - **No DLLs to ship.** Everything is linked statically.
   `objdump -p <exe> | grep 'DLL Name'` should show only `KERNEL32`, `ADVAPI32`,
   `SHELL32`, `USER32` and `api-ms-win-crt-*`.
@@ -102,9 +105,10 @@ produces the partially linked object that the combining step uses.
 
 | Option | Effect |
 |---|---|
-| `--cpu=auto` | the default: AVX-512 where the CPU and the OS can run it, otherwise generic |
+| `--cpu=auto` | the default: AVX-512 where the CPU and the OS can run it, else AVX2 where they can run that, else generic |
 | `--cpu=generic` | always use the generic code |
-| `--cpu=avx512` | use the AVX-512 code; if this machine can't run it, use generic and say why |
+| `--cpu=avx2` | use the AVX2 code; if this machine can't run it, use generic and say why |
+| `--cpu=avx512` | use the AVX-512 code; if this machine can't run it, use the AVX2 or generic code and say why |
 
 The option can go anywhere on the command line, the last one wins, and values
 are case-insensitive. An unknown value means `auto`. The executable removes the
@@ -135,7 +139,8 @@ cp ../nfs512_15300k_I14.job input_data
 wc -l output_data      # 539 relations
 ```
 
-Run it again with `--cpu=avx512` (on an AVX-512 machine) and with no option.
+Run it again with `--cpu=avx2`, with `--cpu=avx512` (on an AVX-512 machine)
+and with no option.
 `-c` is the width of the special-q range, not a count of special-q.
 
 **Compare with Linux.** Built with the same `ARCH=x86-64 TUNE=generic`, the

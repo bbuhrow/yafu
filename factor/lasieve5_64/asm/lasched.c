@@ -13,6 +13,9 @@
 #define n_i (1<<i_bits)
 
 #include "../x86-intrin-compat.h"
+#ifdef AVX2_LASCHED
+#include "sched-avx2.h"
+#endif
 #include <stdlib.h>
 
 
@@ -207,7 +210,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 
 
 /* without x86 assembly (arm64) the C loops below do the work */
-#if !defined(AVX512_LASCHED) && defined(LASIEVE_X86_ASM)
+#if !defined(AVX512_LASCHED) && !defined(AVX2_LASCHED) && defined(LASIEVE_X86_ASM)
 	switch (ot) {
 	case 0:
 		return lasched0(ri, ij_ptr, ij_ptr_ub, n1_j, sched_ptr, fbi_offs);
@@ -224,6 +227,71 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 	if (ot == 0)
 	{
 
+#if defined(AVX2_LASCHED)
+		/* AVX2: 8 primes side by side, the 8-lane form of the AVX-512 fill
+		   below (helpers in sched-avx2.h).  A lane whose walk has left the
+		   strip (ij >= ij_ub) is frozen by vdone; the group ends when every
+		   lane is done.  The scalar loop after the vector blocks handles the
+		   fewer than 8 primes that remain. */
+		{
+			const __m256i vni = _mm256_set1_epi32(n_i);
+			const __m256i vni_m1 = _mm256_set1_epi32(n_i - 1);
+			const __m256i vL1m1 = _mm256_set1_epi32(L1_SIZE - 1);
+			const __m256i vub = _mm256_set1_epi32(ij_ub);
+			const __m256i vlane = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+			u32_t memsched[8], memij[8];
+
+			while (ij_ptr + 8 <= ij_ptr_ub) {
+				__m256i vri1, vri2, va, vb, vij, vtag, vdone;
+				u32_t mij;
+
+				sched_avx2_load_ri(ri, RI_OFFSET, &vri1, &vri2);
+				va = _mm256_sub_epi32(vni, _mm256_and_si256(vri1, vni_m1));
+				vb = _mm256_sub_epi32(vni, _mm256_and_si256(vri2, vni_m1));
+				vij = _mm256_loadu_si256((const __m256i*)ij_ptr);
+				vtag = _mm256_slli_epi32(_mm256_add_epi32(_mm256_set1_epi32(fbi_offs), vlane), U16_SHIFT);
+				vdone = sched_avx2_ge_epu32(vij, vub);
+				mij = sched_avx2_movemask(vdone) ^ 0xff;
+
+				/* all 8 lanes still in the strip: unrolled stores */
+				while (mij == 0xff) {
+					_mm256_storeu_si256((__m256i*)memsched,
+						_mm256_or_si256(vtag, _mm256_and_si256(vij, vL1m1)));
+					_mm256_storeu_si256((__m256i*)memij, vij);
+					*(sched_ptr[memij[0] >> L1_BITS]++) = memsched[0];
+					*(sched_ptr[memij[1] >> L1_BITS]++) = memsched[1];
+					*(sched_ptr[memij[2] >> L1_BITS]++) = memsched[2];
+					*(sched_ptr[memij[3] >> L1_BITS]++) = memsched[3];
+					*(sched_ptr[memij[4] >> L1_BITS]++) = memsched[4];
+					*(sched_ptr[memij[5] >> L1_BITS]++) = memsched[5];
+					*(sched_ptr[memij[6] >> L1_BITS]++) = memsched[6];
+					*(sched_ptr[memij[7] >> L1_BITS]++) = memsched[7];
+					vij = sched_avx2_step(vij, vdone, vni_m1, va, vb, vri1, vri2);
+					vdone = sched_avx2_ge_epu32(vij, vub);
+					mij = sched_avx2_movemask(vdone) ^ 0xff;
+				}
+				/* some lanes done: store only the active ones */
+				while (mij) {
+					u32_t m = mij;
+					_mm256_storeu_si256((__m256i*)memsched,
+						_mm256_or_si256(vtag, _mm256_and_si256(vij, vL1m1)));
+					_mm256_storeu_si256((__m256i*)memij, vij);
+					while (m) {
+						int id = _tzcnt_u32(m);
+						*(sched_ptr[memij[id] >> L1_BITS]++) = memsched[id];
+						m = _blsr_u32(m);
+					}
+					vij = sched_avx2_step(vij, vdone, vni_m1, va, vb, vri1, vri2);
+					vdone = sched_avx2_ge_epu32(vij, vub);
+					mij = sched_avx2_movemask(vdone) ^ 0xff;
+				}
+				ri += RI_INCR * 8;
+				_mm256_storeu_si256((__m256i*)ij_ptr, _mm256_sub_epi32(vij, vub));
+				ij_ptr += 8;
+				fbi_offs += 8;
+			}
+		}
+#endif
 #if defined(AVX512_LASCHED)
 		__m512i zero = _mm512_set1_epi32(0);
 		__m512i vni = _mm512_set1_epi32(n_i);
@@ -363,6 +431,73 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 		ot_tester = (ot & 1) | ((ot & 2) << (i_bits - 1));
 		ot_mask = n_i | 1;
 
+#if defined(AVX2_LASCHED)
+		/* AVX2: 8 primes side by side, the 8-lane form of the AVX-512 fill
+		   below (helpers in sched-avx2.h).  A lane whose walk has left the
+		   strip (ij >= ij_ub) is frozen by vdone; the group ends when every
+		   lane is done.  The scalar loop after the vector blocks handles the
+		   fewer than 8 primes that remain. */
+		{
+			const __m256i vni = _mm256_set1_epi32(n_i);
+			const __m256i vni_m1 = _mm256_set1_epi32(n_i - 1);
+			const __m256i vL1m1 = _mm256_set1_epi32(L1_SIZE - 1);
+			const __m256i vub = _mm256_set1_epi32(ij_ub);
+			const __m256i vlane = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+			const __m256i vot_tester = _mm256_set1_epi32(ot_tester);
+			const __m256i vot_mask = _mm256_set1_epi32(ot_mask);
+			u32_t memsched[8], memij[8];
+
+			while (ij_ptr + 8 <= ij_ptr_ub) {
+				__m256i vri1, vri2, va, vb, vij, vtag, vdone;
+				u32_t mij;
+
+				sched_avx2_load_ri(ri, RI_OFFSET, &vri1, &vri2);
+				va = _mm256_sub_epi32(vni, _mm256_and_si256(vri1, vni_m1));
+				vb = _mm256_sub_epi32(vni, _mm256_and_si256(vri2, vni_m1));
+				vij = sched_avx2_first_ij(vri1, vri2, vni, vni_m1, vot_mask, vot_tester);
+				vtag = _mm256_slli_epi32(_mm256_add_epi32(_mm256_set1_epi32(fbi_offs), vlane), U16_SHIFT);
+				vdone = sched_avx2_ge_epu32(vij, vub);
+				mij = sched_avx2_movemask(vdone) ^ 0xff;
+
+				/* all 8 lanes still in the strip: unrolled stores */
+				while (mij == 0xff) {
+					_mm256_storeu_si256((__m256i*)memsched,
+						_mm256_or_si256(vtag, _mm256_and_si256(vij, vL1m1)));
+					_mm256_storeu_si256((__m256i*)memij, vij);
+					*(sched_ptr[memij[0] >> L1_BITS]++) = memsched[0];
+					*(sched_ptr[memij[1] >> L1_BITS]++) = memsched[1];
+					*(sched_ptr[memij[2] >> L1_BITS]++) = memsched[2];
+					*(sched_ptr[memij[3] >> L1_BITS]++) = memsched[3];
+					*(sched_ptr[memij[4] >> L1_BITS]++) = memsched[4];
+					*(sched_ptr[memij[5] >> L1_BITS]++) = memsched[5];
+					*(sched_ptr[memij[6] >> L1_BITS]++) = memsched[6];
+					*(sched_ptr[memij[7] >> L1_BITS]++) = memsched[7];
+					vij = sched_avx2_step(vij, vdone, vni_m1, va, vb, vri1, vri2);
+					vdone = sched_avx2_ge_epu32(vij, vub);
+					mij = sched_avx2_movemask(vdone) ^ 0xff;
+				}
+				/* some lanes done: store only the active ones */
+				while (mij) {
+					u32_t m = mij;
+					_mm256_storeu_si256((__m256i*)memsched,
+						_mm256_or_si256(vtag, _mm256_and_si256(vij, vL1m1)));
+					_mm256_storeu_si256((__m256i*)memij, vij);
+					while (m) {
+						int id = _tzcnt_u32(m);
+						*(sched_ptr[memij[id] >> L1_BITS]++) = memsched[id];
+						m = _blsr_u32(m);
+					}
+					vij = sched_avx2_step(vij, vdone, vni_m1, va, vb, vri1, vri2);
+					vdone = sched_avx2_ge_epu32(vij, vub);
+					mij = sched_avx2_movemask(vdone) ^ 0xff;
+				}
+				ri += RI_INCR * 8;
+				_mm256_storeu_si256((__m256i*)ij_ptr, _mm256_sub_epi32(vij, vub));
+				ij_ptr += 8;
+				fbi_offs += 8;
+			}
+		}
+#endif
 #if defined(AVX512_LASCHED)
 		__m512i vot_tester = _mm512_set1_epi32(ot_tester);
 		__m512i vot_mask = _mm512_set1_epi32(ot_mask);

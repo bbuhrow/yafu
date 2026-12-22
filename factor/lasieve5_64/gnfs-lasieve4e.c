@@ -1143,9 +1143,13 @@ int main(int argc, char** argv)
 #endif
 
         if (p == avx_list_start)
-            *base_end = '\0';          /* no AVX-512 features: undo ",avx-512 " */
+            p = base_end;              /* no AVX-512 features: undo ",avx-512 " */
         else
-            p[-1] = '\0';              /* trim the trailing comma */
+            p--;                       /* trim the trailing comma */
+        *p = '\0';
+#ifdef AVX2_LASCHED
+        p += sprintf(p, ",avx2 lasched");
+#endif
 
         if (verbose) { /* first rudimentary test of automatic $Rev reporting */
             fprintf(stderr, "gnfs-lasieve4I%de (%s): L1_BITS=%d sizebits_shift=%d\n",

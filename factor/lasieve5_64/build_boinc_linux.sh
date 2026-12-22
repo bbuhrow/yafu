@@ -1,12 +1,14 @@
 #!/bin/sh
 # Build the Linux x86_64 BOINC sievers gnfs-lasieve4I{14,15,16}e.
 #
-# Each siever is built in two flavours:
+# Each siever is built in three flavours:
 #   generic  -march=x86-64    -mtune=generic             (any x86_64 CPU)
+#   avx2     -march=x86-64-v3 -mtune=generic AVX2_ALL=1   (AVX2, BMI1/2, FMA, ...)
 #   avx512   -march=x86-64-v4 -mtune=generic AVX512_ALL=1 (AVX-512 F/BW/CD/DQ/VL)
-# and the two are then linked into ONE executable that picks the AVX-512 or
-# generic code path at startup (see cpu_dispatch.c; --cpu=auto|generic|avx512
-# overrides the choice).  That combined executable is the deliverable.
+# and the three are then linked into ONE executable that picks the best code
+# path the CPU can run at startup (see cpu_dispatch.c;
+# --cpu=auto|generic|avx2|avx512 overrides the choice).  That combined
+# executable is the deliverable.
 #
 # Run on CentOS 7 (glibc 2.17) with GCC 11 from devtoolset-11, for example in
 # the quay.io/pypa/manylinux2014_x86_64 container, so that the executables run
@@ -19,7 +21,7 @@
 #
 # Output (all stripped):
 #   <outdir>/gnfs-lasieve4I<n>e              combined, dispatching executables
-#   <outdir>/{generic,avx512}/...            single-flavour builds, for testing
+#   <outdir>/{generic,avx2,avx512}/...       single-flavour builds, for testing
 #
 # Each flavour is built in its own copy of this directory under
 # <outdir>/build/<flavour>, so the source tree (which carries prebuilt Linux
@@ -28,9 +30,10 @@
 # Combining works as in build_boinc_windows.sh: the Makefile's
 # gnfs-lasieve4I<n>e.ro target partially links each flavour (everything but
 # GMP, BOINC and the C runtime) into one relocatable object.  The generic
-# copy's main is renamed lasieve_main_generic; in the AVX-512 copy every
-# global symbol it defines is prefixed avx512_ (main becomes
-# lasieve_main_avx512), so the two copies share nothing but the libraries.
+# copy's main is renamed lasieve_main_generic; in the AVX2 and AVX-512 copies
+# every global symbol they define is prefixed avx2_ / avx512_ (main becomes
+# lasieve_main_avx2 / lasieve_main_avx512), so the copies share nothing but
+# the libraries.
 # GMP is one shared copy; it dispatches on the CPU by itself.  ELF keeps a
 # common symbol's alignment in the symbol itself, so the MinGW .drectve fixup
 # isn't needed here.
@@ -94,35 +97,44 @@ build_flavour() {
     echo "    $(grep -c 'warning:' "$bdir/build.log") compiler warnings"
 }
 
+# Rename every global symbol a flavour's relocatable object defines (nm
+# types in upper case, except U = undefined) with the prefix <flavour>_,
+# and its main to lasieve_main_<flavour>.
+prefix_flavour() {
+    f=$1; s=$2; c="$OUT/build/combined"
+    nm -g "$OUT/build/$f/gnfs-lasieve4I${s}e.ro" |
+        awk 'NF >= 3 && $(NF-1) ~ /^[A-TV-Z]$/ { print $NF }' | sort -u |
+        awk -v f="$f" '$1 == "main" { print "main lasieve_main_" f; next }
+             { print $1 " " f "_" $1 }' > "$c/${f}_I$s.map"
+    objcopy --redefine-syms="$c/${f}_I$s.map" \
+        "$OUT/build/$f/gnfs-lasieve4I${s}e.ro" "$c/${f}_I$s.ro"
+    echo "    I$s: $(wc -l < "$c/${f}_I$s.map") $f symbols renamed"
+}
+
 combine() {
     s=$1
     c="$OUT/build/combined"
-    g="$c/generic_I$s.ro"; a="$c/avx512_I$s.ro"
+    g="$c/generic_I$s.ro"
     objcopy --redefine-sym main=lasieve_main_generic \
         "$OUT/build/generic/gnfs-lasieve4I${s}e.ro" "$g"
-    # every global symbol the AVX-512 copy defines (nm types in upper case,
-    # except U = undefined)
-    nm -g "$OUT/build/avx512/gnfs-lasieve4I${s}e.ro" |
-        awk 'NF >= 3 && $(NF-1) ~ /^[A-TV-Z]$/ { print $NF }' | sort -u |
-        awk '$1 == "main" { print "main lasieve_main_avx512"; next }
-             { print $1 " avx512_" $1 }' > "$c/avx512_I$s.map"
-    objcopy --redefine-syms="$c/avx512_I$s.map" \
-        "$OUT/build/avx512/gnfs-lasieve4I${s}e.ro" "$a"
-    g++ $STATIC_RT -o "$c/gnfs-lasieve4I${s}e" "$c/cpu_dispatch.o" "$g" "$a" \
+    prefix_flavour avx2 "$s"
+    prefix_flavour avx512 "$s"
+    g++ $STATIC_RT -o "$c/gnfs-lasieve4I${s}e" "$c/cpu_dispatch.o" "$g" \
+        "$c/avx2_I$s.ro" "$c/avx512_I$s.ro" \
         "$GMP_PREFIX/lib/libgmp.a" -L"$BOINC_PREFIX/lib" -lboinc_api -lboinc -lpthread -lm
     strip -o "$OUT/gnfs-lasieve4I${s}e" "$c/gnfs-lasieve4I${s}e"
-    echo "    I$s: $(wc -l < "$c/avx512_I$s.map") AVX-512 symbols renamed"
 }
 
-# EXTRA_MAKE: additional make variables for both flavours, for experiments,
+# EXTRA_MAKE: additional make variables for all flavours, for experiments,
 # e.g. EXTRA_MAKE="AVX512_TDSCHED=1 LASTATS=1".  Pair it with an outdir
 # argument so the experimental build doesn't overwrite boinc-linux/.
-build_flavour generic ARCH=x86-64 TUNE=generic $EXTRA_MAKE
+build_flavour generic ARCH=x86-64    TUNE=generic $EXTRA_MAKE
+build_flavour avx2    ARCH=x86-64-v3 TUNE=generic AVX2_ALL=1 $EXTRA_MAKE
 build_flavour avx512  ARCH=x86-64-v4 TUNE=generic AVX512_ALL=1 $EXTRA_MAKE
 
 echo "=== combined"
 rm -rf "$OUT/build/combined"; mkdir -p "$OUT/build/combined"
-# baseline x86-64: the dispatcher runs before either copy is chosen
+# baseline x86-64: the dispatcher runs before any copy is chosen
 gcc -O2 -Wall -march=x86-64 -mtune=generic -c -o "$OUT/build/combined/cpu_dispatch.o" \
     "$SRC/cpu_dispatch.c"
 for s in $SIZES; do combine "$s"; done
@@ -133,7 +145,7 @@ for s in $SIZES; do combine "$s"; done
 # GLIBC_MAX.
 echo "=== run-time requirements"
 fail=0
-for f in "$OUT"/gnfs-lasieve4I*e "$OUT"/generic/gnfs-lasieve4I*e "$OUT"/avx512/gnfs-lasieve4I*e; do
+for f in "$OUT"/gnfs-lasieve4I*e "$OUT"/generic/gnfs-lasieve4I*e "$OUT"/avx2/gnfs-lasieve4I*e "$OUT"/avx512/gnfs-lasieve4I*e; do
     needed=$(objdump -p "$f" | awk '/NEEDED/ { printf " %s", $2 }')
     newest=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
     other=$(objdump -T "$f" | grep -oE '\((GLIBCXX|CXXABI|GCC)_[0-9.]*\)' | sort -u | tr '\n' ' ')
@@ -154,4 +166,4 @@ for f in "$OUT"/gnfs-lasieve4I*e "$OUT"/generic/gnfs-lasieve4I*e "$OUT"/avx512/g
 done
 [ $fail -eq 0 ] || exit 1
 
-ls -l "$OUT"/gnfs-lasieve4I*e "$OUT"/generic/gnfs-lasieve4I*e "$OUT"/avx512/gnfs-lasieve4I*e
+ls -l "$OUT"/gnfs-lasieve4I*e "$OUT"/generic/gnfs-lasieve4I*e "$OUT"/avx2/gnfs-lasieve4I*e "$OUT"/avx512/gnfs-lasieve4I*e

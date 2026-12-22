@@ -52,6 +52,12 @@
 #   AVX512_SIEVE1     AVX-512 sieve pass 1
 #   AVX512_TDS0       AVX-512 TDS0
 #   AVX512_SIEVE_SEARCH  AVX-512 sieve search
+#
+# AVX2 feature flags (set individually or use AVX2_ALL=1 for all; need
+# ARCH=x86-64-v3):
+#   AVX2_ALL          Enable all AVX2 paths
+#   AVX2_LASCHED      AVX2 scheduler (lasched + medsched, 8 lanes; also
+#                     forwarded to asm/)
 #   LASTATS           Gather statistics
 #   L1_BITS           log2 of the sieve block (default 15 = 32 KB; try 16)
 #   SCHED_SHIFT       shift applied to schedule_sizebits (default per platform)
@@ -190,6 +196,18 @@ ifeq ($(AVX512_TD),1)
         CFLAGS    += -DAVX512_TD
         ASM_FLAGS += AVX512_TD=1
     endif
+endif
+
+# --- AVX2 feature flags (the x86-64-v3 flavour) -----------------------------
+# Need a compiler target with AVX2 and BMI1 (ARCH=x86-64-v3).  AVX2_ALL=1
+# turns on every AVX2 path; the individual flags are for experiments.
+ifeq ($(AVX2_LASCHED),1)
+    CFLAGS    += -DAVX2_LASCHED
+    ASM_FLAGS += AVX2_LASCHED=1
+endif
+ifeq ($(AVX2_ALL),1)
+    CFLAGS    += -DAVX2_LASCHED
+    ASM_FLAGS += AVX2_LASCHED=1
 endif
 
 # Opt-in; see the note above AVX512_ALL.
