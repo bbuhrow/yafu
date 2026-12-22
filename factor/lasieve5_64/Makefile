@@ -214,17 +214,26 @@ ifeq ($(MPQS),1)
     CFLAGS += -DGGNFS_MPQS
 endif
 
+# AVX512_TDSCHED=0 leaves the gather-based trial-division bucket re-scan out
+# of AVX512_ALL.  It was measured slower than the scalar re-scan on Cascade
+# Lake (I14 reference job: TD 3.4 s against 2.3 s).
+ifeq ($(AVX512_TDSCHED),0)
+    AVX512_TDSCHED_FLAG :=
+else
+    AVX512_TDSCHED_FLAG := -DAVX512_TDSCHED
+endif
+
 ifeq ($(AVX512_ALL),1)
     ifeq ($(COMPILER_FAMILY),icc)
         CFLAGS    += -DUSE_AVX512F -DAVX512_LASIEVE_SETUP -DAVX512_LASCHED \
                      -DAVX512_TD -DAVX512_ECM -DAVX512_SIEVE1 \
-                     -DAVX512_SIEVE_SEARCH -DAVX512_TDS0 -DAVX512_TDSCHED
+                     -DAVX512_SIEVE_SEARCH -DAVX512_TDS0 $(AVX512_TDSCHED_FLAG)
         ASM_FLAGS += AVX512_TD=1
     else
         # gcc / clang: all AVX-512 paths except TD (which requires ICC codegen)
         CFLAGS    += -DAVX512_LASIEVE_SETUP -DAVX512_ECM -DAVX512_LASCHED \
                      -DAVX512_SIEVE1 -DAVX512_SIEVE_SEARCH \
-                     -DAVX512_TDS0 -DAVX512_TDSCHED
+                     -DAVX512_TDS0 $(AVX512_TDSCHED_FLAG)
     endif
     ASM_FLAGS += AVX512_LASCHED=1
 endif
