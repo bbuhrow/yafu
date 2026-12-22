@@ -122,6 +122,15 @@ else
     M4_OS_DEF := -Dlinux=1
 endif
 
+# Sieve block size: L1_BITS=16 (from the top-level Makefile) goes to both the
+# C compiles (-DL1_BITS) and every m4 expansion (-Dl1_bits).  Unset means the
+# defaults in siever-config.h and ls-defs.asm, 15.
+L1_BITS ?=
+ifneq ($(L1_BITS),)
+    M4_OS_DEF += -Dl1_bits=$(L1_BITS)
+    CFLAGS    += -DL1_BITS=$(L1_BITS)
+endif
+
 # Generate ls-defs-os.asm: a copy of ls-defs.asm with all three OS define()
 # calls silenced.  The sed expressions only match bare define() at line start
 # (no leading dnl), so running this against an already-patched file is safe.

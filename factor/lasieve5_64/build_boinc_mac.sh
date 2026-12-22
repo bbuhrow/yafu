@@ -101,14 +101,16 @@ build_flavour() {
     echo "    $(grep -c 'warning:' "$bdir/build.log") compiler warnings"
 }
 
+# EXTRA_MAKE: additional make variables for both architectures, for
+# experiments, e.g. EXTRA_MAKE="L1_BITS=16".  Pair it with an outdir argument.
 for arch in $ARCHS; do
     case $arch in
         x86_64) build_flavour x86_64-generic "$X86_64_PREFIX" x86_64 \
                     "-arch x86_64 -mmacosx-version-min=$MACOS_MIN_X86_64" \
-                    ARCH=penryn TUNE=generic ;;
+                    ARCH=penryn TUNE=generic $EXTRA_MAKE ;;
         arm64)  build_flavour arm64-generic "$ARM64_PREFIX" arm64 \
                     "-arch arm64 -mmacosx-version-min=$MACOS_MIN_ARM64" \
-                    ARCH= TUNE= ;;
+                    ARCH= TUNE= $EXTRA_MAKE ;;
     esac
 done
 

@@ -27,7 +27,13 @@ void bzero(void*,size_t);
 int psp(mpz_t n);
 
 
+/* log2 of the sieve block in bytes: 15 is the 32 KB L1D of most x86 CPUs.
+   Overridable with -DL1_BITS=16 (Makefile knob L1_BITS=16) for the 48 KB
+   and larger L1D caches; asm/ls-defs.asm must get the same value, which the
+   Makefiles arrange. */
+#ifndef L1_BITS
 #define L1_BITS 15
+#endif
 #define ULONG_RI
 typedef unsigned u32_t;
 typedef int i32_t;

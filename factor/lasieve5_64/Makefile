@@ -53,6 +53,7 @@
 #   AVX512_TDS0       AVX-512 TDS0
 #   AVX512_SIEVE_SEARCH  AVX-512 sieve search
 #   LASTATS           Gather statistics
+#   L1_BITS           log2 of the sieve block (default 15 = 32 KB; try 16)
 #   MPQS              Enable MPQS
 #
 # Standalone usage examples:
@@ -209,6 +210,15 @@ endif
 
 ifeq ($(LASTATS),1)
     CFLAGS += -DGATHER_STAT
+endif
+
+# L1_BITS=16: 64 KB sieve block instead of 32 KB (asm/siever-config.h and
+# asm/ls-defs.asm default to 15).  Forwarded to asm/ so the m4-generated
+# line sievers and schedulers use the same block size as the C code.
+L1_BITS ?=
+ifneq ($(L1_BITS),)
+    CFLAGS    += -DL1_BITS=$(L1_BITS)
+    ASM_FLAGS += L1_BITS=$(L1_BITS)
 endif
 
 ifeq ($(MPQS),1)
