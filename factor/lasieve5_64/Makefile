@@ -231,6 +231,17 @@ ifeq ($(SETUP_REDC),selftest)
     CFLAGS += -DSETUP_REDC_SELFTEST
 endif
 
+# RI_ASM=1: las-style inline-asm lattice reduction in get_recurrence_info
+# (recurrence6.c, x86-64 only; faster only on CPUs with a slow integer
+# divider such as Cascade Lake, slower on Zen 4). RI_ASM=selftest builds
+# it and checks every result against the plain loop.
+ifeq ($(RI_ASM),1)
+    CFLAGS += -DUSE_RI_ASM
+endif
+ifeq ($(RI_ASM),selftest)
+    CFLAGS += -DUSE_RI_ASM -DRI_SELFTEST
+endif
+
 # L1_BITS=16: 64 KB sieve block instead of 32 KB (asm/siever-config.h and
 # asm/ls-defs.asm default to 15).  Forwarded to asm/ so the m4-generated
 # line sievers and schedulers use the same block size as the C code.

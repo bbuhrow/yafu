@@ -34,6 +34,131 @@
 
 static u32_t A, A_bits, ub;
 
+/* The reduction loop of get_recurrence_info: Euclid on (r, p) with the
+   cofactors s, t, stopped as soon as b or c drops below A, then one
+   partial step.  s*c + t*b = p throughout (each step changes one vector
+   by a multiple of the other), and A <= p, so all four values fit in
+   32 bits for any p and the loop is done in 32 bits for every I_bits;
+   only the post-processing of the I16 siever needs 64 bits (see there).
+   Measured on a Xeon Gold 6230, 81 -> 60 ns per prime for the I16
+   loop that used 64-bit divisions before (OPTIMIZATION_PLAN.md item 2b);
+   results are identical. */
+static inline void ri_reduce_c(u32_t p, u32_t r, u32_t* B, u32_t* S, u32_t* C, u32_t* T)
+{
+    u32_t b = r, s = 1, c = p, t = 0, k;
+    for (;;) {
+        if (b < A) { k = (c - A) / b + 1; t += k * s; c -= k * b; break; }
+        k = c / b; c = c % b; t += k * s;
+        if (c < A) { k = (b - A) / c + 1; s += k * t; b -= k * c; break; }
+        k = b / c; b = b % c; s += k * t;
+    }
+    *B = b; *S = s; *C = c; *T = t;
+}
+
+#if defined(__x86_64__) && defined(__GNUC__) && defined(USE_RI_ASM)
+/* Opt-in (make RI_ASM=1), not the default: the same reduction as
+   cado-nfs's las does it (sieve/las-reduce-plattice-production-asm.hpp,
+   with mi0 = c, j0 = t, i1 = b, j1 = s and I = A).  Both vectors live
+   packed in one 64-bit register each, u0 = (-t : c) and u1 = (s : b), so
+   that one 64-bit subtraction is a whole step c -= b, t += s.  The
+   quotients are small most of the time (about 45% are 1, 17% are 2, 9%
+   are 3), so up to six steps are done by subtraction with conditional
+   moves, and a division is used only when 6*b <= c (the 32-bit product
+   6*b can wrap only when the quotient is at most 5, and a wrap then
+   merely selects the division).
+   This pays only where the integer divider is slow: on a Xeon Gold 6230
+   (Cascade Lake) 49 against 59 ns per prime, Sieve-Change -6% (I14) and
+   -13% (I16) in the generic siever; on a Ryzen 7 8745HS (Zen 4) it is
+   26 against 19 ns and Sieve-Change +15%, and no smaller subtraction cap
+   beats the plain loop there (OPTIMIZATION_PLAN.md item 2b).  The CPUs
+   that run the generic flavour mostly have fast dividers, so the plain
+   loop is the default. */
+static inline void ri_reduce_asm(u32_t p, u32_t r, u32_t* B, u32_t* S, u32_t* C, u32_t* T)
+{
+    u64_t u0 = (u64_t)p;                   /* (-t : c), t = 0 */
+    u64_t u1 = ((u64_t)1 << 32) | r;       /* (s : b),  s = 1 */
+    u64_t branch;                          /* 0: left by b < A; A: left by c < A */
+    u32_t b, s, c, t, k;
+#define RI_SUB_1 "movq %[u0], %%rdx\n subq %[u1], %[u0]\n cmpl %k[u1], %%edx\n cmovb %%rdx, %[u0]\n"
+#define RI_SUB_2 "movq %[u1], %%rdx\n subq %[u0], %[u1]\n cmpl %k[u0], %%edx\n cmovb %%rdx, %[u1]\n"
+    __asm__ volatile(
+        ".p2align 4,0x90\n"
+        "0:\n"                                  /* reduce u0 by u1 while b >= A */
+        "xorl %k[branch], %k[branch]\n"
+        "cmpl %k[u1], %k[I]\n"
+        "ja 9f\n"
+        "leal (%k[u1], %k[u1], 2), %%edx\n"      /* 6*b <= c: divide */
+        "shl $1, %%edx\n"
+        "cmpl %k[u0], %%edx\n"
+        "jbe 2f\n"
+        "subq %[u1], %[u0]\n"                   /* quotient >= 1: first step unconditional */
+        RI_SUB_1 RI_SUB_1 RI_SUB_1 RI_SUB_1 RI_SUB_1
+        "1:\n"                                  /* reduce u1 by u0 while c >= A */
+        "movl %k[I], %k[branch]\n"
+        "cmpl %k[u0], %k[I]\n"
+        "ja 9f\n"
+        "leal (%k[u0], %k[u0], 2), %%edx\n"
+        "shl $1, %%edx\n"
+        "cmpl %k[u1], %%edx\n"
+        "jbe 3f\n"
+        "subq %[u0], %[u1]\n"
+        RI_SUB_2 RI_SUB_2 RI_SUB_2 RI_SUB_2 RI_SUB_2
+        "jmp 0b\n"
+        "3:\n"                                  /* u1 -= (b/c) * u0 */
+        "xorl %%edx, %%edx\n"
+        "movl %k[u1], %%eax\n"
+        "divl %k[u0]\n"                         /* eax = b/c, edx = b%c */
+        "shr $32, %[u1]\n"                      /* u1 = s */
+        "shl $32, %%rdx\n"
+        "shld $32, %[u0], %q[branch]\n"         /* branch = -t */
+        "imull %k[branch], %%eax\n"
+        "subl %%eax, %k[u1]\n"                  /* s += k*t */
+        "shld $32, %%rdx, %[u1]\n"              /* u1 = (s : b%c) */
+        "jmp 0b\n"
+        "2:\n"                                  /* u0 -= (c/b) * u1 */
+        "xorl %%edx, %%edx\n"
+        "movl %k[u0], %%eax\n"
+        "divl %k[u1]\n"
+        "shr $32, %[u0]\n"
+        "shl $32, %%rdx\n"
+        "shld $32, %[u1], %q[branch]\n"         /* branch = s */
+        "imull %k[branch], %%eax\n"
+        "subl %%eax, %k[u0]\n"                  /* -t -= k*s */
+        "shld $32, %%rdx, %[u0]\n"
+        "jmp 1b\n"
+        "9:\n"
+        : [branch] "=&r"(branch), [u0] "+r"(u0), [u1] "+r"(u1)
+        : [I] "r"(A)
+        : "eax", "edx", "cc");
+#undef RI_SUB_1
+#undef RI_SUB_2
+    b = (u32_t)u1; s = (u32_t)(u1 >> 32); c = (u32_t)u0; t = (u32_t)0 - (u32_t)(u0 >> 32);
+    /* the partial last step of the classical loop */
+    if ((u32_t)branch == 0) { k = (c - A) / b + 1; t += k * s; c -= k * b; }
+    else { k = (b - A) / c + 1; s += k * t; b -= k * c; }
+    *B = b; *S = s; *C = c; *T = t;
+}
+#endif
+
+/* RI_REDUCE: the reduction into the caller's b, s, c, t (u32 or u64).
+   make RI_ASM=selftest uses the asm core and also runs the plain loop,
+   aborting on any difference; the stderr log then counts the agreements. */
+#if defined(__x86_64__) && defined(__GNUC__) && defined(USE_RI_ASM)
+#ifdef RI_SELFTEST
+#define RI_REDUCE { u32_t b_, s_, c_, t_, b2_, s2_, c2_, t2_; static u64_t calls = 0; \
+        ri_reduce_asm(p, r, &b_, &s_, &c_, &t_); ri_reduce_c(p, r, &b2_, &s2_, &c2_, &t2_); \
+        if (b_ != b2_ || s_ != s2_ || c_ != c2_ || t_ != t2_) \
+            Schlendrian("ri_reduce_asm p=%u r=%u: %u %u %u %u vs plain %u %u %u %u\n", \
+                p, r, b_, s_, c_, t_, b2_, s2_, c2_, t2_); \
+        if (++calls % 50000000 == 0) fprintf(stderr, "ri_reduce_asm: %llu calls, all agree\n", (unsigned long long)calls); \
+        b = b_; s = s_; c = c_; t = t_; }
+#else
+#define RI_REDUCE { u32_t b_, s_, c_, t_; ri_reduce_asm(p, r, &b_, &s_, &c_, &t_); b = b_; s = s_; c = c_; t = t_; }
+#endif
+#else
+#define RI_REDUCE { u32_t b_, s_, c_, t_; ri_reduce_c(p, r, &b_, &s_, &c_, &t_); b = b_; s = s_; c = c_; t = t_; }
+#endif
+
 void rec_info_init(u32_t A1, u32_t ub1)
 {
     u32_t aa;
@@ -44,6 +169,8 @@ void rec_info_init(u32_t A1, u32_t ub1)
     // the looser bound on ub will work (so far) with -J 16 if the 
     // intermediate calculations are performed with u64's instead
     // of u32's.  We use these new calculations only when I=16
+    // (the post-processing after the reduction loop; the loop itself
+    // is 32-bit for every I, see ri_reduce_c)
     if (ub1 > (USHRT_MAX / 2 + 2))  //(USHRT_MAX / 4 + 1)
         complain("Recurrence init: ub=%u exceeds %u\n", ub1, (USHRT_MAX / 2 + 2));
     if (ub1 < 2)
@@ -81,36 +208,7 @@ u32_t get_recurrence_info(u32_t* res_ptr, u32_t p, u32_t r, u32_t FBsize)
         goto done;
     }
 
-    {
-        b = r;
-        s = 1;
-        c = p;
-        t = 0;
-        for (;;) {
-            u64_t k;
-
-            if (b < A) {
-
-                k = (c - A) / b + 1;
-                t += k * s;
-                c -= k * b;
-                break;
-            }
-            k = c / b;
-            c = c % b;
-            t += k * s;
-            if (c < A) {
-
-                k = (b - A) / c + 1;
-                s += k * t;
-                b -= k * c;
-                break;
-            }
-            k = b / c;
-            b = b % c;
-            s += k * t;
-        }
-    }
+    RI_REDUCE
 
     {
         i64_t d;
@@ -178,36 +276,7 @@ u32_t get_recurrence_info(u32_t* res_ptr, u32_t p, u32_t r, u32_t FBsize)
 #if 0 //def HAVE_ASM_GETBC
     asm_getbc(r, p, A, &b, &s, &c, &t);
 #else
-    {
-        b = r;
-        s = 1;
-        c = p;
-        t = 0;
-        for (;;) {
-            u32_t k;
-
-            if (b < A) {
-
-                k = (c - A) / b + 1;
-                t += k * s;
-                c -= k * b;
-                break;
-            }
-            k = c / b;
-            c = c % b;
-            t += k * s;
-            if (c < A) {
-
-                k = (b - A) / c + 1;
-                s += k * t;
-                b -= k * c;
-                break;
-            }
-            k = b / c;
-            b = b % c;
-            s += k * t;
-        }
-    }
+    RI_REDUCE
 #endif
 
 #if 0
