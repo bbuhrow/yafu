@@ -13,7 +13,10 @@ Selection:
                  the CPU has everything the x86-64-v4 build uses AND the OS
                  saves the AVX-512 register state; else AVX2 if the CPU has
                  everything the x86-64-v3 build uses and the OS saves the
-                 AVX (YMM) state; else generic.
+                 AVX (YMM) state; else generic.  Exception: on the Intel
+                 generations where the AVX-512 copy was measured slower
+                 than the AVX2 copy (avx512_slower_than_avx2 below), auto
+                 takes the AVX2 copy; --cpu=avx512 still forces AVX-512.
   --cpu=generic  always the generic code.
   --cpu=avx2     the AVX2 code; refused (generic used instead, with a
                  message) if the CPU or OS cannot run it.
@@ -106,6 +109,47 @@ static const char *avx512_unavailable(void)
     return NULL;
 }
 
+/* Intel generations on which the AVX-512 copy runs slower than the AVX2
+   copy, by CPUID family 6 display model.  Measured 2026-12-22 on the
+   I14 reference job and two I16 jobs, runs alone and alternating: Xeon
+   Gold 6230 (Cascade Lake, model 85) avx2 32.7 s vs avx512 35.6 s at I14,
+   151.8 vs 161.2 s on a 16e job; Xeon Gold 6526Y (Emerald Rapids, model
+   207) avx2 ahead by 3-5 % on every job.  The flavours differ only in the
+   bucket fill, the sieve pass, ECM and two trial-division helpers; the fill
+   is scattered scalar stores, which 16 lanes do not help and the lower
+   clock Intel cores run at under 512-bit instructions slows directly.  On
+   Zen 4 (512-bit double-pumped at full clock) the AVX-512 copy wins, so
+   AMD is not touched.  Models:
+     85  Skylake-SP, Cascade Lake, Cooper Lake, Skylake-X (W-2200)   measured
+     143 Sapphire Rapids: the same core as 207, one refresh earlier  inferred
+     207 Emerald Rapids                                                measured
+   Other Intel AVX-512 generations (Ice Lake 106/126, Tiger Lake 140/141,
+   Rocket Lake 167, Granite Rapids 173) are not measured and keep AVX-512.
+   Returns the model number if the rule applies, else 0. */
+static unsigned int avx512_slower_than_avx2(void)
+{
+    unsigned int a, b, c, d, family, model;
+    char vendor[13];
+
+    __cpuid(0, a, b, c, d);
+    memcpy(vendor, &b, 4);
+    memcpy(vendor + 4, &d, 4);
+    memcpy(vendor + 8, &c, 4);
+    vendor[12] = 0;
+    if (strcmp(vendor, "GenuineIntel") != 0)
+        return 0;
+    __cpuid(1, a, b, c, d);
+    family = (a >> 8) & 0xf;
+    model = (a >> 4) & 0xf;
+    if (family == 6 || family == 15)
+        model |= ((a >> 16) & 0xf) << 4;        /* extended model */
+    if (family != 6)
+        return 0;
+    if (model == 85 || model == 143 || model == 207)
+        return model;
+    return 0;
+}
+
 static void set_note(const char *note)
 {
 #ifdef _WIN32
@@ -125,6 +169,7 @@ int main(int argc, char **argv)
     const char *no512, *no2;
     char note[240], how[80];
     int i, j, best, use;
+    unsigned int slow512;
 
     /* take out every --cpu=... (the last one wins) */
     for (i = j = 1; i < argc; i++) {
@@ -140,6 +185,7 @@ int main(int argc, char **argv)
     no512 = avx512_unavailable();
     no2 = avx2_unavailable();
     best = no512 == NULL ? PATH_AVX512 : no2 == NULL ? PATH_AVX2 : PATH_GENERIC;
+    slow512 = best == PATH_AVX512 ? avx512_slower_than_avx2() : 0;
 
     if (strcasecmp(want, "generic") == 0) {
         use = PATH_GENERIC;
@@ -162,13 +208,16 @@ int main(int argc, char **argv)
                      "cpu path: %s (--cpu=avx512 refused: %s)", path_name[use], no512);
     }
     else {
-        use = best;
+        use = slow512 ? PATH_AVX2 : best;
         if (strcasecmp(want, "auto") == 0)
             snprintf(how, sizeof(how), "auto");
         else
             snprintf(how, sizeof(how), "unknown --cpu=%.30s, using auto", want);
         if (use == PATH_AVX512)
             snprintf(note, sizeof(note), "cpu path: avx512 (%s)", how);
+        else if (slow512)
+            snprintf(note, sizeof(note),
+                     "cpu path: avx2 (%s: Intel model %u, where the avx512 copy runs slower)", how, slow512);
         else if (use == PATH_AVX2)
             snprintf(note, sizeof(note), "cpu path: avx2 (%s: %s)", how, no512);
         else
