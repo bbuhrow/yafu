@@ -369,7 +369,7 @@ recurrence6I%.o: recurrence6.c recurrence6.h if.h asm/siever-config.h asm/setup-
 gnfs-lasieve4eI%.o: gnfs-lasieve4e.c if.h primgen32.h asm/32bit.h redu2.h \
 	recurrence6.h fbgen.h real-poly-aux.h gmp-aux.h asm/medsched.h \
 	asm/siever-config.h lasieve-prepn.h input-poly.h asm/lasched.h \
-	strategy.h
+	strategy.h lasieve-sym.h
 	$(CC) $(CFLAGS) -c -DI_bits=$* -o $@ $<
 
 gnfs-lasieve4fI%.o: gnfs-lasieve4f.c if.h primgen32.h asm/32bit.h redu2.h \
