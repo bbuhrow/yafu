@@ -1124,7 +1124,7 @@ int main(int argc, char** argv)
                 else append_output = 1;
                 break;
             case'x':
-                sym_enabled = 0;   /* no shared algebraic sieve for symmetric polynomials */
+                sym_enabled = 0;   /* no shared algebraic sieve for symmetric polynomials (lasieve-sym.h) */
                 break;
             case'h':
                 Usage(argv[0]);
@@ -1381,7 +1381,7 @@ int main(int argc, char** argv)
                         sigma = (float)atof(value);
                     }
                     else if (strncmp(token, "sym:", 4) == 0) {
-                        sym_enabled = atoi(value) != 0;
+                        sym_enabled = atoi(value) != 0;   /* 1 forces it on (also at I16), 0 off */
                     }
                     else if (strncmp(token, "q0:", 3) == 0) {
                         first_spq = atoll(value);

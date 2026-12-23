@@ -78,7 +78,15 @@
    trial_divide.  Without a symmetric polynomial, with -x (job file:
    sym: 0), or with the special q on the rational side, nothing here runs
    and the output is unchanged.  With it, the relations are the same apart
-   from the lost column; their order in the output changes. */
+   from the lost column; their order in the output changes.
+
+   Default: on below I16, off from I16 up unless the job file says sym: 1.
+   The extra members' rational-side state grows with the factor base
+   (50 MB at lim 40M, 221 MB at lim 250M), while what the sharing saves,
+   the algebraic sieve, shrinks against the rest of the work as I grows: at
+   I14 it is -15 to -17 % of wall for orbits of 2 everywhere; on a 16e job
+   at lim 250M it was -10 % on a Xeon Gold 6230 and nothing on Zen 4 and
+   Apple arm64 (2026-12-22). */
 
 #define SYM_SIDE ALGEBRAIC_SIDE   /* the symmetric side; the special q must be on it */
 #define SYM_OTHER (1 - SYM_SIDE)
@@ -94,7 +102,7 @@
 #endif
 
 static u32_t sym_kind = 0;          /* SYM_EVEN | SYM_RECIP of the algebraic polynomial, 0: none / not used */
-static int sym_enabled = 1;         /* -x or "sym: 0" in the job file turns the sharing off */
+static int sym_enabled = -1;        /* -1 default (on below I16), 0 off (-x, "sym: 0"), 1 on ("sym: 1") */
 static int sym_active = 0;          /* the orbit being sieved has more than one member */
 static u32_t sym_nmem = 1;          /* members of the orbit being sieved (1 when not active) */
 static u32_t sym_cur = 0;           /* the member whose state is loaded */
@@ -199,9 +207,16 @@ static void sym_detect(void)
         if (mpz_cmp(poly[SYM_SIDE][k], poly[SYM_SIDE][d - k]) != 0) recip = 0;
     /* c_k = -c_(d-k) would force f(1) = 0: reducible, never an NFS polynomial; not looked for */
     if (!even && !recip) return;
-    if (!sym_enabled) {
+    if (sym_enabled == 0) {
         logbook(0, "Symmetric algebraic polynomial (%s%s), sharing turned off\n",
             even ? "even" : "", recip ? (even ? ", reciprocal" : "reciprocal") : "");
+        return;
+    }
+    if (sym_enabled < 0 && I_bits >= 16) {
+        logbook(0, "Symmetric algebraic polynomial (%s%s): the shared algebraic sieve is off by default at I%u "
+            "(it costs about 12 bytes per rational factor base prime per extra root and gains little here); "
+            "\"sym: 1\" in the job file turns it on\n",
+            even ? "even" : "", recip ? (even ? ", reciprocal" : "reciprocal") : "", (unsigned)I_bits);
         return;
     }
     if (recip && fabs((double)sigma - 1.0) > 1e-3) {
