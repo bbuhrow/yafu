@@ -332,16 +332,21 @@ class: the one executable serves every x86_64 Linux host.
 server, then register it from the project directory:
 
 ```sh
-tar cf - -C boinc-linux/apps . | ssh boincadm@escatter11 'cd ~/projects/nfs/apps && tar xpf -'
-ssh boincadm@escatter11 'cd ~/projects/nfs/apps && find . -path "*/1.61/*" -name "._*" -delete'
+COPYFILE_DISABLE=1 tar cf - -C boinc-linux/apps . | ssh boincadm@escatter11 'cd ~/projects/nfs/apps && tar xpf -'
+ssh boincadm@escatter11 'cd ~/projects/nfs/apps && find . -name "._*" -type f -print -delete'
 ssh boincadm@escatter11 'cd ~/projects/nfs && bin/update_versions --noconfirm && touch reread_db'
 ```
 
 Things learned deploying 1.61 (2026-12-23):
 
-- **AppleDouble files.** `tar` on macOS adds a `._name` file beside every
-  file. They land in `apps/` and would be taken for extra version files, so
-  delete them (the `find ... -delete` above) before `update_versions`.
+- **AppleDouble files.** `tar` on macOS adds a `._name` entry beside every
+  file *and every directory* it archives, so they land in `apps/` at every
+  level (`apps/<app>/._1.61` as well as `._version.xml` inside). They would
+  be taken for extra version files or versions, so delete all of them (the
+  `find ... -delete` above, over the whole tree) before `update_versions`.
+  Deploying 1.61 missed the per-app `._1.61` entries at first because the
+  filter looked only inside the version directories. `COPYFILE_DISABLE=1`
+  in front of `tar` on the Mac keeps them out of the archive altogether.
 - **`update_versions`** prints one `App version added successfully; ID=n` per
   app and platform it adds (15 lines for five apps on three platforms) and
   copies each distinct file into `download/`; it skips directories it has
