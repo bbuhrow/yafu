@@ -491,8 +491,12 @@ static void sym_members_alloc(u32_t k)
                 c->schedule = xmalloc((o->n_pieces + 1) * sizeof(*c->schedule));
                 bytes += (o->n_pieces + 1) * sizeof(*c->schedule);
                 for (sl = 0; sl <= o->n_pieces; sl++) {
-                    c->schedule[sl] = xmalloc(c->n_strips * sizeof(**c->schedule));
-                    bytes += c->n_strips * sizeof(**c->schedule);
+                    /* one slot past the strips for the trash bucket of the mod-3 skip (lasched.h) */
+                    c->schedule[sl] = xmalloc((c->n_strips + 1) * sizeof(**c->schedule));
+                    bytes += (c->n_strips + 1) * sizeof(**c->schedule);
+#ifdef LASCHED_SKIP3
+                    c->schedule[sl][c->n_strips] = (u16_t *)lasched_trash;
+#endif
                 }
                 c->schedule[0][0] = (u16_t *)total;
                 total += o->alloc1;

@@ -782,6 +782,37 @@ double special_q_log;
 
 volatile u64_t modulo64;
 
+#ifdef GCD_STAT
+/* Measurement only (compile with -DGCD_STAT): classify every bucket
+   entry of a freshly filled schedule by the gcd of the lattice coordinates
+   of its cell.  Entries on cells with gcd(i,j) > 1 can never give a
+   relation (they are rejected by the gcd test of the trial-division
+   prefilter), so they are wasted fill and sieve work.  Counts by side and
+   by the small primes 3, 5, 7 that a cheap test in the fill could skip. */
+static u64_t gcd_stat_n[2], gcd_stat_3[2], gcd_stat_5[2], gcd_stat_7[2], gcd_stat_357[2], gcd_stat_any[2];
+static u32_t gcd_stat_gcd(u32_t a, u32_t b) { while (b) { u32_t t = a % b; a = b; b = t; } return a; }
+static void gcd_stat_scan(struct schedule_struct* sched, u32_t ns, u32_t first_strip, u32_t s)
+{
+    u32_t ll, k;
+
+    for (ll = 0; ll < sched->n_pieces; ll++)
+        for (k = 0; k < ns; k++) {
+            u32_t *e = (u32_t*)sched->schedule[ll][k], *e_ub = (u32_t*)sched->schedule[ll + 1][k];
+
+            for (; e < e_ub; e++) {
+                u32_t pos = *e & (L1_SIZE - 1), ii = pos & (n_i - 1), jj = (first_strip + k) * j_per_strip + (pos >> i_bits);
+                i32_t ti = (i32_t)(2 * ii + (oddness_type == 2 ? 0 : 1)) - (i32_t)i_shift;
+                u32_t ai = ti < 0 ? (u32_t)(-ti) : (u32_t)ti, tj = 2 * jj + (oddness_type == 1 ? 0 : 1), d3, d5, d7;
+
+                d3 = ai % 3 == 0 && tj % 3 == 0; d5 = ai % 5 == 0 && tj % 5 == 0; d7 = ai % 7 == 0 && tj % 7 == 0;
+                gcd_stat_n[s]++; gcd_stat_3[s] += d3; gcd_stat_5[s] += d5; gcd_stat_7[s] += d7;
+                gcd_stat_357[s] += (d3 | d5 | d7);
+                gcd_stat_any[s] += gcd_stat_gcd(ai, tj) > 1;
+            }
+        }
+}
+#endif
+
 /* The medium-prime scheduling of side s for the current strip (block 101 of
    gnfs-lasieve4e.w), also called per orbit member by lasieve-sym.h. */
 static void do_medsched(u32_t s)
@@ -2614,9 +2645,15 @@ close(fd);
                     schedules[s][i].d = d;
                     n++;
                     schedules[s][i].schedule = xmalloc(n * sizeof(*(schedules[s][i].schedule)));
-                    for (sl_i = 0; sl_i < n; sl_i++)
+                    for (sl_i = 0; sl_i < n; sl_i++) {
+                        /* one slot past the strips: the trash bucket of the
+                           mod-3 skip (lasched.h); harmless otherwise */
                         schedules[s][i].schedule[sl_i] =
-                        xmalloc(ns * sizeof(**(schedules[s][i].schedule)));
+                        xmalloc((ns + 1) * sizeof(**(schedules[s][i].schedule)));
+#ifdef LASCHED_SKIP3
+                        schedules[s][i].schedule[sl_i][ns] = (u16_t*)lasched_trash;
+#endif
+                    }
                     schedules[s][i].schedule[0][0] = (u16_t*)total_alloc;
                     total_alloc += all1;
                     for (sp_i = 1; sp_i < ns; sp_i++) {
@@ -3717,6 +3754,9 @@ nr= 1;
                                 ns = schedules[s][i].n_strips;
                                 if (ns > n_strips)ns = n_strips;
                                 do_scheduling(schedules[s] + i, ns, oddness_type, s);
+#ifdef GCD_STAT
+                                gcd_stat_scan(schedules[s] + i, ns, 0, s);
+#endif
                                 schedules[s][i].current_strip = 0;
                             }
                         }
@@ -4524,6 +4564,9 @@ nss+= n_strips;
                                         ns = schedules[s][j].n_strips;
                                         if (ns > n_strips - subsieve_nr)ns = n_strips - subsieve_nr;
                                         do_scheduling(schedules[s] + j, ns, 0, s);
+#ifdef GCD_STAT
+                                        gcd_stat_scan(schedules[s] + j, ns, subsieve_nr, s);
+#endif
                                         schedules[s][j].current_strip = 0;
                                     }
                                 }
@@ -5180,6 +5223,16 @@ nss+= n_strips;
             n_prereports, n_reports, n_rep1, n_rep2,
             n_tdsurvivors[first_td_side], n_tdsurvivors[1 - first_td_side],
             n_cof, n_psp);
+#ifdef GCD_STAT
+        {
+            u32_t gs;
+            for (gs = 0; gs < 2; gs++)
+                logbook(0, "gcdstat side %u: %llu bucket entries, gcd>1 %.2f%%, 3|gcd %.2f%%, 5|gcd %.2f%%, 7|gcd %.2f%%, any of 3,5,7 %.2f%%\n",
+                    gs, (unsigned long long)gcd_stat_n[gs], 100.0 * gcd_stat_any[gs] / (gcd_stat_n[gs] + 1e-9),
+                    100.0 * gcd_stat_3[gs] / (gcd_stat_n[gs] + 1e-9), 100.0 * gcd_stat_5[gs] / (gcd_stat_n[gs] + 1e-9),
+                    100.0 * gcd_stat_7[gs] / (gcd_stat_n[gs] + 1e-9), 100.0 * gcd_stat_357[gs] / (gcd_stat_n[gs] + 1e-9));
+        }
+#endif
         if (sym_kind)
             logbook(0, "sym: %u leaders, %u followers, %u alone, %u detached, %u leader cells without image; "
                 "strip record max %llu cells, %llu primes; %.1f MB member state; algebraic scans %d ms\n",
@@ -5286,11 +5339,42 @@ static u64_t nextq64(u64_t lb)
 #line 2426 "gnfs-lasieve4e.w"
 
 #ifndef NOSCHED
+#ifdef LASCHED_SKIP3
+/* Parameters of the mod-3 skip (lasched.h) for the schedule about to be
+   filled.  A cell with half coordinates ii = ij & (n_i-1) and row
+   jj = jbase + (ij >> i_bits), jbase the first half row of the fill, has
+   the true coordinates i = 2 ii + ci - i_shift and j = 2 jj + cj, with
+   ci = 0 for oddness type 2 else 1 and cj = 0 for type 1 else 1 (as the
+   prefilter computes them).  Then
+     3 | i  <=>  ii   = 2 (i_shift - ci)  (mod 3)
+     3 | j  <=>  jrel = 2 jbase + cj      (mod 3)
+   (2 is its own inverse mod 3, -2 = 1).  lasched tests (x + add) % 3 == 0,
+   so add is the complement of the residue.  LASIEVE_NOSKIP3=1 in the
+   environment turns the skip off at run time, for A/B runs of one binary. */
+static void lasched_skip3_set(struct schedule_struct* sched, u32_t jbase)
+{
+    static int enable = -1;
+    u32_t ci = oddness_type == 2 ? 0 : 1, cj = oddness_type == 1 ? 0 : 1;
+    u32_t res_i = (2 * (i_shift - ci)) % 3, res_j = (2 * (jbase % 3) + cj) % 3;
+
+    if (enable < 0) enable = getenv("LASIEVE_NOSKIP3") == NULL;
+    lasched_skip3.add_i = (3 - res_i) % 3;
+    lasched_skip3.add_j = (3 - res_j) % 3;
+    lasched_skip3.trash_strip = sched->n_strips;
+    lasched_skip3.enable = enable;
+}
+#endif
+
 void do_scheduling(struct schedule_struct* sched, u32_t ns, u32_t ot, u32_t s)
 {
     u32_t ll, n1_j, * ri;;
 
     n1_j = ns << (L1_BITS - i_bits);
+#ifdef LASCHED_SKIP3
+    /* a fill with ot != 0 starts at strip 0 of the oddness class, a refill
+       (ot == 0) at the strip being sieved, half row j_offset */
+    lasched_skip3_set(sched, ot != 0 ? 0 : j_offset);
+#endif
     for (ll = 0, ri = sched->ri; ll < sched->n_pieces; ll++) {
         u32_t fbi_lb, fbi_ub, fbio;
         memcpy(sched->schedule[ll + 1], sched->schedule[ll], ns * sizeof(u16_t**));

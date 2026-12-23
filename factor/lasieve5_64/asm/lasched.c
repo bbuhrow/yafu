@@ -21,6 +21,64 @@
 
 #define U16_SHIFT (CHAR_BIT*sizeof(u16_t))
 
+#ifdef LASCHED_SKIP3
+lasched_skip3_t lasched_skip3;
+u32_t lasched_trash[32];   /* at most 16 redirected entries per step before the rewind */
+
+/* Divisibility by 3 of a 32-bit x without a division: x * 3^-1 (mod 2^32)
+   is x/3 <= 0x55555555 exactly when 3 | x, and larger otherwise. */
+#define SKIP3_INV3 0xAAAAAAABu
+#define SKIP3_THIRD 0x55555555u
+
+#if defined(AVX512_LASCHED)
+/* Lanes whose cell has 3 | gcd(i,j): see lasched.h. */
+static inline __mmask16
+skip3_mask512(__m512i vij, __m512i vni_m1, __m512i vadd_i, __m512i vadd_j, __mmask16 enable)
+{
+	__m512i vinv3 = _mm512_set1_epi32(SKIP3_INV3), vthird = _mm512_set1_epi32(SKIP3_THIRD);
+	__m512i vi = _mm512_add_epi32(_mm512_and_epi32(vij, vni_m1), vadd_i);
+	__m512i vj = _mm512_add_epi32(_mm512_srli_epi32(vij, i_bits), vadd_j);
+	__mmask16 m = _mm512_mask_cmple_epu32_mask(enable, _mm512_mullo_epi32(vi, vinv3), vthird);
+	return _mm512_mask_cmple_epu32_mask(m, _mm512_mullo_epi32(vj, vinv3), vthird);
+}
+/* the bucket positions to store through: skipped lanes point at the trash strip */
+#define SKIP3_512_BUCKETS(vij) \
+	_mm512_mask_mov_epi32((vij), skip3_mask512((vij), vni_m1, vskip_add_i, vskip_add_j, skip_enable), vskip_trash)
+#define SKIP3_512_SETUP \
+	__m512i vskip_add_i = _mm512_set1_epi32(lasched_skip3.add_i); \
+	__m512i vskip_add_j = _mm512_set1_epi32(lasched_skip3.add_j); \
+	__m512i vskip_trash = _mm512_set1_epi32(lasched_skip3.trash_strip << L1_BITS); \
+	__mmask16 skip_enable = lasched_skip3.enable ? 0xffff : 0;
+#endif
+#if defined(AVX2_LASCHED)
+static inline __m256i
+skip3_mask256(__m256i vij, __m256i vni_m1, __m256i vadd_i, __m256i vadd_j, __m256i venable)
+{
+	__m256i vinv3 = _mm256_set1_epi32(SKIP3_INV3), vthird = _mm256_set1_epi32(SKIP3_THIRD);
+	__m256i vi = _mm256_add_epi32(_mm256_and_si256(vij, vni_m1), vadd_i);
+	__m256i vj = _mm256_add_epi32(_mm256_srli_epi32(vij, i_bits), vadd_j);
+	__m256i m = _mm256_and_si256(sched_avx2_le_epu32(_mm256_mullo_epi32(vi, vinv3), vthird),
+		sched_avx2_le_epu32(_mm256_mullo_epi32(vj, vinv3), vthird));
+	return _mm256_and_si256(m, venable);
+}
+#define SKIP3_256_BUCKETS(vij) \
+	_mm256_blendv_epi8((vij), vskip_trash, skip3_mask256((vij), vni_m1, vskip_add_i, vskip_add_j, vskip_enable))
+#define SKIP3_256_SETUP \
+	const __m256i vskip_add_i = _mm256_set1_epi32(lasched_skip3.add_i); \
+	const __m256i vskip_add_j = _mm256_set1_epi32(lasched_skip3.add_j); \
+	const __m256i vskip_trash = _mm256_set1_epi32(lasched_skip3.trash_strip << L1_BITS); \
+	const __m256i vskip_enable = _mm256_set1_epi32(lasched_skip3.enable ? -1 : 0);
+#endif
+/* rewind the trash bucket after the stores of a step */
+#define SKIP3_RESET() (sched_ptr[lasched_skip3.trash_strip] = lasched_trash)
+#else
+#define SKIP3_512_BUCKETS(vij) (vij)
+#define SKIP3_256_BUCKETS(vij) (vij)
+#define SKIP3_512_SETUP
+#define SKIP3_256_SETUP
+#define SKIP3_RESET() ((void)0)
+#endif
+
 #ifndef LASCHED_LANES
 #define LASCHED_LANES 3   /* fastest on an M3: I14 14.3 s with 2, 14.1 s with 3, 14.6 s with 4 */
 #endif
@@ -239,6 +297,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 			const __m256i vL1m1 = _mm256_set1_epi32(L1_SIZE - 1);
 			const __m256i vub = _mm256_set1_epi32(ij_ub);
 			const __m256i vlane = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+			SKIP3_256_SETUP
 			u32_t memsched[8], memij[8];
 
 			while (ij_ptr + 8 <= ij_ptr_ub) {
@@ -257,7 +316,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 				while (mij == 0xff) {
 					_mm256_storeu_si256((__m256i*)memsched,
 						_mm256_or_si256(vtag, _mm256_and_si256(vij, vL1m1)));
-					_mm256_storeu_si256((__m256i*)memij, vij);
+					_mm256_storeu_si256((__m256i*)memij, SKIP3_256_BUCKETS(vij));
 					*(sched_ptr[memij[0] >> L1_BITS]++) = memsched[0];
 					*(sched_ptr[memij[1] >> L1_BITS]++) = memsched[1];
 					*(sched_ptr[memij[2] >> L1_BITS]++) = memsched[2];
@@ -266,6 +325,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 					*(sched_ptr[memij[5] >> L1_BITS]++) = memsched[5];
 					*(sched_ptr[memij[6] >> L1_BITS]++) = memsched[6];
 					*(sched_ptr[memij[7] >> L1_BITS]++) = memsched[7];
+					SKIP3_RESET();
 					vij = sched_avx2_step(vij, vdone, vni_m1, va, vb, vri1, vri2);
 					vdone = sched_avx2_ge_epu32(vij, vub);
 					mij = sched_avx2_movemask(vdone) ^ 0xff;
@@ -275,12 +335,13 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 					u32_t m = mij;
 					_mm256_storeu_si256((__m256i*)memsched,
 						_mm256_or_si256(vtag, _mm256_and_si256(vij, vL1m1)));
-					_mm256_storeu_si256((__m256i*)memij, vij);
+					_mm256_storeu_si256((__m256i*)memij, SKIP3_256_BUCKETS(vij));
 					while (m) {
 						int id = _tzcnt_u32(m);
 						*(sched_ptr[memij[id] >> L1_BITS]++) = memsched[id];
 						m = _blsr_u32(m);
 					}
+					SKIP3_RESET();
 					vij = sched_avx2_step(vij, vdone, vni_m1, va, vb, vri1, vri2);
 					vdone = sched_avx2_ge_epu32(vij, vub);
 					mij = sched_avx2_movemask(vdone) ^ 0xff;
@@ -299,6 +360,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 		__m512i vL1m1 = _mm512_set1_epi32((L1_SIZE)-1);
 		__m512i vfbi_offs = _mm512_set1_epi32(fbi_offs);
 		__m512i vfbi_incr = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+		SKIP3_512_SETUP
 		vfbi_offs = _mm512_add_epi32(vfbi_offs, vfbi_incr);
 		vfbi_offs = _mm512_slli_epi32(vfbi_offs, U16_SHIFT);
 
@@ -336,7 +398,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 				__m512i vsched = _mm512_or_epi32(vfbi_offs, _mm512_and_epi32(vij, vL1m1));
 
 				_mm512_storeu_si512(memsched, vsched);
-				_mm512_storeu_si512(memij, vij);
+				_mm512_storeu_si512(memij, SKIP3_512_BUCKETS(vij));
 
 				*(sched_ptr[memij[0] >> L1_BITS]++) = memsched[0];
 				*(sched_ptr[memij[1] >> L1_BITS]++) = memsched[1];
@@ -355,6 +417,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 				*(sched_ptr[memij[14] >> L1_BITS]++) = memsched[14];
 				*(sched_ptr[memij[15] >> L1_BITS]++) = memsched[15];
 
+				SKIP3_RESET();
 				__m512i vi = _mm512_and_epi32(vij, vni_m1);
 				__mmask16 mib = _mm512_mask_cmplt_epu32_mask(mij, vi, vb);
 				__mmask16 mia = _mm512_mask_cmpge_epu32_mask(mij, vi, va);
@@ -369,7 +432,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 				__m512i vsched = _mm512_or_epi32(vfbi_offs, _mm512_and_epi32(vij, vL1m1));
 
 				_mm512_storeu_si512(memsched, vsched);
-				_mm512_storeu_si512(memij, vij); // _mm512_srli_epi32(vij, L1_BITS));
+				_mm512_storeu_si512(memij, SKIP3_512_BUCKETS(vij));
 
 				u32_t m = mij;
 				while (m > 0)
@@ -379,6 +442,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 					m = _blsr_u32(m);
 				}
 
+				SKIP3_RESET();
 				__m512i vi = _mm512_and_epi32(vij, vni_m1);
 				__mmask16 mib = _mm512_mask_cmplt_epu32_mask(mij, vi, vb);
 				__mmask16 mia = _mm512_mask_cmpge_epu32_mask(mij, vi, va);
@@ -443,6 +507,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 			const __m256i vL1m1 = _mm256_set1_epi32(L1_SIZE - 1);
 			const __m256i vub = _mm256_set1_epi32(ij_ub);
 			const __m256i vlane = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+			SKIP3_256_SETUP
 			const __m256i vot_tester = _mm256_set1_epi32(ot_tester);
 			const __m256i vot_mask = _mm256_set1_epi32(ot_mask);
 			u32_t memsched[8], memij[8];
@@ -463,7 +528,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 				while (mij == 0xff) {
 					_mm256_storeu_si256((__m256i*)memsched,
 						_mm256_or_si256(vtag, _mm256_and_si256(vij, vL1m1)));
-					_mm256_storeu_si256((__m256i*)memij, vij);
+					_mm256_storeu_si256((__m256i*)memij, SKIP3_256_BUCKETS(vij));
 					*(sched_ptr[memij[0] >> L1_BITS]++) = memsched[0];
 					*(sched_ptr[memij[1] >> L1_BITS]++) = memsched[1];
 					*(sched_ptr[memij[2] >> L1_BITS]++) = memsched[2];
@@ -472,6 +537,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 					*(sched_ptr[memij[5] >> L1_BITS]++) = memsched[5];
 					*(sched_ptr[memij[6] >> L1_BITS]++) = memsched[6];
 					*(sched_ptr[memij[7] >> L1_BITS]++) = memsched[7];
+					SKIP3_RESET();
 					vij = sched_avx2_step(vij, vdone, vni_m1, va, vb, vri1, vri2);
 					vdone = sched_avx2_ge_epu32(vij, vub);
 					mij = sched_avx2_movemask(vdone) ^ 0xff;
@@ -481,12 +547,13 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 					u32_t m = mij;
 					_mm256_storeu_si256((__m256i*)memsched,
 						_mm256_or_si256(vtag, _mm256_and_si256(vij, vL1m1)));
-					_mm256_storeu_si256((__m256i*)memij, vij);
+					_mm256_storeu_si256((__m256i*)memij, SKIP3_256_BUCKETS(vij));
 					while (m) {
 						int id = _tzcnt_u32(m);
 						*(sched_ptr[memij[id] >> L1_BITS]++) = memsched[id];
 						m = _blsr_u32(m);
 					}
+					SKIP3_RESET();
 					vij = sched_avx2_step(vij, vdone, vni_m1, va, vb, vri1, vri2);
 					vdone = sched_avx2_ge_epu32(vij, vub);
 					mij = sched_avx2_movemask(vdone) ^ 0xff;
@@ -507,6 +574,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 		__m512i vL1m1 = _mm512_set1_epi32(L1_SIZE - 1);
 		__m512i vfbi_offs = _mm512_set1_epi32(fbi_offs);
 		__m512i vfbi_incr = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+		SKIP3_512_SETUP
 		vfbi_offs = _mm512_add_epi32(vfbi_offs, vfbi_incr);
 		vfbi_offs = _mm512_slli_epi32(vfbi_offs, U16_SHIFT);
 
@@ -567,7 +635,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 				__m512i vsched = _mm512_or_epi32(vfbi_offs, _mm512_and_epi32(vij, vL1m1));
 
 				_mm512_storeu_si512(memsched, vsched);
-				_mm512_storeu_si512(memij, vij);
+				_mm512_storeu_si512(memij, SKIP3_512_BUCKETS(vij));
 
 				*(sched_ptr[memij[0] >> L1_BITS]++) = memsched[0];
 				*(sched_ptr[memij[1] >> L1_BITS]++) = memsched[1];
@@ -586,6 +654,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 				*(sched_ptr[memij[14] >> L1_BITS]++) = memsched[14];
 				*(sched_ptr[memij[15] >> L1_BITS]++) = memsched[15];
 
+				SKIP3_RESET();
 				__m512i vi = _mm512_and_epi32(vij, vni_m1);
 				__mmask16 mib = _mm512_mask_cmplt_epu32_mask(mij, vi, vb);
 				__mmask16 mia = _mm512_mask_cmpge_epu32_mask(mij, vi, va);
@@ -599,7 +668,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 				__m512i vsched = _mm512_or_epi32(vfbi_offs, _mm512_and_epi32(vij, vL1m1));
 
 				_mm512_storeu_si512(memsched, vsched);
-				_mm512_storeu_si512(memij, vij);
+				_mm512_storeu_si512(memij, SKIP3_512_BUCKETS(vij));
 
 				u32_t m = mij;
 				while (m > 0)
@@ -613,6 +682,7 @@ u32_t*ri,*ij_ptr,*ij_ptr_ub,n1_j,**sched_ptr,fbi_offs,ot,FBsize;
 					m = _blsr_u32(m);
 				}
 
+				SKIP3_RESET();
 				__m512i vi = _mm512_and_epi32(vij, vni_m1);
 				__mmask16 mib = _mm512_mask_cmplt_epu32_mask(mij, vi, vb);
 				__mmask16 mia = _mm512_mask_cmpge_epu32_mask(mij, vi, va);

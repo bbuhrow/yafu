@@ -193,6 +193,17 @@ ifeq ($(AVX512_LASCHED),1)
     ASM_FLAGS += AVX512_LASCHED=1
 endif
 
+# LASCHED_SKIP3 (default 1): the vector bucket fills drop the entries of
+# cells with 3 | gcd(i,j), 1/9 of all, which can never give a relation
+# (asm/lasched.h).  About 2 % of wall time on x86-64, output identical.
+# LASCHED_SKIP3=0 builds without it; LASIEVE_NOSKIP3=1 in the environment
+# turns it off at run time.
+LASCHED_SKIP3 ?= 1
+ifeq ($(LASCHED_SKIP3),1)
+    CFLAGS += -DLASCHED_SKIP3
+    ASM_FLAGS += LASCHED_SKIP3=1
+endif
+
 ifeq ($(AVX512_TD),1)
     ifeq ($(COMPILER_FAMILY),icc)
         CFLAGS    += -DAVX512_TD

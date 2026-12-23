@@ -92,6 +92,9 @@ CFLAGS += $(TARGET_FLAGS)
 # These are forwarded from the parent Makefile via ASM_FLAGS.
 # AVX512_LASCHED and AVX512_TD are the only asm-level AVX-512 switches.
 
+ifeq ($(LASCHED_SKIP3),1)
+    CFLAGS += -DLASCHED_SKIP3
+endif
 ifeq ($(AVX512_LASCHED),1)
     CFLAGS += -DAVX512_LASCHED
 endif
