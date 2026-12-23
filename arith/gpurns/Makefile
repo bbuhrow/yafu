@@ -4,6 +4,12 @@
 #   ./grns_test consts                  Yao constant widths / MAC counts
 #   make gpu SM=86 [GMP_PREFIX=...]     builds grns_gpu with nvcc for sm_86
 #                                       (75 Turing, 86 Ampere, 89 Ada, 120 Blackwell)
+#     This compiles every CIOS word count through 2048 bits (L = 4..64, both
+#     final-subtraction modes), each taking its rows per trip and products in
+#     flight from the per-L table in gmont.h.  If nvcc runs out of memory or
+#     takes too long, drop the widest sizes you do not need:
+#       NVXFLAGS="-DGMONT_L_64=0 -DGMONT_L_48=0 -DGMONT_L_40=0"   (<= 1024 bits)
+#     An N larger than the widest compiled size falls back to the RNS kernels.
 #   ./grns_gpu [all|test|bench|micro]   see grns_gpu.cu
 #   make gpu_prof SM=86                 grns_gpu_prof: the same with phase timers
 #   NVXFLAGS="-Xptxas -v"               extra nvcc flags for both (prof_run.sh)

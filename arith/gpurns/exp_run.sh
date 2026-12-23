@@ -46,36 +46,33 @@ cd "$(dirname "$0")" || exit 2
 #   binary of: run another variant's binary instead of building one (that
 #              variant must be built in the same run)
 # CIOS sizes: 32 L - 2 bits uses the lazy (fs = 0) engine, 32 L bits the
-# full-size (fs = 1) one, so 1022 vs 1024 compares the two at L = 32.
-# Run 4. Keep crossovers on exact-width inputs and lazy comparisons on
-# the same modulus. Separate wide builds keep peak compiler memory down.
-ONE="-DGMONT_TPI_20=1 -DGMONT_TPI_24=1 -DGMONT_TPI_28=1 -DGMONT_TPI_32=1 -DGMONT_TPI_40=1 -DGMONT_TPI_48=1"
-ROLL="$ONE -DGMONT_LOOP_MINL=8 -DGMONT_DUAL_ROLL=1"
-D4="$ROLL -DGMONT_INTERLEAVE=2 -DGMONT_LOOP_K=4"
-D8="$ROLL -DGMONT_INTERLEAVE=2 -DGMONT_LOOP_K=8"
-LAZY="506 634 762 890 1018"
+# full-size (fs = 1) one, so 1022 vs 1024 compares the two at L = 32.  The
+# lazy6 guard needs N < R/64, which is 32 L - 6 bits, hence 506 / 634 / ...
+#
+# Run 5 confirms the consolidated production build and settles what run 4 could
+# not.  It is not another sweep: `prod` is the real artifact, built once with
+# every L, each size taking its rows/trip and products in flight from the table
+# in gmont.h.  Every other variant is a single-axis control against it at
+# matched sizes.  Run 4's per-size winners, to beat or match (us/curve):
+#   256 25.8 | 510 77.6 | 512 81.2 | 638 119.1 | 640 127.4 | 766 174.7
+#   768 185.0 | 894 260.3 | 1022 308.3 | 1024 335.3 | 1280 563.0 | 1536 853.6
+#   2048 1880 (TPI 2) / 1862 (RNS).  382 and 1018 have no run-4 CIOS case.
+#
+# Run this on an IDLE GPU with at least 8 GB free.  Run 4 shared the device
+# with two other jobs at up to 83% utilization and 2.7 GB free, which is why
+# none of its sub-10% comparisons could be used and why one case died in
+# cudaMalloc.  The summary now records free memory per case.
+ALL="256 382 506 510 512 634 638 640 762 766 768 890 894 896 1018 1022 1024"
 VARIANTS=(
-"dual4|cios|256 506 510 512 634 638 640 762 766 768|$D4||"
-"large4|cios|890 894 896 1018 1022 1024|$D4||"
-"wide4|cios|1280|$D4||"
-"wide1|cios|1280 1536|$ROLL -DGMONT_LOOP_K=4 -DGMONT_INTERLEAVE=1||"
-"dual8|cios|510 512 766 768 1022 1024|$D8||"
-"lazy6|cios|$LAZY|$D4 -DGMONT_LAZY6=1||"
-"solo|cios|510 638 766 768 894 1022 1024|$ROLL -DGMONT_LOOP_K=4 -DGMONT_INTERLEAVE=1||"
-"k6|cios|766 768|$ROLL -DGMONT_LOOP_K=6 -DGMONT_INTERLEAVE=2||"
-"k12|cios|766 768|$ROLL -DGMONT_LOOP_K=12 -DGMONT_INTERLEAVE=2||"
-"k10|cios|638 640|$ROLL -DGMONT_LOOP_K=10 -DGMONT_INTERLEAVE=2||"
-"k2|cios|894 1022|$ROLL -DGMONT_LOOP_K=2 -DGMONT_INTERLEAVE=2||"
-"wpb4|cios|766 1022|$D4 -DGMONT_WPB=4||"
-"wave2|cios|766 768||-waves 2|dual4"
-"big2|cios|1022 1024||-waves 2|large4"
-"tpi2|cios|1022 1024 1280 1536 2048|-DGMONT_LOOP_K=8 -DGMONT_INTERLEAVE=2||"
-"dpf|dpf|254 256 382 510 512 638 766 768 1024|-DGDPF_LOOP_MINN=5||"
-"fpwide|dpf|1280 1536 2048|-DGDPF_LOOP_MINN=5||"
-"rns|rns|1024 1280 1536 2048|||"
-"yfp|rns|1024 1280 1536 2048|-DGRNS_Y_FP52=1||"
-"ycol|rns|1024 1280 1536 2048|-DGRNS_Y_COLUMNS=1||"
-"yboth|rns|1024 1280 1536 2048|-DGRNS_Y_COLUMNS=1 -DGRNS_Y_FP52=1||"
+"prod|prod|$ALL 1280 1536 2048|||"
+"k12|cios|762 766 768|-DGMONT_LOOP_K=12||"
+"k4|cios|382 510 638|-DGMONT_LOOP_K=4||"
+"il2|cios|894 896 1022 1024|-DGMONT_INTERLEAVE=2||"
+"il1|cios|766 768|-DGMONT_INTERLEAVE=1||"
+"lazy6|cios|506 634 762 890 1018|-DGMONT_LAZY6=1||"
+"tpi64|cios|2048|-DGMONT_TPI_64=2||"
+"wave2|prod|766 1022||-waves 2|prod"
+"rns|rns|1536 2048|||"
 )
 
 trim() { local x="$*"; x="${x#"${x%%[![:space:]]*}"}"; echo "${x%"${x##*[![:space:]]}"}"; }
@@ -148,6 +145,13 @@ build_one() {
                 fi
             done
         done
+    elif [ "$kind" = prod ]; then
+        # the production configuration: no GMONT_LSEL, so every compiled L is
+        # emitted and each one picks its own rows/trip and products in flight
+        # from the table in gmont.h.  The RNS kernels are left out to keep the
+        # build within one nvcc; they are separate kernels, so excluding them
+        # does not change a single instruction of the CIOS code being timed.
+        sel="-DGRNS_NO_RNS=1"
     else
         sel="-DGRNS_NO_RNS=1 -DGMONT_LSEL"
         for b in $sizes; do
@@ -170,7 +174,7 @@ BUILD_ORDER=()
 for group in heavy regular; do
     for v in "${VARIANTS[@]}"; do
         case "${v%%|*}" in
-            tpi2|fpwide|rns|yfp|ycol|yboth) size=heavy;;
+            prod|tpi2|fpwide|rns|yfp|ycol|yboth) size=heavy;;
             *) size=regular;;
         esac
         [[ $size == "$group" ]] && BUILD_ORDER+=("$v")
@@ -181,8 +185,7 @@ for v in "${BUILD_ORDER[@]}"; do
     name=$(trim "$name")
     if ! want "$name"; then
         case "$name" in
-            dual4) want wave2 || continue;;
-            large4) want big2 || continue;;
+            prod) want wave2 || continue;;    # wave2 reuses the prod binary
             *) continue;;
         esac
     fi
@@ -225,21 +228,29 @@ fi
 # GPU's utilization and the number of other compute processes on it (counts
 # only, nothing that identifies them).
 gpu_busy() {
-    local n u
+    local n u m
     n=$(nvidia-smi -i "$BUS" --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c .)
     u=$(nvidia-smi -i "$BUS" --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
+    m=$(nvidia-smi -i "$BUS" --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
     [[ $u =~ ^[0-9]+$ ]] || u=unknown
-    echo "$n $u"
+    [[ $m =~ ^[0-9]+$ ]] || m=unknown
+    echo "$n $u $m"
 }
-read -r nb ub <<< "$(gpu_busy)"
+read -r nb ub mb <<< "$(gpu_busy)"
 if [ "${nb:-0}" -gt 0 ] || [[ $ub != unknown && $ub -gt 5 ]]; then
     note "WARNING: GPU not idle before the runs ($nb other compute processes, ${ub}% utilization);"
     note "         timings will be inflated and noisy.  Best run when nothing else uses the GPU."
+    note "         Run 4 was measured this way and its sub-10% comparisons could not be used."
+fi
+if [[ $mb != unknown && $mb -lt 8192 ]]; then
+    note "WARNING: only ${mb} MB of device memory free.  The window table needs ~540 MB a wave at"
+    note "         1024 bits and ~1.1 GB at 2048; the driver narrows the window to fit, which"
+    note "         changes the work per curve and makes sizes incomparable."
 fi
 chain_us() { sed -n 's/.*, \([0-9.]*\) us\/curve chain.*/\1/p' "$1"; }
 CSV="$OUT/chain_results.csv"
 echo "variant,bits,check,min_us,median_us,max_us,chain_regs,chain_stack_bytes,table_regs,table_stack_bytes,blocks_per_sm,curves,wave_size,window,mixed" > "$CSV"
-printf "%-7s %5s  %-6s %-34s %5s %6s %4s %10s %10s %10s  %s\n" variant bits check config regs stack blk "min us/c" "med us/c" "max us/c" "other procs/util% at start" > "$SUM"
+printf "%-7s %5s  %-6s %-34s %5s %6s %4s %10s %10s %10s  %s\n" variant bits check config regs stack blk "min us/c" "med us/c" "max us/c" "procs/util%/free MB at start" > "$SUM"
 for v in "${VARIANTS[@]}"; do
     IFS='|' read -r name kind sizes flags rflags binof <<< "$v"
     name=$(trim "$name"); kind=$(trim "$kind"); binof=$(trim "$binof"); want "$name" || continue
@@ -254,15 +265,21 @@ for v in "${VARIANTS[@]}"; do
     for b in $sizes; do
         f="$OUT/run_${name}_$b.txt"
         note "run $name $b"
-        read -r nb ub <<< "$(gpu_busy)"
-        echo "gpu at start: $nb other compute processes, ${ub}% utilization" > "$f"
-        case $kind in cios) engine=mont;; dpf) engine=dpf;; rns) engine=yao;; esac
+        read -r nb ub mb <<< "$(gpu_busy)"
+        echo "gpu at start: $nb other compute processes, ${ub}% utilization, ${mb} MB free" > "$f"
+        case $kind in cios|prod) engine=mont;; dpf) engine=dpf;; rns) engine=yao;; esac
         chk=PASSED
         for ((r = 1; r <= REPS; r++)); do
             check=""
             (( r == 1 )) && check="-check"
             rc=0
-            timeout 1800 "$exe" -d "$DEV" $rf prof "$b" $check -b1 "$B1" >> "$f" 2>&1 || rc=$?
+            # the run flags go AFTER the mode and its size: do_prof only scans
+            # argv from the mode word on, so a -waves before `prof` became the
+            # mode itself and the binary exited 0 without running anything
+            # (run 4 lost wave2 and big2, four cases, exactly this way).  main()
+            # strips -d / -rns / -dpf / -occ from any position, so those are
+            # unaffected either way.
+            timeout 1800 "$exe" -d "$DEV" prof "$b" $check -b1 "$B1" $rf >> "$f" 2>&1 || rc=$?
             if (( rc != 0 )) || ! grep -q "^prof check $b bits: PASSED" "$f" ||
                [[ $(grep -c "^device $DEV of " "$f") != "$r" ]] ||
                [[ $(grep -Ec "^prof $engine +([^ ]+ +)*$b bits .* T=" "$f") != "$r" ]] ||
@@ -289,13 +306,13 @@ for v in "${VARIANTS[@]}"; do
         fi
         echo "$name,$b,$chk,$mn,$med,$mx,$regs,$stk,$treg,$tstk,$blk,$shape" >> "$CSV"
         printf "%-7s %5s  %-6s %-34s %5s %6s %4s %10s %10s %10s  %s\n" "$name" "$b" "${chk:-?}" "${cfg:-?}" "${regs:-?}" "${stk:-?}" \
-            "${blk:-?}" "${mn:-?}" "${med:-?}" "${mx:-?}" "$nb/$ub" >> "$SUM"
+            "${blk:-?}" "${mn:-?}" "${med:-?}" "${mx:-?}" "$nb/$ub/$mb" >> "$SUM"
     done
 done
 
 # pipe microbenchmark (FP64 52-bit vs IMAD.WIDE 32-bit products, alone and
 # mixed) and the older MAC / barrier micro numbers, from any built binary
-for v in dual4 dpf "${VARIANTS[@]%%|*}"; do
+for v in prod "${VARIANTS[@]%%|*}"; do
     v=$(trim "$v")
     if [[ -x "$BIN/grns_gpu_$v" && -f "$BIN/$v.ok" ]]; then
         note "micro ($BIN/grns_gpu_$v)"

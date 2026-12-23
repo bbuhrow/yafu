@@ -61,8 +61,16 @@ struct gmont_par
 // A modulus of b bits uses the smallest L with b <= 32 L: FS = 0 if
 // b <= 32 L - 2, else FS = 1.  Per-L TPI defaults can be overridden for
 // experiments (-DGMONT_TPI_<L>=k); -DGMONT_LSEL -DGMONT_L_<L>=1 builds only
-// the listed sizes.  Defaults through 1024 bits, opt-in L=40,48,64 for larger inputs.
-// Defaults from the first A100 run: TPI 1 up to L = 16, 2 above.
+// the listed sizes.  All sizes through 2048 bits are on by default.
+//
+// TPI = 1 at every L, i.e. one thread owns a whole curve.  Run 4 measured
+// TPI = 2 at 1022, 1024, 1280 and 1536 bits and it lost every time (421 vs 308
+// at 1022), even though it carried no spill at all where TPI = 1 spilled 400
+// bytes: the per-row shuffles for the Montgomery q digit and the carry cost
+// more than the spill they remove.  gchilders' gmp-ecm fork measures the same
+// ordering on this GPU across its whole TPI range (us per curve-bit, 768-bit
+// kernels: TPI 1 0.00220, TPI 2 0.00264, TPI 4 0.00295, TPI 8 0.00368), so the
+// trend continues past TPI = 2 and there is nothing above 1 worth building.
 // ---------------------------------------------------------------------------
 #ifndef GMONT_TPI_4
 #define GMONT_TPI_4 1
@@ -77,36 +85,201 @@ struct gmont_par
 #define GMONT_TPI_16 1
 #endif
 #ifndef GMONT_TPI_20
-#define GMONT_TPI_20 2
+#define GMONT_TPI_20 1
 #endif
 #ifndef GMONT_TPI_24
-#define GMONT_TPI_24 2
+#define GMONT_TPI_24 1
 #endif
 #ifndef GMONT_TPI_28
-#define GMONT_TPI_28 2
+#define GMONT_TPI_28 1
 #endif
 #ifndef GMONT_TPI_32
-#define GMONT_TPI_32 2
+#define GMONT_TPI_32 1
 #endif
 
 #ifndef GMONT_TPI_40
-#define GMONT_TPI_40 2
+#define GMONT_TPI_40 1
 #endif
 #ifndef GMONT_L_40
+#ifdef GMONT_LSEL                   // a restricted build lists what it wants
 #define GMONT_L_40 0
+#else
+#define GMONT_L_40 1
+#endif
 #endif
 #ifndef GMONT_TPI_48
-#define GMONT_TPI_48 2
+#define GMONT_TPI_48 1
 #endif
 #ifndef GMONT_L_48
+#ifdef GMONT_LSEL                   // a restricted build lists what it wants
 #define GMONT_L_48 0
+#else
+#define GMONT_L_48 1
+#endif
 #endif
 #ifndef GMONT_TPI_64
-#define GMONT_TPI_64 2
+#define GMONT_TPI_64 1
 #endif
 #ifndef GMONT_L_64
+#ifdef GMONT_LSEL                   // a restricted build lists what it wants
 #define GMONT_L_64 0
+#else
+#define GMONT_L_64 1
 #endif
+#endif
+
+// ---------------------------------------------------------------------------
+// Per-L tuning, from the 2026-12-16 A100 package (run 4).  Two entries per
+// word count, both overridable as -DGMONT_IL_<L>=n / -DGMONT_K_<L>=n:
+//
+//   GMONT_IL_<L>  independent products kept in flight (the interleave limit,
+//                 1..4).  Two products hide each other's latency and pay for
+//                 themselves up to L = 24; from L = 28 the second product no
+//                 longer fits the register file and spills, and one product at
+//                 a time is 19% faster at L = 28, 38% at L = 32 and 2.6x at
+//                 L = 40.  The crossover is a register-file limit, so it moves
+//                 with the architecture: re-measure it on a new target.
+//   GMONT_K_<L>   multiplier rows per trip of the rolled loop.  It must divide
+//                 L / TPI; CMont::KR falls back to 2 or 1 rows when it does
+//                 not.  Measured best is L / 2 at L = 8, 16 and 20 (12% over
+//                 K = 4 at L = 20), and K = 4 wherever one product is used.
+//
+// Measured winners (us/curve, B1 = 50000, 27648 curves, A100, run 4):
+//   L= 8  256 bits  il 2 k 4   25.8
+//   L=16  512 bits  il 2 k 8   81.2  (il 2 k 4: 91.8)
+//   L=20  640 bits  il 2 k 10 127.4  (il 2 k 4: 135.5)
+//   L=24  768 bits  il 2 k 6  185.0  (il 2 k 4: 195.7; k 12 unresolved, below)
+//   L=28  896 bits  il 1 k 4  260.3  (il 2 k 4: 320.6, at 894 bits)
+//   L=32 1024 bits  il 1 k 4  335.3  (il 2 k 4: 542.3)
+//   L=40 1280 bits  il 1 k 4  563.0  (il 2 k 4: 1440.2)
+//   L=48 1536 bits  il 1 k 4  853.6
+//
+// Unmeasured entries, to settle in the next package: L = 4 and L = 12 (no run-4
+// case; K follows the L / 2 pattern of their measured neighbours), L = 24 at
+// K = 12 (run 4's 766-bit K = 12 case came out faster than its own 768-bit case,
+// which inverts the fs ordering every other variant shows, so that case is not
+// usable and K = 6 is the conservative pick), and L = 64 at TPI 1 (run 4 timed
+// 2048 bits only at TPI 2, 1880 us; il 1 k 4 follows L = 40 and L = 48).
+// ---------------------------------------------------------------------------
+#ifndef GMONT_IL_4
+#define GMONT_IL_4 2
+#endif
+#ifndef GMONT_K_4
+#define GMONT_K_4 2
+#endif
+#ifndef GMONT_IL_8
+#define GMONT_IL_8 2
+#endif
+#ifndef GMONT_K_8
+#define GMONT_K_8 4
+#endif
+#ifndef GMONT_IL_12
+#define GMONT_IL_12 2
+#endif
+#ifndef GMONT_K_12
+#define GMONT_K_12 6
+#endif
+#ifndef GMONT_IL_16
+#define GMONT_IL_16 2
+#endif
+#ifndef GMONT_K_16
+#define GMONT_K_16 8
+#endif
+#ifndef GMONT_IL_20
+#define GMONT_IL_20 2
+#endif
+#ifndef GMONT_K_20
+#define GMONT_K_20 10
+#endif
+#ifndef GMONT_IL_24
+#define GMONT_IL_24 2
+#endif
+#ifndef GMONT_K_24
+#define GMONT_K_24 6
+#endif
+#ifndef GMONT_IL_28
+#define GMONT_IL_28 1
+#endif
+#ifndef GMONT_K_28
+#define GMONT_K_28 4
+#endif
+#ifndef GMONT_IL_32
+#define GMONT_IL_32 1
+#endif
+#ifndef GMONT_K_32
+#define GMONT_K_32 4
+#endif
+#ifndef GMONT_IL_40
+#define GMONT_IL_40 1
+#endif
+#ifndef GMONT_K_40
+#define GMONT_K_40 4
+#endif
+#ifndef GMONT_IL_48
+#define GMONT_IL_48 1
+#endif
+#ifndef GMONT_K_48
+#define GMONT_K_48 4
+#endif
+#ifndef GMONT_IL_64
+#define GMONT_IL_64 1
+#endif
+#ifndef GMONT_K_64
+#define GMONT_K_64 4
+#endif
+
+// GMONT_LAZY6_<L>: skip the intermediate sum correction at this L (Edwards
+// only, fs = 0, N < R/64; see gmont_ops_c.h addsub1).  Off everywhere: run 4
+// measured it against a K = 4 build and the 9% it gained at L = 20 and L = 28
+// is the same 9% the right loop width gains, so the two are confounded and it
+// was a 2% loss at L = 24 and L = 32.  Re-measure it against this table.
+#ifndef GMONT_LAZY6
+#define GMONT_LAZY6 0
+#endif
+
+// -DGMONT_INTERLEAVE=n and -DGMONT_LOOP_K=n override every entry of the table
+// at once, which is how the experiment package builds one variant per setting;
+// the per-L macros above override a single entry.  Neither has a default, so
+// an unset flag leaves the table in control.
+#ifdef GMONT_INTERLEAVE
+#define GMONT_IL_OF(l) GMONT_INTERLEAVE
+#else
+#define GMONT_IL_OF(l) GMONT_IL_##l
+#endif
+#ifdef GMONT_LOOP_K
+#define GMONT_K_OF(l) GMONT_LOOP_K
+#else
+#define GMONT_K_OF(l) GMONT_K_##l
+#endif
+
+// per-L tuning as compile-time constants.  The primary template covers any L
+// the table does not list (CMont is instantiated at other L by the host tests).
+template <int L> struct gm_tune
+{
+#ifdef GMONT_INTERLEAVE
+    enum { il = GMONT_INTERLEAVE };
+#else
+    enum { il = 2 };
+#endif
+#ifdef GMONT_LOOP_K
+    enum { k = GMONT_LOOP_K };
+#else
+    enum { k = 4 };
+#endif
+    enum { lazy6 = GMONT_LAZY6 };
+};
+#define GMONT_TUNE(l)                                                       \
+    template <> struct gm_tune<l> {                                         \
+        enum { il = GMONT_IL_OF(l), k = GMONT_K_OF(l), lazy6 = GMONT_LAZY6 }; \
+        static_assert((int)il >= 1 && (int)il <= 4,                         \
+            "GMONT_IL_" #l ": the interleave limit is 1..4");               \
+        static_assert((int)k >= 1, "GMONT_K_" #l " >= 1");                  \
+    };
+GMONT_TUNE(4) GMONT_TUNE(8) GMONT_TUNE(12) GMONT_TUNE(16) GMONT_TUNE(20)
+GMONT_TUNE(24) GMONT_TUNE(28) GMONT_TUNE(32) GMONT_TUNE(40) GMONT_TUNE(48)
+GMONT_TUNE(64)
+#undef GMONT_TUNE
+
 #if defined(GMONT_LSEL)
 #define GMONT_LON(l) GMONT_L_##l
 #ifndef GMONT_L_4
@@ -135,23 +308,26 @@ struct gmont_par
 #endif
 #endif
 
-// GMONT_SEL(X, l, t): X(l, t, 0) X(l, t, 1) if L = l is selected
+// GMONT_ON(on, X, l, t): X(l, t, 0) X(l, t, 1) if `on` is 1, nothing if it is 0
+#define GMONT_ON(on, X, l, t) GMONT_ON_(on, X, l, t)
+#define GMONT_ON_(on, X, l, t) GMONT_ON_##on(X, l, t)
+#define GMONT_ON_0(X, l, t)
+#define GMONT_ON_1(X, l, t) X(l, t, 0) X(l, t, 1)
+
+// GMONT_SEL(X, l, t): L = l unless GMONT_LSEL restricts the build to a subset
 #if defined(GMONT_LSEL)
-#define GMONT_SEL(X, l, t) GMONT_SEL_(GMONT_LON(l), X, l, t)
-#define GMONT_SEL_(on, X, l, t) GMONT_SEL__(on, X, l, t)
-#define GMONT_SEL__(on, X, l, t) GMONT_SEL_##on(X, l, t)
-#define GMONT_SEL_0(X, l, t)
-#define GMONT_SEL_1(X, l, t) X(l, t, 0) X(l, t, 1)
+#define GMONT_SEL(X, l, t) GMONT_ON(GMONT_LON(l), X, l, t)
 #else
 #define GMONT_SEL(X, l, t) X(l, t, 0) X(l, t, 1)
 #endif
 
-// Larger sizes are opt-in to keep default CUDA build times bounded.
-#ifdef GMONT_LSEL
-#define GMONT_WIDE(X) GMONT_SEL(X, 40, GMONT_TPI_40) GMONT_SEL(X, 48, GMONT_TPI_48) GMONT_SEL(X, 64, GMONT_TPI_64)
-#else
-#define GMONT_WIDE(X)
-#endif
+// The sizes over 1024 bits are always gated on their own GMONT_L_<l> (on by
+// default, so `run` reaches 2048 bits on CIOS), whether or not GMONT_LSEL is
+// restricting the rest.  Turn them off with -DGMONT_L_40=0 etc. when a build
+// only needs the smaller sizes and nvcc time or memory is the constraint.
+#define GMONT_WSEL(X, l, t) GMONT_ON(GMONT_L_##l, X, l, t)
+#define GMONT_WIDE(X) GMONT_WSEL(X, 40, GMONT_TPI_40) GMONT_WSEL(X, 48, GMONT_TPI_48) \
+    GMONT_WSEL(X, 64, GMONT_TPI_64)
 #define GMONT_CONFIGS(X)               \
     GMONT_SEL(X,  4, GMONT_TPI_4)      \
     GMONT_SEL(X,  8, GMONT_TPI_8)      \

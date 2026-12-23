@@ -59,7 +59,15 @@ static int g_force_rns = 0;         // -rns: use the RNS kernels even where a CI
 static int g_dpf = 0;               // -dpf: the FP64 engine (CDpf) where one is compiled
 static int g_occ = 0;               // -occ K: pad dynamic smem so at most K chain blocks fit per SM (0: no cap)
 
-// the CIOS setup for a b-bit modulus, if one is compiled and not overridden
+// The CIOS setup for a b-bit modulus, if one is compiled and not overridden.
+// This is the production path at every size the CIOS configurations cover
+// (2048 bits by default): run 4 measured integer CIOS ahead of both of the
+// alternatives everywhere they overlap.  The RNS Yao kernels (-rns) never won
+// below 1536 bits and only tied at 1536 and 2048 (849 vs 854, 1862 vs 1880),
+// and the FP64 engine (-dpf) lost at every size it was measured, by 13% at
+// 256 bits rising to 36% at 1024 -- and that was on an A100 at 1:2 FP64, where
+// the consumer targets are 1:32 or worse.  Both are kept as correctness
+// references and for sizes past the CIOS range.
 static bool cios_cfg(int bits, Cfg &c)
 {
     int L, fs, tpi, n;
@@ -993,14 +1001,44 @@ static int run_ecm_check(const E &he, const E &de, Setup &S, mpz_t p, int L, uin
     return bad;
 }
 
+// ---------------------------------------------------------------------------
+// The widest window whose table fits the device.  The per-curve table is the
+// whole memory footprint: EDW_NVAL(1 << (w - 2)) values of nw words for every
+// curve in flight, which at w = 7 and 1024 bits is 19 KB a curve and 540 MB
+// over a 27648-curve wave.  (gmp-ecm's GPU stage 1 walks the scalar bit by bit
+// with no table at all and ships 10.6 MB for the same wave, so this is the one
+// place where the wNAF buys fewer multiplies at a large memory cost.)
+//
+// Measure against what the device actually has free, not a fixed cap: run 4
+// sized this at a hardcoded 1.5 GB, and its 2048-bit FP64 case passed its
+// correctness check and then died in cudaMalloc on a device with 2.7 GB free.
+// Narrowing the window costs a few percent more point operations; w = 4 is the
+// floor, and below that the caller's allocation is going to fail regardless.
+// ---------------------------------------------------------------------------
+static int window_cap(size_t nw, size_t ncurves, int verbose)
+{
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess)
+        fr = (size_t)1500 << 20;                        // fall back to the old fixed cap
+    (void)tot;
+    // leave room for the point state, the digit stream and allocator slack
+    const size_t keep = fr / 8 + ((size_t)64 << 20);
+    const size_t budget = fr > keep ? fr - keep : fr / 2;
+    int w = 7;
+    while (w > 4 && (size_t)EDW_NVAL(1 << (w - 2)) * nw * ncurves * 4 > budget)
+        w--;
+    if (w < 7 && verbose >= 0)
+        printf("  window reduced to w=%d: a w=7 table for %d curves needs %.0f MB of the %.0f MB free\n",
+            w, (int)ncurves, (double)((size_t)EDW_NVAL(32) * nw * ncurves * 4) / (1 << 20),
+            (double)fr / (1 << 20));
+    return w;
+}
+
 // timing: random N of the full size, default chunk size
 template <class E>
 static void run_ecm_time(const E &de, Setup &S, int L, uint64_t b1)
 {
-    int wmax = 7;
-    // keep the per-lane value buffer within ~1.5 GB
-    while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * L * 4 > (size_t)1500 << 20)
-        wmax--;
+    int wmax = window_cap(S.nw, L, 0);
     EdwJob job;
     job.init(S, L, wmax, b1, 65536, 2);
     {
@@ -1355,9 +1393,7 @@ static int ecmc_one(Setup &S, int mode, mpz_t p, int L, uint64_t b1, int *ran)
     }
     else
     {
-        int wmax = 7;
-        while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * L * 4 > (size_t)1500 << 20)
-            wmax--;
+        int wmax = window_cap(S.nw, L, 0);
         EdwJob job;
         job.init(S, L, wmax, b1, 65536, 2);
         {
@@ -1516,9 +1552,7 @@ static int drv_one(Setup &S, DrvOpts &o, int *ran, int *saved)
             printf("  %s T=%d: %d curves (%d wave(s) of %d)\n", S.name, (int)R::T, L, L / wave, wave);
     }
 
-    int wmax = 7;
-    while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * (size_t)L * 4 > (size_t)1500 << 20)
-        wmax--;
+    int wmax = window_cap(S.nw, L, o.verbose);
 
     DevTabs t;
     t.cmode = UseCT<R>::v;
@@ -1619,9 +1653,7 @@ static int prof_one(Setup &S, const DrvOpts &o, int *ran)
     if (bpsm < 1) bpsm = 1;
     const int wave = g_sms * bpsm * R::CPB;
     const int L = o.ncurves > 0 ? (o.ncurves + R::CPB - 1) / R::CPB * R::CPB : wave * o.waves;
-    int wmax = 7;
-    while (wmax > 4 && (size_t)EDW_NVAL(1 << (wmax - 2)) * S.nw * (size_t)L * 4 > (size_t)1500 << 20)
-        wmax--;
+    int wmax = window_cap(S.nw, L, o.verbose);
 
     DevTabs t;
     t.cmode = UseCT<R>::v;
@@ -1800,7 +1832,7 @@ static int do_run(const char *nstr, DrvOpts &o)
     static const int bandtab[] = { 256, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048 };
     Cfg c;
     c.wb = 32; c.yao = 1; c.n = 0; c.bits = 0; c.mont = 0;
-    if (!cios_cfg(bits, c))         // CIOS for N up to 1024 bits (as compiled), else RNS
+    if (!cios_cfg(bits, c))         // CIOS for N up to 2048 bits (as compiled), else RNS
         for (size_t i = 0; i < sizeof(bandtab) / sizeof(bandtab[0]); i++)
             if (bits <= bandtab[i]) { c.bits = bandtab[i]; break; }
     if (!c.bits)

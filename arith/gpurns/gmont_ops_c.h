@@ -52,24 +52,22 @@
 #ifndef GMONT_OUTER_UNROLL
 #define GMONT_OUTER_UNROLL 0        // 1: unroll the outer (rank) loop too (more code, TPI > 1)
 #endif
-#ifndef GMONT_INTERLEAVE
-#define GMONT_INTERLEAVE 4
-#endif
-static_assert(GMONT_INTERLEAVE >= 1 && GMONT_INTERLEAVE <= 4, "interleave must be 1..4");
+// the products-in-flight limit is per-L: gm_tune<L>::il (gmont.h), overridden
+// for every L at once by -DGMONT_INTERLEAVE=n
 #ifndef GMONT_DUAL_ROLL
-#define GMONT_DUAL_ROLL 0
+#define GMONT_DUAL_ROLL 1           // dual accumulators also under the rolled loop; every run-3
+                                    // and run-4 variant used this and none was slower for it
 #endif
 #ifndef GMONT_V_DUAL
 #define GMONT_V_DUAL 1              // TPI = 1: dual (even / odd position) accumulators, see gm_dual
 #endif
 #ifndef GMONT_LOOP_MINL
-#define GMONT_LOOP_MINL 24          // L >= this: rolled multiplier loop, GMONT_LOOP_K rows per trip
-                                    // (gmp-ecm's GPU code unrolls only up to L = 20); 99: never
+#define GMONT_LOOP_MINL 8           // L >= this: rolled multiplier loop, gm_tune<L>::k rows per
+                                    // trip (falling to 2 or 1 if that does not divide W); 99: never.
+                                    // Runs 3 and 4 measured every CIOS variant at 8.
 #endif
-#ifndef GMONT_LOOP_K
-#define GMONT_LOOP_K 4              // rows per trip of the rolled loop (falls to 2 or 1 if it
-                                    // does not divide W)
-#endif
+// rows per trip is per-L: gm_tune<L>::k (gmont.h), overridden for every L at
+// once by -DGMONT_LOOP_K=n
 #ifndef GDPF_LOOP_MINN
 #define GDPF_LOOP_MINN 13           // FP64 engine: n >= this: rolled row loop, GDPF_LOOP_K rows per trip
 #endif
@@ -327,7 +325,10 @@ struct CMont
         TPB = 32 * GMONT_WPB, CPB = TPB / TPI, T = GMONT_WPB,
         NW = L_ / TPI, MONT = 1, CT = 0,
         LOOP = L_ >= GMONT_LOOP_MINL,
-        KR = !LOOP ? L_ / TPI : (L_ / TPI) % GMONT_LOOP_K == 0 ? GMONT_LOOP_K : (L_ / TPI) % 2 == 0 ? 2 : 1
+        // rows per trip and products in flight come from the per-L table in
+        // gmont.h (gm_tune), so one binary runs each size at its measured best
+        KTUNE = gm_tune<L_>::k, IL = gm_tune<L_>::il,
+        KR = !LOOP ? L_ / TPI : (L_ / TPI) % KTUNE == 0 ? KTUNE : (L_ / TPI) % 2 == 0 ? 2 : 1
     };
     static_assert(L_ % TPI == 0 && (TPI & (TPI - 1)) == 0 && TPI <= 32, "TPI: a power of 2 dividing L");
     static_assert(TPI == 1 || L_ / TPI >= 2, "W >= 2 when TPI > 1 (overflow resolution)");
@@ -543,11 +544,12 @@ struct CMont
         else
         {
             add_cin(s, cin);
-#if GMONT_LAZY6
             // Edwards only, N < R/64. Subtrahends remain < 2N, so the
             // existing borrow correction suffices. Sums can reach 6N
             // (C+G in doubling); products < 36N^2 reduce back below 2N.
-            if (!FS && !P.n52 && (P.N[L_ - 1] >> 26) == 0)
+            // Per-L (gm_tune<L_>::lazy6, gmont.h); off by default, so the
+            // branch folds away and this is the full-correction path.
+            if (gm_tune<L_>::lazy6 && !FS && !P.n52 && (P.N[L_ - 1] >> 26) == 0)
             {
                 GRNS_UNROLL
                 for (int j = 0; j < NR; j++)
@@ -556,7 +558,6 @@ struct CMont
                         z.w[s0 + j][w] = s[j][w];
                 return;
             }
-#endif
             uint32_t d[NR][W];
             const uint32_t bt = sub_mod<1>(d, s);
             const bool use_d = top || !bt;
@@ -922,7 +923,7 @@ GMONT_NOUNROLL
     template <int START, int CNT>
     GRNS_HDI void group(const CMulOp<V> (&op)[CNT], int s0, GmI<1>) const
     {
-        enum { N = CNT - START < GMONT_INTERLEAVE ? CNT - START : GMONT_INTERLEAVE };
+        enum { N = CNT - START < (int)IL ? CNT - START : (int)IL };
         CMulOp<V> part[N];
         GRNS_UNROLL
         for (int i = 0; i < N; i++) part[i] = op[START + i];

@@ -1,0 +1,39 @@
+echo 3687238383689675386395695664136743150856994735408026147694934752392531363100198077457405364627908194833370214847811815276467829666285738621956465655185229455447575015371524688885669284724448109475907420135993541236928852774149 | ecm -v -gpu 1000000
+GMP-ECM 7.0.6 [configured with GMP 6.2.0, --enable-asm-redc, --enable-gpu] [ECM]
+Tuned for x86_64/params.h
+Running on executor.sppdg.ad
+Input number is 3687238383689675386395695664136743150856994735408026147694934752392531363100198077457405364627908194833370214847811815276467829666285738621956465655185229455447575015371524688885669284724448109475907420135993541236928852774149 (226 digits)
+Using MODMULN [mulredc:1, sqrredc:1]
+GPU: will use device -1: NVIDIA A100 80GB PCIe, compute capability 8.0, 108 MPs.
+GPU: maxSharedPerBlock = 49152 maxThreadsPerBlock = 1024 maxRegsPerBlock = 65536
+GPU: Selection and initialization of the device took 22ms
+GPU: kernel TPI=1 L=24 (768 bits): 27648 curves, 0.0022 us per curve-bit
+GPU: kernel TPI=2 L=12 (768 bits): 20736 curves, 0.00264 us per curve-bit
+GPU: kernel TPI=4 L=6 (768 bits): 17280 curves, 0.00295 us per curve-bit
+GPU: kernel TPI=8 L=3 (768 bits): 13824 curves, 0.00368 us per curve-bit
+GPU: kernel TPI=16 L=2 (1024 bits): 8640 curves, 0.00853 us per curve-bit
+GPU: polynomial stage 2 (EDS-BGS does not fit this GPU here)
+Using B1=1000000, B2=1045563762, sigma=3:1378951597-1378979244 (27648 curves)
+dF=4096, k=6, d=39270, d2=13, i0=13
+Expected number of curves to find a factor of n digits (assuming one exists):
+35      40      45      50      55      60      65      70      75      80
+1116    10758   124079  1647110 2.5e+07 4.1e+08 8.2e+09 3.5e+11 7.1e+16 9.6e+21
+Computing batch product (of 1442099 bits) of primes up to B1=1000000 took 13ms
+Copying 10616832 bytes of curves data to GPU
+GPU: Using device code targeted for architecture compile_80
+GPU: Ptx version is 80
+GPU: maxThreadsPerBlock = 128
+GPU: numRegsPerThread = 255 sharedMemPerBlock = 0 bytes
+GPU: 768-bit arithmetic (TPI=1, L=24), 216 blocks x 128 threads, input number is 750 bits
+Computing 16 bits/call, 1/1442099 (0.0%)
+Computing 32 bits/call, 17/1442099 (0.0%)
+Computing 64 bits/call, 49/1442099 (0.0%)
+Computing 1644 bits/call, 6965/1442099 (0.5%)
+Computing 1644 bits/call, 23405/1442099 (1.6%), ETA 87 + 1 = 88 seconds (~3 ms/curves)
+Computing 1644 bits/call, 154925/1442099 (10.7%), ETA 78 + 9 = 88 seconds (~3 ms/curves)
+Computing 1644 bits/call, 319325/1442099 (22.1%), ETA 68 + 19 = 88 seconds (~3 ms/curves)
+Computing 1644 bits/call, 483725/1442099 (33.5%), ETA 58 + 29 = 88 seconds (~3 ms/curves)
+Computing 1644 bits/call, 648125/1442099 (44.9%), ETA 48 + 39 = 88 seconds (~3 ms/curves)
+Copying results back to CPU (longest launch 104 ms) ...
+Computing 27648 Step 1 took 87874ms of CPU time / 88307ms of GPU time
+Throughput: 313.088 curves per second (on average 3.19ms per Step 1)
