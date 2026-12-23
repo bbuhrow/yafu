@@ -173,7 +173,30 @@ gcc's `tzcnt` is not listed, because CPUs without BMI1 run it as `bsf`.
 should print " Dropped an incomplete last line" if the kill cut a line, and
 carry on.
 
-## 7. Things that bit during the port
+## 7. Packaging for NFS@Home
+
+The Windows executables go out under the `windows_x86_64` platform, for the
+same five apps as the other platforms (BOINC_LINUX.md section 7):
+
+| Executable | App | Version 1.61 file |
+|---|---|---|
+| `gnfs-lasieve4I14e.exe` | `lasieved` | `lasieved_1.61_windows_x86_64.exe` |
+| `gnfs-lasieve4I15e.exe` | `lasievee`, `lasievee_small` | `lasievee_1.61_windows_x86_64.exe` |
+| `gnfs-lasieve4I16e.exe` | `lasieve5f`, `lasievef_small` | `lasieve5f_1.61_windows_x86_64.exe` |
+
+```sh
+VERSION=1.61 sh package_boinc_windows.sh [bindir [outdir]]   # in the MSYS2 shell
+```
+
+This writes `<outdir>/<app>/1.61/windows_x86_64/` (default `boinc-win/apps/`)
+with the renamed file and a `version.xml` marking it as the main program
+(optional for a single file; the 1.60 Windows directories had none). Each
+file needs its `.sig` next to it, made on the signing machine with the
+project's code-signing key. The build machine has no route to the server, so
+the finished `apps/` tree is carried over and registered as in BOINC_LINUX.md
+section 7 (`bin/update_versions --noconfirm`, then `touch reread_db`).
+
+## 8. Things that bit during the port
 
 - **LLP64.** On Windows `long` is 32 bits, so any `mpz_*_ui` call given a
   64-bit word truncates it silently. `ecm.c` and `pm1.c` now use `mpz_import`

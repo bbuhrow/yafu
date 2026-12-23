@@ -7,7 +7,13 @@
 #   outdir  default <bindir>/apps
 # Environment:
 #   VERSION  app version (default 1.60)
-#   APPS     "I:appname ..." (default "14:lasieved 15:lasievee 16:lasieve5f")
+#   APPS     "I:appname[=filebase] ..." (default: the five NFS@Home apps,
+#            "14:lasieved 15:lasievee 15:lasievee_small=lasievee
+#             16:lasieve5f 16:lasievef_small=lasieve5f").
+#            filebase names the physical file (<filebase>_<VERSION>_<platform>);
+#            it defaults to appname. The *_small apps ship the same file under
+#            the same name as lasievee / lasieve5f, which update_versions
+#            accepts because the copies in download/ are identical.
 #
 # Each app gets
 #   <outdir>/<app>/<VERSION>/x86_64-pc-linux-gnu/<app>_<VERSION>_x86_64-pc-linux-gnu
@@ -21,7 +27,7 @@ set -e
 BIN=${1:-boinc-linux}
 OUT=${2:-$BIN/apps}
 VERSION=${VERSION:-1.60}
-APPS=${APPS:-"14:lasieved 15:lasievee 16:lasieve5f"}
+APPS=${APPS:-"14:lasieved 15:lasievee 15:lasievee_small=lasievee 16:lasieve5f 16:lasievef_small=lasieve5f"}
 PLAT=x86_64-pc-linux-gnu
 
 md5() { if command -v md5sum >/dev/null; then md5sum < "$1" | cut -c1-32; else command md5 -q "$1"; fi; }
@@ -29,17 +35,20 @@ size() { wc -c < "$1" | tr -d ' '; }
 
 for pair in $APPS; do
     I=${pair%%:*}; APP=${pair#*:}
+    BASE=${APP#*=}; APP=${APP%%=*}        # "app=filebase", or just "app"
     SRC="$BIN/gnfs-lasieve4I${I}e"
     [ -f "$SRC" ] || { echo "missing $SRC (run build_boinc_linux.sh)"; exit 1; }
     # an x86-64 ELF executable (bytes 1-3 "ELF", byte 5 class 2 = 64-bit)
     [ "$(od -An -c -N4 "$SRC" | tr -d ' ')" = "177ELF" ] &&
     [ "$(od -An -tu1 -j4 -N1 "$SRC" | tr -d ' ')" = 2 ] ||
         { echo "$SRC is not a 64-bit ELF executable"; exit 1; }
-    F=${APP}_${VERSION}_$PLAT
+    F=${BASE}_${VERSION}_$PLAT
     D="$OUT/$APP/$VERSION/$PLAT"
     mkdir -p "$D"
     cp "$SRC" "$D/$F"
     chmod 755 "$D/$F"
+    # Optional for a single file (it is the main program by default; the
+    # 1.60 deployment had none), but harmless and explicit.
     cat > "$D/version.xml" <<EOF
 <version>
     <file>

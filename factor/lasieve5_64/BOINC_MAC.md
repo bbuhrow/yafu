@@ -288,23 +288,34 @@ directory. It should print " Dropped an incomplete last line" if the kill cut
 a line, and then " Resuming with -f <the last special-q seen>". The relations
 of that last special-q are written again; that's expected.
 
-## 8. Packaging for NFS@Home
+## 8. Packaging and deploying for NFS@Home
 
 NFS@Home gets one universal file per app, registered under both Mac
-platforms:
+platforms. There are five lattice-siever apps; `lasievee_small` and
+`lasievef_small` ship the same file as `lasievee` and `lasieve5f` under the
+same name (see BOINC_LINUX.md section 7 for the five-app table):
 
-| Siever | App | Version 1.60 file |
+| Siever | App | Version 1.61 file |
 |---|---|---|
-| `gnfs-lasieve4I14e` | `lasieved` | `lasieved_1.60_universal-apple-darwin` |
-| `gnfs-lasieve4I15e` | `lasievee` | `lasievee_1.60_universal-apple-darwin` |
-| `gnfs-lasieve4I16e` | `lasieve5f` | `lasieve5f_1.60_universal-apple-darwin` |
+| `gnfs-lasieve4I14e` | `lasieved` | `lasieved_1.61_universal-apple-darwin` |
+| `gnfs-lasieve4I15e` | `lasievee`, `lasievee_small` | `lasievee_1.61_universal-apple-darwin` |
+| `gnfs-lasieve4I16e` | `lasieve5f`, `lasievef_small` | `lasieve5f_1.61_universal-apple-darwin` |
 
 ```sh
-sh package_boinc_mac.sh          # VERSION=1.60 and APPS=... to change
+VERSION=1.61 sh package_boinc_mac.sh [bindir [outdir]]   # APPS=... to change the set
 ```
 
-This writes `boinc-mac/apps/<app>/1.60/{x86_64,arm64}-apple-darwin/`, each
-holding the file and a `version.xml` that marks it as the main program.
+This writes `<outdir>/<app>/1.61/{x86_64,arm64}-apple-darwin/` (default
+`boinc-mac/apps/`) for all five apps, each holding the file and a
+`version.xml` that marks it as the main program (optional for a single file,
+but harmless).
+
+Deploying is the same as for Linux (BOINC_LINUX.md section 7): copy the
+`apps/` tree to the server, delete the `._*` AppleDouble files macOS `tar`
+adds, run `bin/update_versions --noconfirm` in the project directory, then
+`touch reread_db` so the feeder picks the new versions up. Five apps on two
+Mac platforms give ten `App version added` lines and three new files in
+`download/`.
 
 **Why one universal file works on both platforms.** The BOINC client starts
 an app with `execv()` (`client/app_start.cpp`), directly or through the
@@ -337,8 +348,8 @@ sign_executable lasieve5f_1.60_universal-apple-darwin code_sign_private \
     > lasieve5f_1.60_universal-apple-darwin.sig
 ```
 
-Then copy `boinc-mac/apps/*` into the project's `apps/` and run
-`update_versions`.
+The `.sig` goes next to the file in both platform directories before the
+copy to the server.
 
 **Testing under a real client.** BOINC's `client/app_test.cpp` runs one job
 without a project. `boinc_app_test_lasieve.patch` adds a lasieve case to it:

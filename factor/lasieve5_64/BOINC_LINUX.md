@@ -301,24 +301,67 @@ functions were resolved inside each copy's partial link.
 combined executable is linked without it, as on Windows. Its output is the
 same in every test above.
 
-## 7. Packaging and signing for NFS@Home
+## 7. Packaging and deploying for NFS@Home
 
-The three sievers go out under the same app names and version as the Mac
-release:
+The sievers go out under the same app names and version on every platform.
+NFS@Home has **five** lattice-siever apps, two of which ship the same file as
+another under the same physical name (1.60 and 1.61 were both deployed this
+way; `update_versions` accepts the second copy because the file in
+`download/` is identical):
 
-| Executable | App | File |
+| Executable | App | File (version 1.61) |
 |---|---|---|
-| `gnfs-lasieve4I14e` | `lasieved` | `lasieved_1.60_x86_64-pc-linux-gnu` |
-| `gnfs-lasieve4I15e` | `lasievee` | `lasievee_1.60_x86_64-pc-linux-gnu` |
-| `gnfs-lasieve4I16e` | `lasieve5f` | `lasieve5f_1.60_x86_64-pc-linux-gnu` |
+| `gnfs-lasieve4I14e` | `lasieved` | `lasieved_1.61_x86_64-pc-linux-gnu` |
+| `gnfs-lasieve4I15e` | `lasievee` | `lasievee_1.61_x86_64-pc-linux-gnu` |
+| `gnfs-lasieve4I15e` | `lasievee_small` | the same `lasievee_1.61_x86_64-pc-linux-gnu` |
+| `gnfs-lasieve4I16e` | `lasieve5f` | `lasieve5f_1.61_x86_64-pc-linux-gnu` |
+| `gnfs-lasieve4I16e` | `lasievef_small` | the same `lasieve5f_1.61_x86_64-pc-linux-gnu` |
 
 ```sh
-sh package_boinc_linux.sh          # VERSION=1.60 and APPS=... to change
+VERSION=1.61 sh package_boinc_linux.sh [bindir [outdir]]   # APPS=... to change the set
 ```
 
-This writes `boinc-linux/apps/<app>/1.60/x86_64-pc-linux-gnu/`, holding the
-file and a `version.xml` that marks it as the main program. There's no plan
+This writes `<outdir>/<app>/1.61/x86_64-pc-linux-gnu/` (default
+`boinc-linux/apps/`) for all five apps, each holding the file and a
+`version.xml` that marks it as the main program. The `version.xml` is
+optional when a version has a single file, which is the main program by
+default (the 1.60 deployment had none), but it is harmless. There's no plan
 class: the one executable serves every x86_64 Linux host.
+
+**Deploying.** Copy the `apps/` tree into the project's `apps/` on the
+server, then register it from the project directory:
+
+```sh
+tar cf - -C boinc-linux/apps . | ssh boincadm@escatter11 'cd ~/projects/nfs/apps && tar xpf -'
+ssh boincadm@escatter11 'cd ~/projects/nfs/apps && find . -path "*/1.61/*" -name "._*" -delete'
+ssh boincadm@escatter11 'cd ~/projects/nfs && bin/update_versions --noconfirm && touch reread_db'
+```
+
+Things learned deploying 1.61 (2026-12-23):
+
+- **AppleDouble files.** `tar` on macOS adds a `._name` file beside every
+  file. They land in `apps/` and would be taken for extra version files, so
+  delete them (the `find ... -delete` above) before `update_versions`.
+- **`update_versions`** prints one `App version added successfully; ID=n` per
+  app and platform it adds (15 lines for five apps on three platforms) and
+  copies each distinct file into `download/`; it skips directories it has
+  seen and anything it can't interpret (`old is not a version number`, or the
+  `buda` docker wrapper's `No file was marked as the main program`). Without
+  `--noconfirm` it asks before each addition.
+- **The feeder must reread the database** before the scheduler hands out the
+  new versions: `touch reread_db` in the project directory. The feeder
+  removes the file within seconds and reprints its `have apps for ...`
+  summary in `log_<host>/feeder.log`. (`bin/stop; bin/start` also works.)
+- **Checking.** The deployed versions per app and platform are on the
+  project's `apps.php` page (log in, then click through each app). The
+  `boincadm` account has no direct database access, so the `update_versions`
+  output and `ls download/*_1.61_*` are the command-line evidence.
+- **Test runs must pass `-a` or `-r`.** The BOINC `main` appends
+  `-R -o output_data input_data` to whatever it is given, and with no side
+  option the siever exits 1 after 0.3 s with `Please use -a or -r` in
+  `stderr.txt`, while stdout shows only `Resuming with -f 0 -c 1` and an empty
+  `output_data` is still created. A check that only looks for the output
+  file would call that a pass.
 
 **BOINC code signing.** Sign each file with the project's code-signing key
 and put the `.sig` next to it:
@@ -339,5 +382,6 @@ To check a signature against the public key:
 crypt_prog -verify <file> <file>.sig code_sign_public   # "signature is valid"
 ```
 
-Then copy `boinc-linux/apps/*` into the project's `apps/` and run
-`update_versions`.
+Put each `.sig` next to its file before the copy above; `update_versions`
+reads it from `apps/` (nothing else is needed, and `download/` holds no
+`.sig` files).
