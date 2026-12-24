@@ -7,7 +7,9 @@ define(`error_exit',
        `errprint(__file__:__line__`: ERROR: $*
 ')m4exit(`1')')dnl
 
-define(l1_bits,15)dnl
+dnl l1_bits: log2 of the sieve block; -Dl1_bits=16 on the m4 command line
+dnl overrides it (must match L1_BITS in siever-config.h).
+ifdef(`l1_bits',,`define(l1_bits,15)')dnl
 define(n_i,eval(2**n_i_bits))dnl
 define(n_i_mask,eval(n_i-1))dnl
 define(l1_size,eval(2**l1_bits))dnl

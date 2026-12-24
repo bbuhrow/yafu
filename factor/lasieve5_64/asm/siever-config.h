@@ -27,7 +27,13 @@ void bzero(void*,size_t);
 int psp(mpz_t n);
 
 
+/* log2 of the sieve block in bytes: 15 is the 32 KB L1D of most x86 CPUs.
+   Overridable with -DL1_BITS=16 (Makefile knob L1_BITS=16) for the 48 KB
+   and larger L1D caches; asm/ls-defs.asm must get the same value, which the
+   Makefiles arrange. */
+#ifndef L1_BITS
 #define L1_BITS 15
+#endif
 #define ULONG_RI
 typedef unsigned u32_t;
 typedef int i32_t;
@@ -55,6 +61,13 @@ typedef unsigned long ulong;
 
 int asm_cmp(ulong*a,ulong*b);
 
+/* The assembly in asm/ is x86-64 only.  Elsewhere (arm64) the siever uses
+   the C versions that these switches otherwise replace. */
+#if defined(__x86_64__)
+#define LASIEVE_X86_ASM
+#endif
+
+#ifdef LASIEVE_X86_ASM
 #define HAVE_ASM_GETBC
 void ASM_ATTR asm_getbc(u32_t,u32_t,u32_t,u32_t*,u32_t*,u32_t*,u32_t*);
 #define ASM_SCHEDSIEVE
@@ -99,6 +112,9 @@ unsigned char*,unsigned char*,u16_t*,unsigned char*);
 #define HAVE_MM_LASIEVE_SETUP_64
 #define  MAX_FB_PER_P 2
 #define ASM_RESCALE
+#else
+#define  MAX_FB_PER_P 2
+#endif /* LASIEVE_X86_ASM */
 
 
 #if 1

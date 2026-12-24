@@ -28,10 +28,13 @@
 #   DEBUG         Set to 1 for a debug build
 #
 # Target CPU (also forwarded to asm/):
-#   ARCH          -march value                (default: native)
+#   ARCH          -march value                (default: native; empty for
+#                 none, e.g. arm64 macOS, where clang's default is the M1)
 #   TUNE          -mtune value                (default: none)
 #                 For distributable binaries use e.g. ARCH=x86-64 TUNE=generic,
 #                 or ARCH=x86-64-v4 TUNE=generic AVX512_ALL=1.
+#   TARGET_FLAGS  Extra flags for every compile and link, e.g. on macOS
+#                 "-arch x86_64 -mmacosx-version-min=10.13" (default: none)
 #
 # BOINC build (main() then talks to the BOINC client):
 #   BOINC=1       Define HAVE_BOINC, link libboinc_api/libboinc with $(CXX)
@@ -42,14 +45,24 @@
 # AVX-512 feature flags (set individually or use AVX512_ALL=1 for all):
 #   AVX512_ALL        Enable all AVX-512 sieve paths
 #   AVX512_ECM        AVX-512 ECM
-#   AVX512_LASETUP    AVX-512 lasieve setup
+#   AVX512_LASETUP    AVX-512 lasieve setup (not in AVX512_ALL since the
+#                     AVX2 setup is faster; opt-in)
 #   AVX512_LASCHED    AVX-512 scheduler  (also forwarded to asm/)
 #   AVX512_TD         AVX-512 trial division  (ICC only)
-#   AVX512_TDSCHED    AVX-512 TD scheduler
+#   AVX512_TDSCHED    AVX-512 TD bucket re-scan (opt-in, not in AVX512_ALL)
 #   AVX512_SIEVE1     AVX-512 sieve pass 1
 #   AVX512_TDS0       AVX-512 TDS0
 #   AVX512_SIEVE_SEARCH  AVX-512 sieve search
+#
+# AVX2 feature flags (set individually or use AVX2_ALL=1 for all; need
+# ARCH=x86-64-v3):
+#   AVX2_ALL          Enable all AVX2 paths
+#   AVX2_LASCHED      AVX2 scheduler (lasched + medsched, 8 lanes; also
+#                     forwarded to asm/)
+#   AVX2_LASETUP      AVX2 lattice setup (root transform + recurrence, 16 lanes)
 #   LASTATS           Gather statistics
+#   L1_BITS           log2 of the sieve block (default 15 = 32 KB; try 16)
+#   SCHED_SHIFT       shift applied to schedule_sizebits (default per platform)
 #   MPQS              Enable MPQS
 #
 # Standalone usage examples:
@@ -69,7 +82,9 @@ GMP_LIBDIR ?= /usr/lib
 ARCH       ?= native
 TUNE       ?=
 
-ARCH_FLAGS := -march=$(ARCH) $(if $(TUNE),-mtune=$(TUNE))
+TARGET_FLAGS ?=
+
+ARCH_FLAGS := $(if $(ARCH),-march=$(ARCH)) $(if $(TUNE),-mtune=$(TUNE))
 
 ifndef DETECTED_OS
     ifeq ($(OS),Windows_NT)
@@ -115,7 +130,7 @@ GMP_LIB := $(GMP_LIBDIR)/libgmp.a
 #
 CFLAGS_BASE := \
     -Wall -Wno-unused-variable -Wno-unused-function \
-    -Ofast -fomit-frame-pointer $(ARCH_FLAGS) -funroll-loops \
+    -Ofast -fomit-frame-pointer $(TARGET_FLAGS) $(ARCH_FLAGS) -funroll-loops \
     -I$(GMP_INCDIR) -L$(GMP_LIBDIR) -I../../include -fcommon
 
 ifeq ($(DETECTED_OS),Windows)
@@ -156,6 +171,7 @@ endif
 # doesn't need its own hardcoded values.  AVX512 flags are appended below.
 ASM_FLAGS := CC=$(CC) GMP_INCDIR=$(GMP_INCDIR) DETECTED_OS=$(DETECTED_OS) \
              ARCH=$(ARCH) $(if $(TUNE),TUNE=$(TUNE)) \
+             $(if $(TARGET_FLAGS),TARGET_FLAGS="$(TARGET_FLAGS)") \
              $(if $(DEBUG),DEBUG=$(DEBUG))
 
 
@@ -177,6 +193,17 @@ ifeq ($(AVX512_LASCHED),1)
     ASM_FLAGS += AVX512_LASCHED=1
 endif
 
+# LASCHED_SKIP3 (default 1): the vector bucket fills drop the entries of
+# cells with 3 | gcd(i,j), 1/9 of all, which can never give a relation
+# (asm/lasched.h).  About 2 % of wall time on x86-64, output identical.
+# LASCHED_SKIP3=0 builds without it; LASIEVE_NOSKIP3=1 in the environment
+# turns it off at run time.
+LASCHED_SKIP3 ?= 1
+ifeq ($(LASCHED_SKIP3),1)
+    CFLAGS += -DLASCHED_SKIP3
+    ASM_FLAGS += LASCHED_SKIP3=1
+endif
+
 ifeq ($(AVX512_TD),1)
     ifeq ($(COMPILER_FAMILY),icc)
         CFLAGS    += -DAVX512_TD
@@ -184,6 +211,29 @@ ifeq ($(AVX512_TD),1)
     endif
 endif
 
+# --- AVX2 feature flags (the x86-64-v3 flavour) -----------------------------
+# Need a compiler target with AVX2 and BMI1 (ARCH=x86-64-v3).  AVX2_ALL=1
+# turns on every AVX2 path; the individual flags are for experiments.
+ifeq ($(AVX2_LASCHED),1)
+    CFLAGS    += -DAVX2_LASCHED
+    ASM_FLAGS += AVX2_LASCHED=1
+endif
+ifeq ($(AVX2_LASETUP),1)
+    CFLAGS    += -DAVX2_LASIEVE_SETUP
+endif
+ifeq ($(AVX2_ALL),1)
+    CFLAGS    += -DAVX2_LASCHED -DAVX2_LASIEVE_SETUP
+    ASM_FLAGS += AVX2_LASCHED=1
+endif
+# SETUP_AVX2=selftest: check every AVX2 lattice-setup result against the
+# scalar code at run time (abort on a difference).
+ifeq ($(SETUP_AVX2),selftest)
+    CFLAGS += -DAVX2_SETUP_SELFTEST
+endif
+# EXTRA_CFLAGS: anything else for experiments, e.g. -DSETUP_AVX2_NV=2
+CFLAGS += $(EXTRA_CFLAGS)
+
+# Opt-in; see the note above AVX512_ALL.
 ifeq ($(AVX512_TDSCHED),1)
     CFLAGS += -DAVX512_TDSCHED
 endif
@@ -204,21 +254,68 @@ ifeq ($(LASTATS),1)
     CFLAGS += -DGATHER_STAT
 endif
 
+# SCHED_SHIFT=n: add n to every entry of schedule_sizebits (the number of
+# strips each schedule covers before its buckets are emptied; see the table
+# in asm/siever-config.c).  Negative values are allowed.  Unset means the
+# per-platform default in siever-config.c (0 on x86-64, 1-2 on arm64).
+SCHED_SHIFT ?=
+ifneq ($(SCHED_SHIFT),)
+    CFLAGS += -DSCHED_SIZEBITS_SHIFT=$(SCHED_SHIFT)
+endif
+
+# SETUP_REDC=0: classical root transform in lasieve_setup instead of the
+# Montgomery one (lasieve-prepn.c), for A/B measurements.
+ifeq ($(SETUP_REDC),0)
+    CFLAGS += -DLASIEVE_SETUP_NO_REDC
+endif
+ifeq ($(SETUP_REDC),selftest)
+    CFLAGS += -DSETUP_REDC_SELFTEST
+endif
+
+# RI_ASM=1: las-style inline-asm lattice reduction in get_recurrence_info
+# (recurrence6.c, x86-64 only; faster only on CPUs with a slow integer
+# divider such as Cascade Lake, slower on Zen 4). RI_ASM=selftest builds
+# it and checks every result against the plain loop.
+ifeq ($(RI_ASM),1)
+    CFLAGS += -DUSE_RI_ASM
+endif
+ifeq ($(RI_ASM),selftest)
+    CFLAGS += -DUSE_RI_ASM -DRI_SELFTEST
+endif
+
+# L1_BITS=16: 64 KB sieve block instead of 32 KB (asm/siever-config.h and
+# asm/ls-defs.asm default to 15).  Forwarded to asm/ so the m4-generated
+# line sievers and schedulers use the same block size as the C code.
+L1_BITS ?=
+ifneq ($(L1_BITS),)
+    CFLAGS    += -DL1_BITS=$(L1_BITS)
+    ASM_FLAGS += L1_BITS=$(L1_BITS)
+endif
+
 ifeq ($(MPQS),1)
     CFLAGS += -DGGNFS_MPQS
 endif
 
+# AVX512_TDSCHED is not part of AVX512_ALL: the gather-based trial-division
+# bucket re-scan measured slower than the scalar one on every CPU tested
+# (Cascade Lake, Skylake-SP, Zen 4: TD 13-18% slower, output identical).
+# Pass AVX512_TDSCHED=1 explicitly to try it on a new CPU.
+
+# The lattice setup is the AVX2 one (AVX2_LASIEVE_SETUP) in this flavour
+# too: it is faster than the AVX-512 setup on every CPU measured (Zen 4
+# I14 Sieve-Change 2120 -> 1112 ms, wall -8%; OPTIMIZATION_PLAN.md 3.2b).
+# AVX512_LASETUP=1 still selects the AVX-512 setup on its own.
 ifeq ($(AVX512_ALL),1)
     ifeq ($(COMPILER_FAMILY),icc)
-        CFLAGS    += -DUSE_AVX512F -DAVX512_LASIEVE_SETUP -DAVX512_LASCHED \
+        CFLAGS    += -DUSE_AVX512F -DAVX2_LASIEVE_SETUP -DAVX512_LASCHED \
                      -DAVX512_TD -DAVX512_ECM -DAVX512_SIEVE1 \
-                     -DAVX512_SIEVE_SEARCH -DAVX512_TDS0 -DAVX512_TDSCHED
+                     -DAVX512_SIEVE_SEARCH -DAVX512_TDS0
         ASM_FLAGS += AVX512_TD=1
     else
         # gcc / clang: all AVX-512 paths except TD (which requires ICC codegen)
-        CFLAGS    += -DAVX512_LASIEVE_SETUP -DAVX512_ECM -DAVX512_LASCHED \
+        CFLAGS    += -DAVX2_LASIEVE_SETUP -DAVX512_ECM -DAVX512_LASCHED \
                      -DAVX512_SIEVE1 -DAVX512_SIEVE_SEARCH \
-                     -DAVX512_TDS0 -DAVX512_TDSCHED
+                     -DAVX512_TDS0
     endif
     ASM_FLAGS += AVX512_LASCHED=1
 endif
@@ -271,19 +368,19 @@ fbgen.o lasieve-prepn.o: asm/32bit.h
 redu2.o: redu2.h
 primgen32.o fbgen.o: primgen32.h
 gnfs-lasieve4e.c: la-cs.c
-lasieve-prepn.o: lasieve-prepn.h recurrence6.h
+lasieve-prepn.o: lasieve-prepn.h recurrence6.h asm/setup-avx2.h
 mpqs3.o: asm/mpqs-config.h
 
 
 # --- Per-I-value compile rules -----------------------------------------------
 
-recurrence6I%.o: recurrence6.c recurrence6.h if.h asm/siever-config.h
+recurrence6I%.o: recurrence6.c recurrence6.h if.h asm/siever-config.h asm/setup-avx2.h
 	$(CC) $(CFLAGS) -c -DI_bits=$* -o $@ $<
 
 gnfs-lasieve4eI%.o: gnfs-lasieve4e.c if.h primgen32.h asm/32bit.h redu2.h \
 	recurrence6.h fbgen.h real-poly-aux.h gmp-aux.h asm/medsched.h \
 	asm/siever-config.h lasieve-prepn.h input-poly.h asm/lasched.h \
-	strategy.h
+	strategy.h lasieve-sym.h
 	$(CC) $(CFLAGS) -c -DI_bits=$* -o $@ $<
 
 gnfs-lasieve4fI%.o: gnfs-lasieve4f.c if.h primgen32.h asm/32bit.h redu2.h \
@@ -313,12 +410,24 @@ mpqs3.o: mpqs3.c asm/mpqs-config.h asm/siever-config.h
 
 # --- Executable link rules ---------------------------------------------------
 
-gnfs-lasieve4I%e: gnfs-lasieve4eI%.o if.o input-poly.o libgmp-aux.a redu2.o \
+# The % in this list is the I value: the variable is expanded where the
+# pattern rules below are read, so it acts as their stem.
+LASIEVE_E_PREREQS = gnfs-lasieve4eI%.o if.o input-poly.o libgmp-aux.a redu2.o \
 	recurrence6I%.o fbgen.o fbgen64.o real-poly-aux.o mpqs.o \
 	primgen32.o lasieve-prepn.o pprime_p.o \
 	strategy.o ecm.o mpqs3.o pm1.o microecm.o micropm1.o tinyecm.o \
 	asm/liblasieve.a asm/liblasieveI%.a
+
+gnfs-lasieve4I%e: $(LASIEVE_E_PREREQS)
 	$(LINK) $(CFLAGS) -o $@ $^ $(GMP_LIB) $(BOINC_LIBS) -lm
+
+# Everything gnfs-lasieve4I%e links except GMP, BOINC and the C runtime, as a
+# single relocatable object.  build_boinc_windows.sh and build_boinc_linux.sh
+# rename the symbols of one flavour's .ro and link two flavours into one
+# executable that picks the AVX-512 or generic code path at startup
+# (cpu_dispatch.c).
+gnfs-lasieve4I%e.ro: $(LASIEVE_E_PREREQS)
+	$(CC) $(TARGET_FLAGS) -nostdlib -r -o $@ $^
 
 gnfs-lasieve4I%f: gnfs-lasieve4fI%.o if.o input-poly-orig.o libgmp-aux.a redu2.o \
 	recurrence6.o fbgen.o fbgen64.o real-poly-aux.o mpqs.o \

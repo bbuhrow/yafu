@@ -18,10 +18,11 @@
 #include <sys/types.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "asm/siever-config.h"
 #include "if.h"
 #include "recurrence6.h"
-#include <immintrin.h>
+#include "x86-intrin-compat.h"
 
 #ifdef _MSC_VER
 // so that I can read the code in MSVC without it being grayed out.
@@ -33,6 +34,131 @@
 
 static u32_t A, A_bits, ub;
 
+/* The reduction loop of get_recurrence_info: Euclid on (r, p) with the
+   cofactors s, t, stopped as soon as b or c drops below A, then one
+   partial step.  s*c + t*b = p throughout (each step changes one vector
+   by a multiple of the other), and A <= p, so all four values fit in
+   32 bits for any p and the loop is done in 32 bits for every I_bits;
+   only the post-processing of the I16 siever needs 64 bits (see there).
+   Measured on a Xeon Gold 6230, 81 -> 60 ns per prime for the I16
+   loop that used 64-bit divisions before (OPTIMIZATION_PLAN.md item 2b);
+   results are identical. */
+static inline void ri_reduce_c(u32_t p, u32_t r, u32_t* B, u32_t* S, u32_t* C, u32_t* T)
+{
+    u32_t b = r, s = 1, c = p, t = 0, k;
+    for (;;) {
+        if (b < A) { k = (c - A) / b + 1; t += k * s; c -= k * b; break; }
+        k = c / b; c = c % b; t += k * s;
+        if (c < A) { k = (b - A) / c + 1; s += k * t; b -= k * c; break; }
+        k = b / c; b = b % c; s += k * t;
+    }
+    *B = b; *S = s; *C = c; *T = t;
+}
+
+#if defined(__x86_64__) && defined(__GNUC__) && defined(USE_RI_ASM)
+/* Opt-in (make RI_ASM=1), not the default: the same reduction as
+   cado-nfs's las does it (sieve/las-reduce-plattice-production-asm.hpp,
+   with mi0 = c, j0 = t, i1 = b, j1 = s and I = A).  Both vectors live
+   packed in one 64-bit register each, u0 = (-t : c) and u1 = (s : b), so
+   that one 64-bit subtraction is a whole step c -= b, t += s.  The
+   quotients are small most of the time (about 45% are 1, 17% are 2, 9%
+   are 3), so up to six steps are done by subtraction with conditional
+   moves, and a division is used only when 6*b <= c (the 32-bit product
+   6*b can wrap only when the quotient is at most 5, and a wrap then
+   merely selects the division).
+   This pays only where the integer divider is slow: on a Xeon Gold 6230
+   (Cascade Lake) 49 against 59 ns per prime, Sieve-Change -6% (I14) and
+   -13% (I16) in the generic siever; on a Ryzen 7 8745HS (Zen 4) it is
+   26 against 19 ns and Sieve-Change +15%, and no smaller subtraction cap
+   beats the plain loop there (OPTIMIZATION_PLAN.md item 2b).  The CPUs
+   that run the generic flavour mostly have fast dividers, so the plain
+   loop is the default. */
+static inline void ri_reduce_asm(u32_t p, u32_t r, u32_t* B, u32_t* S, u32_t* C, u32_t* T)
+{
+    u64_t u0 = (u64_t)p;                   /* (-t : c), t = 0 */
+    u64_t u1 = ((u64_t)1 << 32) | r;       /* (s : b),  s = 1 */
+    u64_t branch;                          /* 0: left by b < A; A: left by c < A */
+    u32_t b, s, c, t, k;
+#define RI_SUB_1 "movq %[u0], %%rdx\n subq %[u1], %[u0]\n cmpl %k[u1], %%edx\n cmovb %%rdx, %[u0]\n"
+#define RI_SUB_2 "movq %[u1], %%rdx\n subq %[u0], %[u1]\n cmpl %k[u0], %%edx\n cmovb %%rdx, %[u1]\n"
+    __asm__ volatile(
+        ".p2align 4,0x90\n"
+        "0:\n"                                  /* reduce u0 by u1 while b >= A */
+        "xorl %k[branch], %k[branch]\n"
+        "cmpl %k[u1], %k[I]\n"
+        "ja 9f\n"
+        "leal (%k[u1], %k[u1], 2), %%edx\n"      /* 6*b <= c: divide */
+        "shl $1, %%edx\n"
+        "cmpl %k[u0], %%edx\n"
+        "jbe 2f\n"
+        "subq %[u1], %[u0]\n"                   /* quotient >= 1: first step unconditional */
+        RI_SUB_1 RI_SUB_1 RI_SUB_1 RI_SUB_1 RI_SUB_1
+        "1:\n"                                  /* reduce u1 by u0 while c >= A */
+        "movl %k[I], %k[branch]\n"
+        "cmpl %k[u0], %k[I]\n"
+        "ja 9f\n"
+        "leal (%k[u0], %k[u0], 2), %%edx\n"
+        "shl $1, %%edx\n"
+        "cmpl %k[u1], %%edx\n"
+        "jbe 3f\n"
+        "subq %[u0], %[u1]\n"
+        RI_SUB_2 RI_SUB_2 RI_SUB_2 RI_SUB_2 RI_SUB_2
+        "jmp 0b\n"
+        "3:\n"                                  /* u1 -= (b/c) * u0 */
+        "xorl %%edx, %%edx\n"
+        "movl %k[u1], %%eax\n"
+        "divl %k[u0]\n"                         /* eax = b/c, edx = b%c */
+        "shr $32, %[u1]\n"                      /* u1 = s */
+        "shl $32, %%rdx\n"
+        "shld $32, %[u0], %q[branch]\n"         /* branch = -t */
+        "imull %k[branch], %%eax\n"
+        "subl %%eax, %k[u1]\n"                  /* s += k*t */
+        "shld $32, %%rdx, %[u1]\n"              /* u1 = (s : b%c) */
+        "jmp 0b\n"
+        "2:\n"                                  /* u0 -= (c/b) * u1 */
+        "xorl %%edx, %%edx\n"
+        "movl %k[u0], %%eax\n"
+        "divl %k[u1]\n"
+        "shr $32, %[u0]\n"
+        "shl $32, %%rdx\n"
+        "shld $32, %[u1], %q[branch]\n"         /* branch = s */
+        "imull %k[branch], %%eax\n"
+        "subl %%eax, %k[u0]\n"                  /* -t -= k*s */
+        "shld $32, %%rdx, %[u0]\n"
+        "jmp 1b\n"
+        "9:\n"
+        : [branch] "=&r"(branch), [u0] "+r"(u0), [u1] "+r"(u1)
+        : [I] "r"(A)
+        : "eax", "edx", "cc");
+#undef RI_SUB_1
+#undef RI_SUB_2
+    b = (u32_t)u1; s = (u32_t)(u1 >> 32); c = (u32_t)u0; t = (u32_t)0 - (u32_t)(u0 >> 32);
+    /* the partial last step of the classical loop */
+    if ((u32_t)branch == 0) { k = (c - A) / b + 1; t += k * s; c -= k * b; }
+    else { k = (b - A) / c + 1; s += k * t; b -= k * c; }
+    *B = b; *S = s; *C = c; *T = t;
+}
+#endif
+
+/* RI_REDUCE: the reduction into the caller's b, s, c, t (u32 or u64).
+   make RI_ASM=selftest uses the asm core and also runs the plain loop,
+   aborting on any difference; the stderr log then counts the agreements. */
+#if defined(__x86_64__) && defined(__GNUC__) && defined(USE_RI_ASM)
+#ifdef RI_SELFTEST
+#define RI_REDUCE { u32_t b_, s_, c_, t_, b2_, s2_, c2_, t2_; static u64_t calls = 0; \
+        ri_reduce_asm(p, r, &b_, &s_, &c_, &t_); ri_reduce_c(p, r, &b2_, &s2_, &c2_, &t2_); \
+        if (b_ != b2_ || s_ != s2_ || c_ != c2_ || t_ != t2_) \
+            Schlendrian("ri_reduce_asm p=%u r=%u: %u %u %u %u vs plain %u %u %u %u\n", \
+                p, r, b_, s_, c_, t_, b2_, s2_, c2_, t2_); \
+        if (++calls % 50000000 == 0) fprintf(stderr, "ri_reduce_asm: %llu calls, all agree\n", (unsigned long long)calls); \
+        b = b_; s = s_; c = c_; t = t_; }
+#else
+#define RI_REDUCE { u32_t b_, s_, c_, t_; ri_reduce_asm(p, r, &b_, &s_, &c_, &t_); b = b_; s = s_; c = c_; t = t_; }
+#endif
+#else
+#define RI_REDUCE { u32_t b_, s_, c_, t_; ri_reduce_c(p, r, &b_, &s_, &c_, &t_); b = b_; s = s_; c = c_; t = t_; }
+#endif
+
 void rec_info_init(u32_t A1, u32_t ub1)
 {
     u32_t aa;
@@ -43,6 +169,8 @@ void rec_info_init(u32_t A1, u32_t ub1)
     // the looser bound on ub will work (so far) with -J 16 if the 
     // intermediate calculations are performed with u64's instead
     // of u32's.  We use these new calculations only when I=16
+    // (the post-processing after the reduction loop; the loop itself
+    // is 32-bit for every I, see ri_reduce_c)
     if (ub1 > (USHRT_MAX / 2 + 2))  //(USHRT_MAX / 4 + 1)
         complain("Recurrence init: ub=%u exceeds %u\n", ub1, (USHRT_MAX / 2 + 2));
     if (ub1 < 2)
@@ -80,36 +208,7 @@ u32_t get_recurrence_info(u32_t* res_ptr, u32_t p, u32_t r, u32_t FBsize)
         goto done;
     }
 
-    {
-        b = r;
-        s = 1;
-        c = p;
-        t = 0;
-        for (;;) {
-            u64_t k;
-
-            if (b < A) {
-
-                k = (c - A) / b + 1;
-                t += k * s;
-                c -= k * b;
-                break;
-            }
-            k = c / b;
-            c = c % b;
-            t += k * s;
-            if (c < A) {
-
-                k = (b - A) / c + 1;
-                s += k * t;
-                b -= k * c;
-                break;
-            }
-            k = b / c;
-            b = b % c;
-            s += k * t;
-        }
-    }
+    RI_REDUCE
 
     {
         i64_t d;
@@ -177,36 +276,7 @@ u32_t get_recurrence_info(u32_t* res_ptr, u32_t p, u32_t r, u32_t FBsize)
 #if 0 //def HAVE_ASM_GETBC
     asm_getbc(r, p, A, &b, &s, &c, &t);
 #else
-    {
-        b = r;
-        s = 1;
-        c = p;
-        t = 0;
-        for (;;) {
-            u32_t k;
-
-            if (b < A) {
-
-                k = (c - A) / b + 1;
-                t += k * s;
-                c -= k * b;
-                break;
-            }
-            k = c / b;
-            c = c % b;
-            t += k * s;
-            if (c < A) {
-
-                k = (b - A) / c + 1;
-                s += k * t;
-                b -= k * c;
-                break;
-            }
-            k = b / c;
-            b = b % c;
-            s += k * t;
-        }
-    }
+    RI_REDUCE
 #endif
 
 #if 0
@@ -340,6 +410,117 @@ done:
 #else
     return 2;
 #endif
+}
+#endif
+
+#ifdef AVX2_LASIEVE_SETUP
+#include "asm/setup-avx2.h"
+
+/* get_recurrence_info for SETUP_AVX2_LANES primes p, ascending, with sieve
+   roots x, with exactly its results (asm/setup-avx2.h says how).  The
+   reduction loop runs in lockstep for all of them; the special roots x ==
+   0 and x >= p take their constants, as in the scalar function.  Primes
+   below A, where the scalar arithmetic wraps, go through the scalar
+   function; so does a batch whose result would not fit in 32 bits, which
+   the scalar function then reports (I16 only, as there). */
+u32_t get_recurrence_info_avx2(u32_t* res_ptr, const u32_t* p, const u32_t* x, u32_t FBsize)
+{
+    enum { NV = SETUP_AVX2_NV, L = SETUP_AVX2_LANES };
+    __m256i pv[NV], xv[NV], act[NV], b[NV], s[NV], c[NV], t[NV];
+    __m256i zero = s4_zero(), one = s4_one(), Av = _mm256_set1_epi64x(A);
+    __m256i ub2 = _mm256_set1_epi64x(2 * ub), ub2p2 = _mm256_set1_epi64x(2 * ub + 2);
+    /* the constants of the special roots, as (s << A_bits) + b and (t << A_bits) - c */
+    __m256i z0 = _mm256_set1_epi64x(((u64_t)(2 * ub + 1) << A_bits) + 1);
+    __m256i z1 = _mm256_set1_epi64x(((u64_t)(2 * ub) << A_bits) - (A - 3));
+    __m256i g0 = _mm256_set1_epi64x(1);
+    __m256i g1 = _mm256_set1_epi64x(((u64_t)(2 * ub + 1) << A_bits) - (A - 1));
+    int v, l;
+#ifdef CONTIGUOUS_RI
+    const u32_t stride = 1;
+#else
+    const u32_t stride = 2;
+#endif
+
+    if (p[0] < A) {
+        for (l = 0; l < L; l++)
+            get_recurrence_info(res_ptr + stride * l, p[l], x[l], FBsize);
+        return stride * L;
+    }
+#pragma GCC unroll 8
+    for (v = 0; v < NV; v++) {
+        __m256i zr, ge;
+        pv[v] = s4_load(p + 4 * v);
+        xv[v] = s4_load(x + 4 * v);
+        zr = _mm256_cmpeq_epi64(xv[v], zero);                   /* x == 0 */
+        ge = _mm256_andnot_si256(s4_gt(pv[v], xv[v]), _mm256_set1_epi64x(-1));  /* x >= p */
+        act[v] = _mm256_andnot_si256(_mm256_or_si256(zr, ge), _mm256_set1_epi64x(-1));
+    }
+    s4_ri_reduce_n(pv, xv, act, Av, b, s, c, t);
+#pragma GCC unroll 8
+    for (v = 0; v < NV; v++) {
+        __m256i d, s1, t1, dbad, res0, res1, zr, ge;
+        /* the post-processing of get_recurrence_info */
+        d = _mm256_sub_epi64(t[v], s[v]);
+        s1 = s4_sel(s[v], _mm256_sub_epi64(ub2p2, _mm256_and_si256(s[v], one)), s4_gt(s[v], ub2));
+        dbad = _mm256_or_si256(s4_gt(zero, d), s4_gt(d, ub2));
+        d = s4_sel(d, _mm256_sub_epi64(_mm256_add_epi64(ub2p2, _mm256_and_si256(s1, one)),
+            _mm256_and_si256(t[v], one)), dbad);
+        t1 = s4_sel(t[v], _mm256_add_epi64(s1, d), s4_gt(t[v], ub2));
+        res0 = _mm256_add_epi64(_mm256_slli_epi64(s1, A_bits), b[v]);
+        res1 = _mm256_sub_epi64(_mm256_slli_epi64(t1, A_bits), c[v]);
+#if I_bits == 16
+        {
+            __m256i lim = _mm256_set1_epi64x((i64_t)1 << 32);
+            __m256i big = _mm256_or_si256(_mm256_or_si256(s4_gt(res0, lim), s4_gt(zero, res0)),
+                _mm256_or_si256(s4_gt(res1, lim), s4_gt(zero, res1)));
+            big = _mm256_and_si256(big, act[v]);
+            if (!s4_none(big)) {
+                for (l = 0; l < L; l++)
+                    get_recurrence_info(res_ptr + stride * l, p[l], x[l], FBsize);
+                return stride * L;
+            }
+        }
+#endif
+        /* the special roots */
+        zr = _mm256_cmpeq_epi64(xv[v], zero);
+        ge = _mm256_andnot_si256(s4_gt(pv[v], xv[v]), _mm256_set1_epi64x(-1));
+        res0 = s4_sel(s4_sel(res0, z0, zr), g0, ge);
+        res1 = s4_sel(s4_sel(res1, z1, zr), g1, ge);
+#ifdef CONTIGUOUS_RI
+        {
+            __m256i idx = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+            _mm_storeu_si128((__m128i*)(res_ptr + 4 * v),
+                _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(res0, idx)));
+            _mm_storeu_si128((__m128i*)(res_ptr + FBsize + 4 * v),
+                _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(res1, idx)));
+        }
+#else
+        /* lane l of res0 and res1 are res_ptr[2l] and res_ptr[2l+1] */
+        _mm256_storeu_si256((__m256i*)(res_ptr + 8 * v),
+            _mm256_or_si256(s4_clean(res0), _mm256_slli_epi64(res1, 32)));
+#endif
+    }
+#ifdef AVX2_SETUP_SELFTEST
+    {
+        static u64_t calls = 0;
+        u32_t chk[2 * L];
+        for (l = 0; l < L; l++) {
+            get_recurrence_info(chk, p[l], x[l], L);
+#ifdef CONTIGUOUS_RI
+            if (chk[0] != res_ptr[l] || chk[L] != res_ptr[l + FBsize])
+                Schlendrian("get_recurrence_info_avx2: p=%u x=%u: %u %u vs scalar %u %u\n",
+                    p[l], x[l], res_ptr[l], res_ptr[l + FBsize], chk[0], chk[L]);
+#else
+            if (chk[0] != res_ptr[2 * l] || chk[1] != res_ptr[2 * l + 1])
+                Schlendrian("get_recurrence_info_avx2: p=%u x=%u: %u %u vs scalar %u %u\n",
+                    p[l], x[l], res_ptr[2 * l], res_ptr[2 * l + 1], chk[0], chk[1]);
+#endif
+        }
+        if (++calls % 1000000 == 0)
+            fprintf(stderr, "get_recurrence_info_avx2: %llu batches, all agree\n", (unsigned long long)calls);
+    }
+#endif
+    return stride * L;
 }
 #endif
 
@@ -1297,5 +1478,85 @@ done:
 
 #endif
 
+
+#endif
+
+#if !defined(LASIEVE_X86_ASM) && !defined(CONTIGUOUS_RI)
+/* Without x86 assembly (arm64): get_recurrence_info for SETUP_LANES primes
+   at once, with exactly its arithmetic and results.  The partial Euclid is
+   run in lockstep for all of them: a chain of dependent divisions with an
+   unpredictable end, so several side by side overlap the divisions and
+   share the mispredicted loop exits. */
+#if I_bits == 16
+typedef u64_t rec_t;
+typedef i64_t rec_d;
+#else
+typedef u32_t rec_t;
+typedef i32_t rec_d;
+#endif
+
+static inline void rec_finish(u32_t* res_ptr, rec_t b, rec_t s, rec_t c, rec_t t)
+{
+    rec_d d;
+
+    d = t - s;
+    s = (s <= 2 * ub ? s : 2 * ub + 2 - (s & 1));
+    if (t > 2 * ub) {
+        if (d < 0 || d > 2 * ub)
+            d = 2 * ub + 2 + (s & 1) - (t & 1);
+        t = s + d;
+    }
+#if I_bits == 16
+    if (((s << A_bits) + b) > (1ULL << 32)) {
+        printf("s too big\b");
+        exit(1);
+    }
+    if (((t << A_bits) - c) > (1ULL << 32)) {
+        printf("t too big\b");
+        exit(1);
+    }
+#endif
+    res_ptr[0] = (u32_t)((s << A_bits) + b);
+    res_ptr[1] = (u32_t)((t << A_bits) - c);
+}
+
+/* res_ptr[2*l..2*l+1] for (p[l], r[l]); returns 2*SETUP_LANES */
+u32_t get_recurrence_info_n(u32_t* res_ptr, const u32_t* p, const u32_t* r, u32_t FBsize)
+{
+    enum { L = SETUP_LANES };
+    rec_t b[L], s[L], c[L], t[L];
+    int done[L], l, all;
+
+    for (l = 0; l < L; l++)
+        if (r[l] == 0 || r[l] >= p[l]) {
+            for (l = 0; l < L; l++)
+                get_recurrence_info(res_ptr + 2 * l, p[l], r[l], FBsize);
+            return 2 * L;
+        }
+    for (l = 0; l < L; l++) {
+        b[l] = r[l]; s[l] = 1; c[l] = p[l]; t[l] = 0; done[l] = 0;
+    }
+    for (;;) {
+        all = 1;
+        for (l = 0; l < L; l++) {
+            rec_t fin = b[l] < A, k = (c[l] - A * fin) / b[l] + fin;
+            if (!done[l]) { c[l] -= k * b[l]; t[l] += k * s[l]; done[l] = fin; }
+            all &= done[l];
+        }
+        if (all)
+            break;
+        all = 1;
+        for (l = 0; l < L; l++) {
+            rec_t fin = c[l] < A, k = (b[l] - A * fin) / c[l] + fin;
+            if (!done[l]) { b[l] -= k * c[l]; s[l] += k * t[l]; done[l] = fin; }
+            all &= done[l];
+        }
+        if (all)
+            break;
+    }
+    for (l = 0; l < L; l++)
+        rec_finish(res_ptr + 2 * l, b[l], s[l], c[l], t[l]);
+    return 2 * L;
+}
 
 #endif
