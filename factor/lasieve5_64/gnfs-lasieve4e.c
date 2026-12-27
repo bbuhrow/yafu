@@ -33,7 +33,7 @@
 #endif
 
 // BRB: support for avx512 intrinsics
-#include <immintrin.h>
+#include "x86-intrin-compat.h"
 #include <stdint.h>
 
 #ifdef _WIN64
@@ -64,6 +64,18 @@
 #include <errno.h>
 #include <string.h>
 #include <time.h> 
+
+#if defined(__APPLE__)
+/* clock() is getrusage(), a system call, and the siever calls it several
+   times per subsieve for its -v statistics: 3% of an I16 run on an M3.  The
+   statistics only need intervals, so read the uptime counter instead, which
+   needs no system call (macOS 10.12 and later). */
+static inline clock_t lasieve_clock(void)
+{
+    return (clock_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / (1000000000ULL / CLOCKS_PER_SEC));
+}
+#define clock() lasieve_clock()
+#endif
 #include <ctype.h> 
 #ifdef LINUX
 #include <endian.h> 
@@ -613,6 +625,16 @@ static void store_candidate(u16_t,u16_t,unsigned char);
 #line 3821 "gnfs-lasieve4e.w"
 
 void trial_divide(void);
+/* pieces of trial_divide, shared with the symmetric-polynomial code (lasieve-sym.h) */
+#define TD_SMALL 1   /* td_scan: the small-prime part (MMX_TdInit, tdslinie) */
+#define TD_LARGE 2   /* td_scan: the schedule and medium-prime re-scans */
+static void td_scan(u16_t side, clock_t *last_tdclock, u32_t parts);
+static void td_cand_step(u16_t side, u16_t strip_j, u16_t *last_j);
+static u32_t *td_cand_primes(u16_t side, u32_t tag, u16_t strip_i, u32_t *fbp_ptr);
+static void td_strip_end(u16_t side, u16_t last_j);
+static void td_prefilter(void);
+static void td_sides(int side0_from_rec);
+static void do_medsched(u32_t s);
 
 /*:117*//*131:*/
 #line 4303 "gnfs-lasieve4e.w"
@@ -759,6 +781,56 @@ u64_t special_q;
 double special_q_log;
 
 volatile u64_t modulo64;
+
+#ifdef GCD_STAT
+/* Measurement only (compile with -DGCD_STAT): classify every bucket
+   entry of a freshly filled schedule by the gcd of the lattice coordinates
+   of its cell.  Entries on cells with gcd(i,j) > 1 can never give a
+   relation (they are rejected by the gcd test of the trial-division
+   prefilter), so they are wasted fill and sieve work.  Counts by side and
+   by the small primes 3, 5, 7 that a cheap test in the fill could skip. */
+static u64_t gcd_stat_n[2], gcd_stat_3[2], gcd_stat_5[2], gcd_stat_7[2], gcd_stat_357[2], gcd_stat_any[2];
+static u32_t gcd_stat_gcd(u32_t a, u32_t b) { while (b) { u32_t t = a % b; a = b; b = t; } return a; }
+static void gcd_stat_scan(struct schedule_struct* sched, u32_t ns, u32_t first_strip, u32_t s)
+{
+    u32_t ll, k;
+
+    for (ll = 0; ll < sched->n_pieces; ll++)
+        for (k = 0; k < ns; k++) {
+            u32_t *e = (u32_t*)sched->schedule[ll][k], *e_ub = (u32_t*)sched->schedule[ll + 1][k];
+
+            for (; e < e_ub; e++) {
+                u32_t pos = *e & (L1_SIZE - 1), ii = pos & (n_i - 1), jj = (first_strip + k) * j_per_strip + (pos >> i_bits);
+                i32_t ti = (i32_t)(2 * ii + (oddness_type == 2 ? 0 : 1)) - (i32_t)i_shift;
+                u32_t ai = ti < 0 ? (u32_t)(-ti) : (u32_t)ti, tj = 2 * jj + (oddness_type == 1 ? 0 : 1), d3, d5, d7;
+
+                d3 = ai % 3 == 0 && tj % 3 == 0; d5 = ai % 5 == 0 && tj % 5 == 0; d7 = ai % 7 == 0 && tj % 7 == 0;
+                gcd_stat_n[s]++; gcd_stat_3[s] += d3; gcd_stat_5[s] += d5; gcd_stat_7[s] += d7;
+                gcd_stat_357[s] += (d3 | d5 | d7);
+                gcd_stat_any[s] += gcd_stat_gcd(ai, tj) > 1;
+            }
+        }
+}
+#endif
+
+/* The medium-prime scheduling of side s for the current strip (block 101 of
+   gnfs-lasieve4e.w), also called per orbit member by lasieve-sym.h. */
+static void do_medsched(u32_t s)
+{
+#ifdef USE_MEDSCHED
+    u32_t ll, *sched, *ri;
+
+    if (n_medsched_pieces[s] == 0) return;
+    for (ll = 0, sched = (u32_t*)med_sched[s][0], ri = LPri[s]; ll < n_medsched_pieces[s]; ll++) {
+        ri = medsched(ri, current_ij[s] + medsched_fbi_bounds[s][ll],
+            current_ij[s] + medsched_fbi_bounds[s][ll + 1], &sched,
+            medsched_fbi_bounds[s][ll], j_offset == 0 ? oddness_type : 0, FBsize[s]);
+        med_sched[s][ll + 1] = (u16_t*)sched;
+    }
+#endif
+}
+
+#include "lasieve-sym.h"
 
 #define USER_INTERRUPT 1
 #define SCHED_PATHOLOGY 2
@@ -983,7 +1055,7 @@ int main(int argc, char** argv)
 
         append_output = 0;
 
-        while ((option = getopt(argc, argv, "C:FJ:L:M:N:P:RS:Z:ab:c:f:hi:kn:o:q:rt:dvz")) != -1) {
+        while ((option = getopt(argc, argv, "C:FJ:L:M:N:P:RS:Z:ab:c:f:hi:kn:o:q:rt:dvxz")) != -1) {
             switch (option) {
             case'C':
                 if (sscanf(optarg, "%u", &spq_count) != 1)Usage(argv[0]);
@@ -1050,6 +1122,9 @@ int main(int argc, char** argv)
                     else Usage(argv[0]);
                 }
                 else append_output = 1;
+                break;
+            case'x':
+                sym_enabled = 0;   /* no shared algebraic sieve for symmetric polynomials (lasieve-sym.h) */
                 break;
             case'h':
                 Usage(argv[0]);
@@ -1131,13 +1206,25 @@ int main(int argc, char** argv)
 #endif
 
         if (p == avx_list_start)
-            *base_end = '\0';          /* no AVX-512 features: undo ",avx-512 " */
+            p = base_end;              /* no AVX-512 features: undo ",avx-512 " */
         else
-            p[-1] = '\0';              /* trim the trailing comma */
+            p--;                       /* trim the trailing comma */
+        *p = '\0';
+#if defined(AVX2_LASIEVE_SETUP) || defined(AVX2_LASCHED)
+        p += sprintf(p, ",avx2 ");
+#ifdef AVX2_LASIEVE_SETUP
+        p += sprintf(p, "lasetup,");
+#endif
+#ifdef AVX2_LASCHED
+        p += sprintf(p, "lasched,");
+#endif
+        p--;                           /* trim the trailing comma */
+        *p = '\0';
+#endif
 
         if (verbose) { /* first rudimentary test of automatic $Rev reporting */
-            fprintf(stderr, "gnfs-lasieve4I%de (%s): L1_BITS=%d\n",
-                I_bits, features, L1_BITS);
+            fprintf(stderr, "gnfs-lasieve4I%de (%s): L1_BITS=%d sizebits_shift=%d\n",
+                I_bits, features, L1_BITS, SCHED_SIZEBITS_SHIFT);
         }
 
 #define LINE_BUF_SIZE 300
@@ -1165,6 +1252,12 @@ int main(int argc, char** argv)
 
             int ends_in_newline = 1;
             long complete_end = 0;  /* offset just past the last '\n' */
+
+            /* Where reading starts in "a+" mode is up to the C library:
+               glibc and the Windows CRT start at the beginning of the file,
+               macOS and the BSDs at the end, which would leave nothing to
+               read and the run would restart from the first special-q. */
+            rewind(g_ofile);
 
             while (fgets(buf, LINE_BUF_SIZE, g_ofile)) {
                 size_t len = strlen(buf);
@@ -1286,6 +1379,9 @@ int main(int argc, char** argv)
                     token[sizeof(token) - 1] = 0;
                     if (strncmp(token, "skew:", 5) == 0) {
                         sigma = (float)atof(value);
+                    }
+                    else if (strncmp(token, "sym:", 4) == 0) {
+                        sym_enabled = atoi(value) != 0;   /* 1 forces it on (also at I16), 0 off */
                     }
                     else if (strncmp(token, "q0:", 3) == 0) {
                         first_spq = atoll(value);
@@ -2549,9 +2645,15 @@ close(fd);
                     schedules[s][i].d = d;
                     n++;
                     schedules[s][i].schedule = xmalloc(n * sizeof(*(schedules[s][i].schedule)));
-                    for (sl_i = 0; sl_i < n; sl_i++)
+                    for (sl_i = 0; sl_i < n; sl_i++) {
+                        /* one slot past the strips: the trash bucket of the
+                           mod-3 skip (lasched.h); harmless otherwise */
                         schedules[s][i].schedule[sl_i] =
-                        xmalloc(ns * sizeof(**(schedules[s][i].schedule)));
+                        xmalloc((ns + 1) * sizeof(**(schedules[s][i].schedule)));
+#ifdef LASCHED_SKIP3
+                        schedules[s][i].schedule[sl_i][ns] = (u16_t*)lasched_trash;
+#endif
+                    }
                     schedules[s][i].schedule[0][0] = (u16_t*)total_alloc;
                     total_alloc += all1;
                     for (sp_i = 1; sp_i < ns; sp_i++) {
@@ -2807,6 +2909,7 @@ close(fd);
         n_spq= 0;
         n_spq_discard= 0;
         r= xmalloc(poldeg_max*sizeof(*r));
+        sym_detect();
         if(last_spq>>32)
             special_q= nextq64(first_spq1);
         else
@@ -2875,6 +2978,11 @@ close(fd);
         }
 
         logbook(1,"First sieve side: %u\n",(u32_t)first_sieve_side);
+        if (sym_kind && first_sieve_side != SYM_SIDE) {
+            static int said = 0;
+            if (!said) { logbook(0, "Symmetric polynomial: side %u is sieved first\n", (u32_t)SYM_SIDE); said = 1; }
+            first_sieve_side = SYM_SIDE;
+        }
         if(cmdline_first_td_side!=USHRT_MAX)first_td_side= cmdline_first_td_side;
         else first_td_side= first_sieve_side;
 
@@ -2909,6 +3017,7 @@ nr= 1;
         if (r[nr - 1] == special_q) {
             nr--;
         }
+        if (sym_kind) sym_orbits(special_q, r, nr, first_root);
 
         // begin sieve over all roots of the current special q
         for(root_no= 0;root_no<nr;root_no++)
@@ -2993,13 +3102,26 @@ nr= 1;
                 }
             }
 
+            sym_active = 0;
+            sym_nmem = 1;
+            if (sym_kind && sym_orbit_leader[root_no] != root_no) continue;   /* a follower: sieved with its leader */
             if (reduce2(&a0, &b0, &a1, &b1, (i64_t)special_q, 0,
-                (i64_t)r[root_no], 1, (double)(sigma * sigma))) 
+                (i64_t)r[root_no], 1, (double)(sigma * sigma)))
             {
                 n_spq_discard++;
+                if (sym_kind) {     /* its followers become roots of their own */
+                    u32_t k;
+                    for (k = root_no + 1; k < nr; k++)
+                        if (sym_orbit_leader[k] == root_no) sym_orbit_leader[k] = k;
+                }
                 continue;
             }
-            n_spq++;
+            if (sym_kind) {
+                /* the orbit of this root (lasieve-sym.h); the siever's own storage is member 0's */
+                sym_orbit_begin(root_no, nr, r, first_root);
+                sym_member_load(0);
+            }
+            n_spq += sym_nmem;
 
 
 
@@ -3045,7 +3167,9 @@ nr= 1;
 /*49:*/
 #line 2281 "gnfs-lasieve4e.w"
 
-                // setup
+                // setup, once per orbit member (one member when no symmetry is used)
+                for (sym_m = 0; sym_m < sym_nmem; sym_m++) {
+                if (sym_active) sym_member_setup_begin(sym_m);
                 {
                     u32_t absa0, absa1, absb0, absb1;
                     char a0s, a1s;
@@ -3068,6 +3192,8 @@ nr= 1;
                             u32_t fbi;
                             u16_t* abuf;
                             u16_t* ibuf;
+
+                            if (sym_setup_skip0 && s == SYM_SIDE) continue;   /* follower: the algebraic side is the leader's */
 
                             abuf = smallsieve_aux[s];
                             ibuf = smallpsieve_aux[s];
@@ -3132,6 +3258,8 @@ nr= 1;
                             u16_t* buf2;
                             u16_t* ibuf;
 
+                            if (sym_setup_skip0 && s == SYM_SIDE) continue;
+
                             buf = smallsieve_aux1[s];
                             buf2 = x2FB[s];
                             ibuf = smallpsieve_aux_ub_pow1[s];
@@ -3166,6 +3294,8 @@ nr= 1;
                         for (s = 0; s < 2; s++) {
                             u32_t i;
                             u16_t* x;
+
+                            if (sym_setup_skip0 && s == SYM_SIDE) continue;
 
                             for (i = 0, x = smallsieve_aux[s]; x < smallsieve_auxbound[s][0]; i++, x += 4) {
                                 u32_t k, r, pr;
@@ -3215,6 +3345,8 @@ nr= 1;
                         for (s = 0; s < 2; s++) {
                             u16_t* x, * xx, k, pbound, copy_buf[6];
 
+                            if (sym_setup_skip0 && s == SYM_SIDE) continue;
+
                             k = 0;
                             pbound = TINY_SIEVE_MIN;
                             for (x = smallsieve_aux[s]; x < smallsieve_auxbound[s][0]; x += 4) {
@@ -3253,6 +3385,7 @@ nr= 1;
                         for (s = 0; s < 2; s++) {
                             i32_t d;
 
+                            if (sym_setup_skip0 && s == SYM_SIDE) continue;   /* follower: the algebraic side is the leader's */
                             lasieve_setup(FB[s] + fbis[s], proots[s] + fbis[s], fbi1[s] - fbis[s],
                                 a0, a1, b0, b1, LPri[s], 1);
 
@@ -3306,6 +3439,8 @@ nr= 1;
 #endif
 #line 2301 "gnfs-lasieve4e.w"
                 }
+                if (sym_active) sym_member_setup_end(sym_m);
+                }
 
 /*:49*/
 #line 2094 "gnfs-lasieve4e.w"
@@ -3316,10 +3451,13 @@ nr= 1;
 /*72:*/
 #line 2779 "gnfs-lasieve4e.w"
 
-                    // small sieve
+                    // small sieve, per orbit member
+                    for (sym_m = 0; sym_m < sym_nmem; sym_m++) {
+                    if (sym_active) sym_member_load(sym_m);
                     {
                         u32_t s;
                         for (s = 0; s < 2; s++) {
+                            if (sym_active && sym_m > 0 && s == SYM_SIDE) continue;   /* the algebraic side is the leader's */
                             switch (oddness_type) {
                                 u16_t* x;
                             case 1:
@@ -3575,6 +3713,8 @@ nr= 1;
                     }
 
 
+                    if (sym_active) sym_member_save(sym_m);
+                    }
 /*:72*//*73:*/
 #line 2801 "gnfs-lasieve4e.w"
 
@@ -3602,17 +3742,25 @@ nr= 1;
                         u32_t s;
                         clock_t new_clock;
 
+                        for (sym_m = 0; sym_m < sym_nmem; sym_m++) {
+                        if (sym_active) sym_member_load(sym_m);
                         for (s = 0; s < 2; s++) {
                             u32_t i;
 
+                            if (sym_active && sym_m > 0 && s == SYM_SIDE) continue;   /* the algebraic side is the leader's */
                             for (i = 0; i < n_schedules[s]; i++) {
                                 u32_t ns;
 
                                 ns = schedules[s][i].n_strips;
                                 if (ns > n_strips)ns = n_strips;
                                 do_scheduling(schedules[s] + i, ns, oddness_type, s);
+#ifdef GCD_STAT
+                                gcd_stat_scan(schedules[s] + i, ns, 0, s);
+#endif
                                 schedules[s][i].current_strip = 0;
                             }
+                        }
+                        if (sym_active) sym_member_save(sym_m);
                         }
 
 
@@ -3652,16 +3800,8 @@ nss+= n_strips;
 
 #ifndef NOSCHED
                         for (s = 0; s < 2; s++) {
-                            u32_t ll, * sched, * ri;
-
-                            if (n_medsched_pieces[s] == 0)continue;
-                            for (ll = 0, sched = (u32_t*)med_sched[s][0], ri = LPri[s];
-                                ll < n_medsched_pieces[s]; ll++) {
-                                ri = medsched(ri, current_ij[s] + medsched_fbi_bounds[s][ll],
-                                    current_ij[s] + medsched_fbi_bounds[s][ll + 1], &sched,
-                                    medsched_fbi_bounds[s][ll], j_offset == 0 ? oddness_type : 0, FBsize[s]);
-                                med_sched[s][ll + 1] = (u16_t*)sched;
-                            }
+                            if (sym_active && s != SYM_SIDE) continue;   /* orbit: per member, in its turn (lasieve-sym.h) */
+                            do_medsched(s);
                         }
 #endif
 
@@ -3688,8 +3828,16 @@ nss+= n_strips;
                         // maybe other places, need to check.
                         for (s = first_sieve_side, stepno = 0; stepno < 2; stepno++, s = 1 - s)
                         {
+                          /* orbit (lasieve-sym.h): the algebraic side once, in the leader's lattice;
+                             the rational side once per member, each with its own state */
+                          u32_t sym_nm = (sym_active && s != SYM_SIDE) ? sym_nmem : 1;
+                          for (sym_m = 0; sym_m < sym_nm; sym_m++) {
                             clock_t new_clock, clock_diff;
 
+                            if (sym_active) {
+                                if (s == SYM_SIDE) sym_member_load(0);
+                                else sym_member_begin_strip(sym_m);
+                            }
                             /*88:*/
 #line 3097 "gnfs-lasieve4e.w"
 
@@ -4416,6 +4564,9 @@ nss+= n_strips;
                                         ns = schedules[s][j].n_strips;
                                         if (ns > n_strips - subsieve_nr)ns = n_strips - subsieve_nr;
                                         do_scheduling(schedules[s] + j, ns, 0, s);
+#ifdef GCD_STAT
+                                        gcd_stat_scan(schedules[s] + j, ns, subsieve_nr, s);
+#endif
                                         schedules[s][j].current_strip = 0;
                                     }
                                 }
@@ -4531,8 +4682,10 @@ nss+= n_strips;
                                     //    23, 22, 21, 20, 19, 18, 17, 16,
                                     //    15, 14, 13, 12, 11, 10, 9, 8,
                                     //    7, 6, 5, 4, 3, 2, 1, 0);
+#if defined(AVX512_SIEVE_SEARCH) && (CANDIDATE_SEARCH_STEPS == 128)
                                     __m512i vincr = _mm512_load_si512(incr);
                                     __m512i vincr32 = _mm512_set1_epi16(32);
+#endif
 
                                     srbs = sieve_report_bounds[s][j_offset / CANDIDATE_SEARCH_STEPS];
                                     ncand = 0;
@@ -4756,6 +4909,7 @@ nss+= n_strips;
 #endif
 #line 69 "size_t"
 
+                                if (sym_active) sym_save_cands();   /* orbit: the candidates, for every member's filter */
         /*:105*/
 #line 2192 "gnfs-lasieve4e.w"
 
@@ -4852,6 +5006,7 @@ nss+= n_strips;
                                 rpol_eval_clear();
                                 ncand = nc1;
                             }
+                            if (sym_active && s != SYM_SIDE) sym_member_end_strip(sym_m);   /* prefilter, survivors kept */
 
     /*:108*/
 #line 2195 "gnfs-lasieve4e.w"
@@ -4864,6 +5019,7 @@ nss+= n_strips;
                             last_clock = new_clock;
 #endif
 #line 2203 "gnfs-lasieve4e.w"
+                          }
                         }
                         // closes this for loop on line 3120:
                         // for (s = first_sieve_side, stepno = 0; stepno < 2; stepno++, s = 1 - s)
@@ -4873,7 +5029,8 @@ nss+= n_strips;
                         // proceed to trial division.
 
 #ifndef BADSCHED
-                        trial_divide();
+                        if (sym_active) sym_trial_divide();
+                        else trial_divide();
 #endif
 #line 2207 "gnfs-lasieve4e.w"
 
@@ -5066,6 +5223,22 @@ nss+= n_strips;
             n_prereports, n_reports, n_rep1, n_rep2,
             n_tdsurvivors[first_td_side], n_tdsurvivors[1 - first_td_side],
             n_cof, n_psp);
+#ifdef GCD_STAT
+        {
+            u32_t gs;
+            for (gs = 0; gs < 2; gs++)
+                logbook(0, "gcdstat side %u: %llu bucket entries, gcd>1 %.2f%%, 3|gcd %.2f%%, 5|gcd %.2f%%, 7|gcd %.2f%%, any of 3,5,7 %.2f%%\n",
+                    gs, (unsigned long long)gcd_stat_n[gs], 100.0 * gcd_stat_any[gs] / (gcd_stat_n[gs] + 1e-9),
+                    100.0 * gcd_stat_3[gs] / (gcd_stat_n[gs] + 1e-9), 100.0 * gcd_stat_5[gs] / (gcd_stat_n[gs] + 1e-9),
+                    100.0 * gcd_stat_7[gs] / (gcd_stat_n[gs] + 1e-9), 100.0 * gcd_stat_357[gs] / (gcd_stat_n[gs] + 1e-9));
+        }
+#endif
+        if (sym_kind)
+            logbook(0, "sym: %u leaders, %u followers, %u alone, %u detached, %u leader cells without image; "
+                "strip record max %llu cells, %llu primes; %.1f MB member state; algebraic scans %d ms\n",
+                n_sym_leaders, n_sym_followers, n_sym_plain, n_sym_fallback, n_sym_lost,
+                (unsigned long long)sym_rec_max_n, (unsigned long long)sym_rec_max_pn, sym_mem_bytes / 1048576.0,
+                (int)rint((1000.0 * sym_rec_clock) / CLOCKS_PER_SEC));
 
 
         sieve_clock = rint((1000.0 * sieve_clock) / CLOCKS_PER_SEC);
@@ -5166,11 +5339,42 @@ static u64_t nextq64(u64_t lb)
 #line 2426 "gnfs-lasieve4e.w"
 
 #ifndef NOSCHED
+#ifdef LASCHED_SKIP3
+/* Parameters of the mod-3 skip (lasched.h) for the schedule about to be
+   filled.  A cell with half coordinates ii = ij & (n_i-1) and row
+   jj = jbase + (ij >> i_bits), jbase the first half row of the fill, has
+   the true coordinates i = 2 ii + ci - i_shift and j = 2 jj + cj, with
+   ci = 0 for oddness type 2 else 1 and cj = 0 for type 1 else 1 (as the
+   prefilter computes them).  Then
+     3 | i  <=>  ii   = 2 (i_shift - ci)  (mod 3)
+     3 | j  <=>  jrel = 2 jbase + cj      (mod 3)
+   (2 is its own inverse mod 3, -2 = 1).  lasched tests (x + add) % 3 == 0,
+   so add is the complement of the residue.  LASIEVE_NOSKIP3=1 in the
+   environment turns the skip off at run time, for A/B runs of one binary. */
+static void lasched_skip3_set(struct schedule_struct* sched, u32_t jbase)
+{
+    static int enable = -1;
+    u32_t ci = oddness_type == 2 ? 0 : 1, cj = oddness_type == 1 ? 0 : 1;
+    u32_t res_i = (2 * (i_shift - ci)) % 3, res_j = (2 * (jbase % 3) + cj) % 3;
+
+    if (enable < 0) enable = getenv("LASIEVE_NOSKIP3") == NULL;
+    lasched_skip3.add_i = (3 - res_i) % 3;
+    lasched_skip3.add_j = (3 - res_j) % 3;
+    lasched_skip3.trash_strip = sched->n_strips;
+    lasched_skip3.enable = enable;
+}
+#endif
+
 void do_scheduling(struct schedule_struct* sched, u32_t ns, u32_t ot, u32_t s)
 {
     u32_t ll, n1_j, * ri;;
 
     n1_j = ns << (L1_BITS - i_bits);
+#ifdef LASCHED_SKIP3
+    /* a fill with ot != 0 starts at strip 0 of the oddness class, a refill
+       (ot == 0) at the strip being sieved, half row j_offset */
+    lasched_skip3_set(sched, ot != 0 ? 0 : j_offset);
+#endif
     for (ll = 0, ri = sched->ri; ll < sched->n_pieces; ll++) {
         u32_t fbi_lb, fbi_ub, fbio;
         memcpy(sched->schedule[ll + 1], sched->schedule[ll], ns * sizeof(u16_t**));
@@ -5453,143 +5657,24 @@ add_primepowers2xaFB(size_t* xaFB_alloc_ptr, u32_t pp_bound,
 /*:113*//*118:*/
 #line 3825 "gnfs-lasieve4e.w"
 
-void trial_divide()
+/* Shared by the trial-division helpers below (locals of trial_divide before
+   item 1): the prime bound below which MMX_Td divides the small primes per
+   candidate, and the first small-prime entry above it. */
+static u32_t p_bound;
+static u16_t* smalltdsieve_auxbound;
+
+/* The trial-division scan of one side for the strip's candidates
+   cand[0..ncand) (sorted by position): tags them in sieve_interval, re-scans
+   the schedule buckets, the medium-prime schedule and the small-prime lines,
+   and leaves per tag the factor base primes that divide in tds_fbi[];
+   fss_sv[ci] becomes the tag of candidate ci.  The small-prime positions
+   advance by one strip here (tdslinie), so it runs once per strip and side.
+   Formerly the first part of trial_divide's per-side loop. */
+static void td_scan(u16_t side, clock_t *ltc, u32_t parts)
 {
     u32_t ci;
-    u32_t nc1;
-    u16_t side,tdstep;
-    clock_t last_tdclock,newclock;
-
-//#ifdef NO_TDCODE
-    //return;
-//#endif
-#line 3837 "gnfs-lasieve4e.w"
-
-/*119:*/
-#line 3860 "gnfs-lasieve4e.w"
-
-    {
-        for (ci = 0, nc1 = 0; ci < ncand; ci++) {
-            u16_t strip_i, strip_j;
-            u16_t st_i, true_j;
-            u16_t s;
-            double pvl, pvl0;
-
-            /*120:*/
-#line 3919 "gnfs-lasieve4e.w"
-
-            {
-                u16_t jj;
-
-                strip_j = cand[ci] >> i_bits;
-                jj = j_offset + strip_j;
-                strip_i = cand[ci] & (n_i - 1);
-                st_i = 2 * strip_i + (oddness_type == 2 ? 0 : 1);
-                true_j = 2 * jj + (oddness_type == 1 ? 0 : 1);
-            }
-
-            /*:120*/
-#line 3868 "gnfs-lasieve4e.w"
-
-            n_reports++;
-            s = first_sieve_side;
-#ifdef STC_DEBUG
-            fprintf(debugfile, "%hu %hu\n", st_i, true_j);
-#endif
-#line 3874 "gnfs-lasieve4e.w"
-            if (gcd32(st_i < i_shift ? i_shift - st_i : st_i - i_shift, true_j) != 1)continue;
-            n_rep1++;
-#if 1
-            pvl = log(fabs(rpol_eval(tpoly_f[s], poldeg[s],
-                (double)st_i - (double)i_shift, (double)true_j)));
-#else
-#line 3880 "gnfs-lasieve4e.w"
-            pvl = log(fabs(rpol_eval0(tpoly_f[s], poldeg[s],
-                (i32_t)st_i - (i32_t)i_shift, true_j)));
-#endif
-#line 3883 "gnfs-lasieve4e.w"
-            if (special_q_side == s)pvl -= special_q_log;
-            pvl0 = pvl;
-            pvl *= sieve_multiplier[s];
-            if ((double)fss_sv[ci] + sieve_report_multiplier[s] * FB_maxlog[s] < pvl)continue;
-#if 1
-            {
-                u32_t n0, n1;
-
-                pvl0 -= (double)(fss_sv[ci]) / sieve_multiplier[s];
-                if (pvl0 < 0.)pvl0 = 0.;
-                pvl0 /= M_LN2;
-                if (s == special_q_side) {
-                    n0 = (u32_t)pvl0;
-                    n1 = (u32_t)(fss_sv2[ci]);
-                }
-                else {
-                    n0 = (u32_t)(fss_sv2[ci]);
-                    n1 = (u32_t)pvl0;
-                }
-                if (n0 > max_factorbits[0])n0 = max_factorbits[0];
-                if (n1 > max_factorbits[1])n1 = max_factorbits[1];
-
-                if (strat.bit[n0][n1] == 0) { n_abort1++; continue; }
-            }
-#endif
-#line 3907 "gnfs-lasieve4e.w"
-            n_rep2++;
-
-
-            modulo64 = special_q;
-            if (modadd64(modmul64((u64_t)st_i, spq_i), modmul64((u64_t)true_j, spq_j))
-                == spq_x)continue;
-            cand[nc1++] = cand[ci];
-        }
-        rpol_eval_clear();
-    }
-
-/*:119*/
-#line 3838 "gnfs-lasieve4e.w"
-
-#ifdef ZSS_STAT
-if(ncand==0)
-nzss[1]++;
-#endif
-
-#line 3843 "gnfs-lasieve4e.w"
-
-#ifndef NO_TD_CLOCK
-    last_tdclock= clock();
-    tdi_clock+= last_tdclock-last_clock;
-#endif
-
-#line 3847 "gnfs-lasieve4e.w"
-
-    ncand= nc1;
-    qsort(cand,ncand,sizeof(*cand),tdcand_cmp);
-    td_buf1[0]= td_buf[first_td_side];
-
-    for(side= first_td_side,tdstep= 0;tdstep<2;side= 1-side,tdstep++)
-    {
-
-
-#ifdef ZSS_STAT
-if(tdstep==1&&ncand==0)
-nzss[2]++;
-#endif
-
-
-#line 3855 "gnfs-lasieve4e.w"
-/*123:*/
-#line 3954 "gnfs-lasieve4e.w"
-                
-    {
-        u32_t nfbp;
-
-        u32_t p_bound;
-
-        u16_t last_j, strip_i, strip_j;
-        u16_t* smalltdsieve_auxbound;
-
-        nfbp = 0;
-
+    clock_t newclock, last_tdclock = *ltc;
+    (void)newclock;
 #ifndef SET_TDS_PBOUND
 
         if (ncand > 0)p_bound = (2 * n_i * j_per_strip) / (5 * ncand);
@@ -5632,13 +5717,16 @@ nzss[2]++;
         }
     }
 
+    if (parts & TD_SMALL) {
     /*:124*//*125:*/
 #line 4093 "gnfs-lasieve4e.w"
 
 #ifdef MMX_TD
     smalltdsieve_auxbound = MMX_TdInit(side, smallsieve_aux[side],
         smallsieve_auxbound[side][0],
-        &p_bound, j_offset == 0 && oddness_type == 1);
+        &p_bound, (j_offset == 0 && oddness_type == 1) ||
+        (sym_active && side != SYM_SIDE && sym_td_member != sym_cur));   /* another orbit member: rebuild its tables */
+    if (side != SYM_SIDE) sym_td_member = sym_cur;
 #else
 
 #line 4099 "gnfs-lasieve4e.w"
@@ -5665,6 +5753,7 @@ nzss[2]++;
 #line 4117 "gnfs-lasieve4e.w"
 
     /*:125*/
+    }
 #line 3976 "gnfs-lasieve4e.w"
 
 #ifndef NO_TD_CLOCK
@@ -5678,6 +5767,7 @@ nzss[2]++;
 
     memcpy(tds_fbi_curpos, tds_fbi, UCHAR_MAX * sizeof(*tds_fbi));
 
+    if (parts & TD_LARGE) {
     /*:128*//*129:*/
 #line 4145 "gnfs-lasieve4e.w"
 
@@ -5846,9 +5936,13 @@ nzss[2]++;
                     if (sieve_interval[*x] != 0)*(b0++) = x;
                 }
 #endif
+                /* Target of the buffer-full gotos in the two scans above
+                   (AVX-512 and scalar).  It sits inside this #else branch
+                   because the tdsieve_sched2buf path has no goto, and an
+                   unused label would warn. */
+                sched_tds1: ;
 #endif
 #line 4240 "gnfs-lasieve4e.w"
-                sched_tds1:
                 for (b1 = sched_tds_buffer; b1 < b0; b1++) {
                     u16_t* y;
                     u32_t fbi;
@@ -5933,6 +6027,8 @@ nzss[2]++;
         }
     }
 
+    }   /* parts & TD_LARGE */
+    if (parts & TD_SMALL) {
 /*:132*//*133:*/
 #line 4324 "gnfs-lasieve4e.w"
 
@@ -6298,36 +6394,17 @@ nzss[2]++;
     }
 
 /*:133*/
+    }   /* parts & TD_SMALL */
 #line 3982 "gnfs-lasieve4e.w"
 
-    last_j= 0;
-    // process each candidate discovered by searching
-    // the sieve region for smooths
-    for (ci = 0, nc1 = 0; ci < ncand; ci++) 
-    {
-        u32_t* fbp_buf;
-        u32_t* fbp_ptr;
-        u16_t st_i, true_j;
-        i32_t true_i;
+    *ltc = last_tdclock;
+}
 
-        u32_t coll;
-
-    /*120:*/
-#line 3919 "gnfs-lasieve4e.w"
-
-        {
-            u16_t jj;
-
-            strip_j = cand[ci] >> i_bits;
-            jj = j_offset + strip_j;
-            strip_i = cand[ci] & (n_i - 1);
-            st_i = 2 * strip_i + (oddness_type == 2 ? 0 : 1);
-            true_j = 2 * jj + (oddness_type == 1 ? 0 : 1);
-        }
-
-    /*:120*/
-#line 3991 "gnfs-lasieve4e.w"
-
+/* Candidate loop, new strip line: advance the small-prime trial division
+   state to line strip_j.  Formerly inline in trial_divide. */
+static void td_cand_step(u16_t side, u16_t strip_j, u16_t *last_jp)
+{
+    u16_t last_j = *last_jp;
         if (strip_j != last_j) {
             u16_t j_step;
             if (strip_j <= last_j)
@@ -6370,6 +6447,332 @@ nzss[2]++;
 #line 3998 "gnfs-lasieve4e.w"
 
         }
+    *last_jp = last_j;
+}
+
+/* The factor base primes dividing the candidate with trial-division tag tag at
+   column strip_i of the current line: the scan's list, the small primes by
+   division (MMX_Td), the projective small primes.  Appended at fbp_ptr. */
+static u32_t *td_cand_primes(u16_t side, u32_t tag, u16_t strip_i, u32_t *fbp_ptr)
+{
+    /*139:*/
+#line 4587 "gnfs-lasieve4e.w"
+
+        {
+            int np, x;
+
+            x = tag;
+            np = tds_fbi_curpos[x] - tds_fbi[x];
+            memcpy(fbp_ptr, tds_fbi[x], np * sizeof(*fbp_ptr));
+            fbp_ptr += np;
+        }
+
+    /*:139*/
+#line 4021 "gnfs-lasieve4e.w"
+
+/*140:*/
+#line 4598 "gnfs-lasieve4e.w"
+
+        {
+            u16_t* x;
+
+#ifndef MMX_TD
+#ifdef PREINVERT
+        /*141:*/
+#line 4626 "gnfs-lasieve4e.w"
+
+        {
+            u32_t* p_inv;
+
+            p_inv = smalltd_pi[side];
+            for (x = smallsieve_aux[side];
+                x < smallsieve_auxbound[side][0] && *x <= p_bound; x += 4, p_inv++) {
+                modulo32 = *x;
+
+                if (((modsub32((u32_t)strip_i, (u32_t)(x[3])) * (*p_inv)) & 0xffff0000) == 0) {
+                    *(fbp_ptr++) = *x;
+                }
+            }
+        }
+
+        /*:141*/
+#line 4604 "gnfs-lasieve4e.w"
+
+#else
+#line 4606 "gnfs-lasieve4e.w"
+        for (x = smallsieve_aux[side];
+            x < smallsieve_auxbound[side][0] && *x <= p_bound; x += 4) {
+            u32_t p;
+
+            p = *x;
+            if (strip_i % p == x[3])
+                *(fbp_ptr++) = p;
+        }
+#endif
+#line 4615 "gnfs-lasieve4e.w"
+#else
+#line 4616 "gnfs-lasieve4e.w"
+        
+            fbp_ptr = MMX_Td(fbp_ptr, side, strip_i);
+#endif
+#line 4618 "gnfs-lasieve4e.w"
+
+            for (x = smallpsieve_aux[side]; x < smallpsieve_aux_ub_pow1[side]; x += 3) {
+                if (x[2] == 0) {
+                    *(fbp_ptr++) = *x;
+                }
+            }
+        }
+
+    /*:140*/
+    return fbp_ptr;
+}
+
+/* End of the strip: advance the small-prime state over its remaining lines. */
+static void td_strip_end(u16_t side, u16_t last_j)
+{
+#ifndef MMX_TD
+{
+u16_t j_step;
+
+j_step= j_per_strip-last_j;
+/*134:*/
+#line 4520 "gnfs-lasieve4e.w"
+
+#ifdef MMX_TD
+MMX_TdUpdate(side,j_step);
+#else
+#line 4524 "gnfs-lasieve4e.w"
+{
+u32_t i;
+u16_t*x,*y;
+
+y= smalltdsieve_aux[side][j_step-1];
+for(i= 0,x= smallsieve_aux[side];x<smallsieve_auxbound[side][0];i++,x+= 4){
+modulo32= x[0];
+if(modulo32> p_bound)break;
+x[3]= modadd32((u32_t)x[3],(u32_t)y[i]);
+}
+}
+#endif
+#line 4536 "gnfs-lasieve4e.w"
+{
+u16_t*x;
+for(x= smallpsieve_aux[side];x<smallpsieve_aux_ub[side];x+= 3){
+modulo32= x[0];
+x[2]= modsub32(x[2],(j_step)%modulo32);
+}
+}
+
+/*:134*/
+#line 4033 "gnfs-lasieve4e.w"
+
+}
+#else
+#line 4036 "gnfs-lasieve4e.w"
+    {
+        u16_t* x, j_step;
+        j_step = j_per_strip - last_j;
+
+        for (x = smallpsieve_aux[side]; x < smallpsieve_aux_ub[side]; x += 3) {
+
+            if ((modulo32 = x[0]))
+                x[2] = modsub32(x[2], (j_step) % modulo32);
+        }
+    }
+
+#endif
+}
+
+static clock_t td_last_tdclock;   /* handed from td_prefilter to td_sides */
+
+void trial_divide()
+{
+    td_prefilter();
+    td_sides(0);
+}
+
+/* The prefilter of the strip's candidates (gcd, exact norm against the
+   sieve value, cofactor strategy, special-q lattice), sorted by position
+   into cand[0..ncand).  The first part of trial_divide; for an orbit it
+   runs per member in the strip loop (lasieve-sym.h). */
+static void td_prefilter(void)
+{
+    u32_t ci;
+    u32_t nc1;
+    clock_t last_tdclock = 0;
+
+//#ifdef NO_TDCODE
+    //return;
+//#endif
+#line 3837 "gnfs-lasieve4e.w"
+
+/*119:*/
+#line 3860 "gnfs-lasieve4e.w"
+
+    {
+        for (ci = 0, nc1 = 0; ci < ncand; ci++) {
+            u16_t strip_i, strip_j;
+            u16_t st_i, true_j;
+            u16_t s;
+            double pvl, pvl0;
+
+            /*120:*/
+#line 3919 "gnfs-lasieve4e.w"
+
+            {
+                u16_t jj;
+
+                strip_j = cand[ci] >> i_bits;
+                jj = j_offset + strip_j;
+                strip_i = cand[ci] & (n_i - 1);
+                st_i = 2 * strip_i + (oddness_type == 2 ? 0 : 1);
+                true_j = 2 * jj + (oddness_type == 1 ? 0 : 1);
+            }
+
+            /*:120*/
+#line 3868 "gnfs-lasieve4e.w"
+
+            n_reports++;
+            s = first_sieve_side;
+#ifdef STC_DEBUG
+            fprintf(debugfile, "%hu %hu\n", st_i, true_j);
+#endif
+#line 3874 "gnfs-lasieve4e.w"
+            if (gcd32(st_i < i_shift ? i_shift - st_i : st_i - i_shift, true_j) != 1)continue;
+            n_rep1++;
+#if 1
+            pvl = log(fabs(rpol_eval(tpoly_f[s], poldeg[s],
+                (double)st_i - (double)i_shift, (double)true_j)));
+#else
+#line 3880 "gnfs-lasieve4e.w"
+            pvl = log(fabs(rpol_eval0(tpoly_f[s], poldeg[s],
+                (i32_t)st_i - (i32_t)i_shift, true_j)));
+#endif
+#line 3883 "gnfs-lasieve4e.w"
+            if (special_q_side == s)pvl -= special_q_log;
+            pvl0 = pvl;
+            pvl *= sieve_multiplier[s];
+            if ((double)fss_sv[ci] + sieve_report_multiplier[s] * FB_maxlog[s] < pvl)continue;
+#if 1
+            {
+                u32_t n0, n1;
+
+                pvl0 -= (double)(fss_sv[ci]) / sieve_multiplier[s];
+                if (pvl0 < 0.)pvl0 = 0.;
+                pvl0 /= M_LN2;
+                if (s == special_q_side) {
+                    n0 = (u32_t)pvl0;
+                    n1 = (u32_t)(fss_sv2[ci]);
+                }
+                else {
+                    n0 = (u32_t)(fss_sv2[ci]);
+                    n1 = (u32_t)pvl0;
+                }
+                if (n0 > max_factorbits[0])n0 = max_factorbits[0];
+                if (n1 > max_factorbits[1])n1 = max_factorbits[1];
+
+                if (strat.bit[n0][n1] == 0) { n_abort1++; continue; }
+            }
+#endif
+#line 3907 "gnfs-lasieve4e.w"
+            n_rep2++;
+
+
+            modulo64 = special_q;
+            if (modadd64(modmul64((u64_t)st_i, spq_i), modmul64((u64_t)true_j, spq_j))
+                == spq_x)continue;
+            cand[nc1++] = cand[ci];
+        }
+        rpol_eval_clear();
+    }
+
+/*:119*/
+#line 3838 "gnfs-lasieve4e.w"
+
+#ifdef ZSS_STAT
+if(ncand==0)
+nzss[1]++;
+#endif
+
+#line 3843 "gnfs-lasieve4e.w"
+
+#ifndef NO_TD_CLOCK
+    last_tdclock= clock();
+    tdi_clock+= last_tdclock-last_clock;
+#endif
+
+#line 3847 "gnfs-lasieve4e.w"
+
+    ncand= nc1;
+    qsort(cand,ncand,sizeof(*cand),tdcand_cmp);
+    td_last_tdclock = last_tdclock;
+}
+
+/* Trial division of both sides for cand[0..ncand).  side0_from_rec: the
+   algebraic primes come from the strip record of lasieve-sym.h (the orbit's
+   one algebraic scan already ran), so that side is neither scanned nor
+   stepped here. */
+static void td_sides(int side0_from_rec)
+{
+    u32_t ci;
+    u32_t nc1;
+    u16_t side,tdstep;
+    clock_t last_tdclock = td_last_tdclock, newclock;
+    td_buf1[0]= td_buf[first_td_side];
+
+    for(side= first_td_side,tdstep= 0;tdstep<2;side= 1-side,tdstep++)
+    {
+
+
+#ifdef ZSS_STAT
+if(tdstep==1&&ncand==0)
+nzss[2]++;
+#endif
+
+
+#line 3855 "gnfs-lasieve4e.w"
+/*123:*/
+#line 3954 "gnfs-lasieve4e.w"
+                
+    {
+        u32_t nfbp;
+        u16_t last_j, strip_i, strip_j;
+        /* orbit: the algebraic primes come from the record of the strip's one scan */
+        int from_rec = (side0_from_rec && side == SYM_SIDE);
+
+        nfbp = 0;
+        if (!from_rec) td_scan(side, &last_tdclock, TD_SMALL | TD_LARGE);
+
+    last_j= 0;
+    // process each candidate discovered by searching
+    // the sieve region for smooths
+    for (ci = 0, nc1 = 0; ci < ncand; ci++) 
+    {
+        u32_t* fbp_buf;
+        u32_t* fbp_ptr;
+        u16_t st_i, true_j;
+        i32_t true_i;
+
+        u32_t coll;
+
+    /*120:*/
+#line 3919 "gnfs-lasieve4e.w"
+
+        {
+            u16_t jj;
+
+            strip_j = cand[ci] >> i_bits;
+            jj = j_offset + strip_j;
+            strip_i = cand[ci] & (n_i - 1);
+            st_i = 2 * strip_i + (oddness_type == 2 ? 0 : 1);
+            true_j = 2 * jj + (oddness_type == 1 ? 0 : 1);
+        }
+
+    /*:120*/
+#line 3991 "gnfs-lasieve4e.w"
+
+        if (!from_rec) td_cand_step(side, strip_j, &last_j);
 
 
         true_i = (i32_t)st_i - (i32_t)i_shift;
@@ -6444,76 +6847,11 @@ nzss[2]++;
         else fbp_buf = td_buf[side];
         fbp_ptr = fbp_buf;
 
-    /*139:*/
-#line 4587 "gnfs-lasieve4e.w"
-
-        {
-            int np, x;
-
-            x = fss_sv[ci];
-            np = tds_fbi_curpos[x] - tds_fbi[x];
-            memcpy(fbp_ptr, tds_fbi[x], np * sizeof(*fbp_ptr));
-            fbp_ptr += np;
+        if (from_rec) fbp_ptr = sym_rec_primes(cand[ci], fbp_ptr, &coll);
+        else {
+            fbp_ptr = td_cand_primes(side, fss_sv[ci], strip_i, fbp_ptr);
+            coll = tds_coll[fss_sv[ci]];
         }
-
-    /*:139*/
-#line 4021 "gnfs-lasieve4e.w"
-
-/*140:*/
-#line 4598 "gnfs-lasieve4e.w"
-
-        {
-            u16_t* x;
-
-#ifndef MMX_TD
-#ifdef PREINVERT
-        /*141:*/
-#line 4626 "gnfs-lasieve4e.w"
-
-        {
-            u32_t* p_inv;
-
-            p_inv = smalltd_pi[side];
-            for (x = smallsieve_aux[side];
-                x < smallsieve_auxbound[side][0] && *x <= p_bound; x += 4, p_inv++) {
-                modulo32 = *x;
-
-                if (((modsub32((u32_t)strip_i, (u32_t)(x[3])) * (*p_inv)) & 0xffff0000) == 0) {
-                    *(fbp_ptr++) = *x;
-                }
-            }
-        }
-
-        /*:141*/
-#line 4604 "gnfs-lasieve4e.w"
-
-#else
-#line 4606 "gnfs-lasieve4e.w"
-        for (x = smallsieve_aux[side];
-            x < smallsieve_auxbound[side][0] && *x <= p_bound; x += 4) {
-            u32_t p;
-
-            p = *x;
-            if (strip_i % p == x[3])
-                *(fbp_ptr++) = p;
-        }
-#endif
-#line 4615 "gnfs-lasieve4e.w"
-#else
-#line 4616 "gnfs-lasieve4e.w"
-        
-            fbp_ptr = MMX_Td(fbp_ptr, side, strip_i);
-#endif
-#line 4618 "gnfs-lasieve4e.w"
-
-            for (x = smallpsieve_aux[side]; x < smallpsieve_aux_ub_pow1[side]; x += 3) {
-                if (x[2] == 0) {
-                    *(fbp_ptr++) = *x;
-                }
-            }
-        }
-
-    /*:140*/
 #line 4022 "gnfs-lasieve4e.w"
 
 /*142:*/
@@ -6532,7 +6870,7 @@ nzss[2]++;
 
         // aux1 holds the value of the polynomial on the current side
         fbp_ptr = mpz_trialdiv(aux1, fbp_buf, fbp_ptr - fbp_buf,
-            tds_coll[fss_sv[ci]] == 0 ? "td error" : NULL);
+            coll == 0 ? "td error" : NULL);
 
 
     /*:143*/
@@ -6606,57 +6944,7 @@ nzss[2]++;
     }
 
 
-#ifndef MMX_TD
-{
-u16_t j_step;
-
-j_step= j_per_strip-last_j;
-/*134:*/
-#line 4520 "gnfs-lasieve4e.w"
-
-#ifdef MMX_TD
-MMX_TdUpdate(side,j_step);
-#else
-#line 4524 "gnfs-lasieve4e.w"
-{
-u32_t i;
-u16_t*x,*y;
-
-y= smalltdsieve_aux[side][j_step-1];
-for(i= 0,x= smallsieve_aux[side];x<smallsieve_auxbound[side][0];i++,x+= 4){
-modulo32= x[0];
-if(modulo32> p_bound)break;
-x[3]= modadd32((u32_t)x[3],(u32_t)y[i]);
-}
-}
-#endif
-#line 4536 "gnfs-lasieve4e.w"
-{
-u16_t*x;
-for(x= smallpsieve_aux[side];x<smallpsieve_aux_ub[side];x+= 3){
-modulo32= x[0];
-x[2]= modsub32(x[2],(j_step)%modulo32);
-}
-}
-
-/*:134*/
-#line 4033 "gnfs-lasieve4e.w"
-
-}
-#else
-#line 4036 "gnfs-lasieve4e.w"
-    {
-        u16_t* x, j_step;
-        j_step = j_per_strip - last_j;
-
-        for (x = smallpsieve_aux[side]; x < smallpsieve_aux_ub[side]; x += 3) {
-
-            if ((modulo32 = x[0]))
-                x[2] = modsub32(x[2], (j_step) % modulo32);
-        }
-    }
-
-#endif
+    if (!from_rec) td_strip_end(side, last_j);
 #line 4050 "gnfs-lasieve4e.w"
 
 #ifndef NO_TD_CLOCK
@@ -7261,6 +7549,9 @@ fail("boinc_init() failed: %d",status);
 return-1;
 }
 fprintf(stderr,"boinc initialized\n");
+/* set by cpu_dispatch.c in the combined generic/AVX-512 executable */
+if(getenv("LASIEVE_CPU_PATH")!=NULL)
+fprintf(stderr,"%s\n",getenv("LASIEVE_CPU_PATH"));
 
 status= boinc_resolve_filename(FILE_WORKUNIT,path_in,sizeof(path_in));
 if(status){
