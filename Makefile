@@ -385,9 +385,14 @@ ifndef SM
         # Query compute capability for every GPU, strip the dot (8.0 → 80),
         # sort numerically, and take the lowest value so the .ptx is
         # compatible with every card in the system.
-        _SMS_RAW := $(shell nvidia-smi --query-gpu=compute_cap \
-                        --format=csv,noheader 2>/dev/null | tr -d '.' | sort -n)
-        ifneq (,$(_SMS_RAW))
+_SMS_RAW := $(shell \
+    if caps=$$(nvidia-smi --query-gpu=compute_cap \
+        --format=csv,noheader 2>/dev/null); then \
+        printf '%s\n' "$$caps" | \
+        awk '/^[[:space:]]*[0-9]+\.[0-9]+[[:space:]]*$$/ { gsub(/[.[:space:]]/, ""); print }' | \
+        sort -n; \
+    fi)
+		ifneq (,$(_SMS_RAW))
             SM := $(firstword $(_SMS_RAW))
             $(info CUDA: auto-detected SM=$(SM) \
                 (lowest capability across $(words $(_SMS_RAW)) GPU(s): $(_SMS_RAW)))
