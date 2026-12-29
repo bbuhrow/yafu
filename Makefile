@@ -115,8 +115,10 @@ $(firstword $(foreach d,$(2),$(if $(wildcard $(d)/$(1)),$(d))))
 endef
 
 ifeq ($(DETECTED_OS),Windows)
-    SYS_INC_PATHS := /mingw64/include /mingw32/include /usr/include
-    SYS_LIB_PATHS := /mingw64/lib     /mingw32/lib     /usr/lib
+    # MSYS2 sets MINGW_PREFIX to the active environment (/ucrt64, /mingw64, ...).
+    # Search it first so we never mix libraries from another installed one.
+    SYS_INC_PATHS := $(addsuffix /include,$(MINGW_PREFIX) /ucrt64 /mingw64 /mingw32 /usr)
+    SYS_LIB_PATHS := $(addsuffix /lib,$(MINGW_PREFIX) /ucrt64 /mingw64 /mingw32 /usr)
 else
     SYS_INC_PATHS := /usr/include /usr/local/include /opt/local/include
     SYS_LIB_PATHS := /usr/lib /usr/lib64 /usr/local/lib \
