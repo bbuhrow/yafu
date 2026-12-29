@@ -890,6 +890,7 @@ YAFU_SRCS = \
     factor/tune.c \
     factor/autofactor.c \
     factor/bayes_sim.c \
+	factor/brilliant.c \
     top/cmdParser/cmdOptions.c \
     top/cmdParser/calc.c
 
