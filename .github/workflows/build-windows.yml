@@ -9,10 +9,8 @@
 # GMP:            Installed via the MSYS2 mingw-w64-x86_64-gmp package.
 #
 # GMP-ECM:        Not available as an MSYS2 package, so it is built from source
-#                 and cached. Built with --enable-shared --enable-static so that
-#                 autotools produces both libecm.dll and libecm.a. yafu's STATIC_WIN=1
-#                 flag passes -static to the linker, which picks up libecm.a
-#                 preferentially over libecm.dll.a, giving a fully static .exe.
+#                 and cached. Built static-only against the static GMP, and linked
+#                 by yafu's STATIC_WIN=1 into a fully static .exe.
 #
 # Static linking: STATIC_WIN=1 produces a standalone .exe with no DLL dependencies,
 #                 confirmed to run in both MSYS2 and cmd.exe/PowerShell.
@@ -104,16 +102,16 @@ jobs:
             git
 
       # ── 4. Build GMP-ECM from source (cached) ────────────────────────────────
-      # Built with both --enable-shared and --enable-static so autotools produces
-      # libecm.dll, libecm.dll.a, AND libecm.a. yafu's STATIC_WIN=1 passes -static
-      # to the linker, which selects libecm.a over libecm.dll.a automatically.
+      # Static only, with GMP_STATICLIB so gmp.h doesn't declare dllimport symbols
+      # (MSYS2 gmp 6.3.0-3 and later). Don't pass --with-gmp: configure would then
+      # discard CPPFLAGS. /mingw64 is searched by default.
       # Cache key is the commit SHA — update ECM_COMMIT above to force a rebuild.
       - name: Cache GMP-ECM
         id: cache-ecm
         uses: actions/cache@v4
         with:
           path: C:\msys64\home\runneradmin\ecm-install
-          key: gmp-ecm-${{ env.ECM_COMMIT }}-mingw64
+          key: gmp-ecm-${{ env.ECM_COMMIT }}-mingw64-static
 
       - name: Build GMP-ECM from source
         if: steps.cache-ecm.outputs.cache-hit != 'true'
@@ -126,9 +124,9 @@ jobs:
           autoreconf -i
           ./configure \
             --prefix="$HOME/ecm-install" \
-            --with-gmp=/mingw64 \
-            --enable-shared \
-            --enable-static
+            --disable-shared \
+            --enable-static \
+            CPPFLAGS="-DGMP_STATICLIB"
           make -j$(nproc)
           make install
 
