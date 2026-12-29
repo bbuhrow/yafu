@@ -517,6 +517,9 @@ else
             # Requires that GMP, ECM, zlib etc. were installed as static (.a) libs
             # (pacman -S mingw-w64-x86_64-gmp etc. includes both static and shared).
             LDFLAGS_EXTRA += -static -static-libgcc
+            # MSYS2's gmp.h (6.3.0-3 and later) declares GMP functions dllimport
+            # unless this is defined, which breaks linking against libgmp.a.
+            CFLAGS        += -DGMP_STATICLIB
         else
             LDFLAGS_EXTRA += -static-libgcc
         endif

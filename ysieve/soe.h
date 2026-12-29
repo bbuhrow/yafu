@@ -255,6 +255,10 @@ extern uint64_t* sieve_to_depth(soe_staticdata_t* sdata,
     mpz_t lowlimit, mpz_t highlimit, int count, int num_witnesses, 
     uint64_t sieve_limit, uint64_t* num_p,
     int PRIMES_TO_FILE, int PRIMES_TO_SCREEN);
+extern uint64_t* bigprime_gaps(soe_staticdata_t* sdata,
+    mpz_t lowlimit, mpz_t highlimit, double merit,
+    uint64_t sieve_limit, uint64_t* num_gaps,
+    int PRIMES_TO_FILE, int PRIMES_TO_SCREEN);
 
 
 #endif // #ifndef SOE_H
