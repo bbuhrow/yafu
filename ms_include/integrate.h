@@ -34,12 +34,14 @@ enum integrator_type {
    they could have widely varying magnitudes */
 
 typedef double (*integrand_t)(double base, double offset, void *params);
+typedef long double (*integrand_ld_t)(long double base,
+		long double offset, void *params);
 
 /* structure controlling one integration */
 
 typedef struct {
-	double result;		/* value of last integration */
-	double error;		/* absolute error in last integration */
+	long double result;	/* value of last integration */
+	long double error;	/* absolute error in last integration */
 
 	enum integrator_type type;/* type of integrator */
 	void *internal;		/* integrator-specific data */
@@ -60,6 +62,8 @@ void integrate_free(integrate_t *aux);
 
 uint32 integrate_run(integrate_t *aux, integrand_t func, void *params,
 			double *endpoints, uint32 num_endpoints);
+uint32 integrate_run_ld(integrate_t *aux, integrand_ld_t func, void *params,
+			long double *endpoints, uint32 num_endpoints);
 
 #ifdef __cplusplus
 }

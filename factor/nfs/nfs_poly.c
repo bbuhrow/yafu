@@ -26,6 +26,91 @@ benefit from your work.
 
 #ifdef USE_NFS
 
+static int snfs_totient(int n)
+{
+	int result = n, p;
+
+	for (p = 2; p * p <= n; p++)
+	{
+		if ((n % p) == 0)
+		{
+			result -= result / p;
+			do
+			{
+				n /= p;
+			} while ((n % p) == 0);
+		}
+	}
+	if (n > 1)
+		result -= result / n;
+	return result;
+}
+
+static int xyyxf_to_hcunningham(snfs_t* poly)
+{
+	int gcd, a, b, d, best_d = 0, best_phi = 0;
+	mpz_t positive_base, negative_base;
+
+	if ((poly->form_type != SNFS_XYYXF) ||
+		(abs(poly->coeff1) != 1) || (abs(poly->coeff2) != 1) ||
+		(poly->coeff1 == poly->coeff2))
+		return 0;
+
+	a = poly->exp1;
+	b = poly->exp2;
+	while (b != 0)
+	{
+		int r = a % b;
+		a = b;
+		b = r;
+	}
+	gcd = a;
+
+	for (d = 2; d <= gcd; d++)
+	{
+		int phi;
+		if ((gcd % d) != 0)
+			continue;
+		phi = snfs_totient(d);
+		if ((phi >= 4) && (phi <= 12) && (phi > best_phi))
+		{
+			best_d = d;
+			best_phi = phi;
+		}
+	}
+	if (best_d == 0)
+		return 0;
+
+	mpz_init(positive_base);
+	mpz_init(negative_base);
+	if (poly->coeff1 > 0)
+	{
+		mpz_set(positive_base, poly->base1);
+		mpz_pow_ui(positive_base, positive_base, (unsigned long)(poly->exp1 / best_d));
+		mpz_set(negative_base, poly->base2);
+		mpz_pow_ui(negative_base, negative_base, (unsigned long)(poly->exp2 / best_d));
+	}
+	else
+	{
+		mpz_set(positive_base, poly->base2);
+		mpz_pow_ui(positive_base, positive_base, (unsigned long)(poly->exp2 / best_d));
+		mpz_set(negative_base, poly->base1);
+		mpz_pow_ui(negative_base, negative_base, (unsigned long)(poly->exp1 / best_d));
+	}
+
+	mpz_set(poly->base1, positive_base);
+	mpz_set(poly->base2, negative_base);
+	poly->exp1 = best_d;
+	poly->exp2 = 0;
+	poly->coeff1 = 1;
+	poly->coeff2 = -1;
+	poly->form_type = SNFS_H_CUNNINGHAM;
+
+	mpz_clear(positive_base);
+	mpz_clear(negative_base);
+	return 1;
+}
+
 
 /* parameters */
 typedef struct {
@@ -219,7 +304,7 @@ snfs_t * snfs_find_form(fact_obj_t *fobj, mpz_t n)
 
 	if (poly->form_type == SNFS_NONE)
 	{
-		if (fobj->VFLAG >= 0) printf("nfs: couldn't find special form\n");
+		if (fobj->VFLAG >= 0) printf("nfs: no built-in special form found\n");
 		
 		snfs_clear(poly);
 		free(poly);
@@ -232,7 +317,7 @@ snfs_t * snfs_find_form(fact_obj_t *fobj, mpz_t n)
 int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optimize_poly)
 {
 	snfs_t* poly, * polys = NULL;
-	int i, npoly, npoly_gen = 0;
+	int i, npoly, npoly_gen = 0, converted_xyyxf, fibonacci_fallback = 0;
 	FILE *f;
 	nfs_job_t *jobs, *best;
 
@@ -259,14 +344,56 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		poly = (snfs_t*)malloc(sizeof(snfs_t));
 		snfs_init(poly);
 		snfs_copy_poly(polyin, poly);
+		fibonacci_fallback = polyin->form_type == SNFS_LUCAS &&
+			polyin->exp1 == 0 && polyin->coeff1 == 1 &&
+			polyin->coeff2 == -1;
+		if (fibonacci_fallback && fobj->nfs_obj.lindep_poly_search <= 0)
+		{
+			snfs_clear(poly);
+			free(poly);
+			job->snfs = NULL;
+			return 0;
+		}
 	}
 
 	if (poly == NULL)
 	{
-		// form detection failed
-		job->snfs = NULL;
-		return 0;
+		if (polyin != NULL)
+		{
+			job->snfs = NULL;
+			return 0;
+		}
+		if (fobj->nfs_obj.lindep_poly_search <= 0 ||
+			(fobj->autofact_obj.autofact_active &&
+			 fobj->autofact_obj.has_snfs_form != SNFS_LUCAS))
+		{
+			job->snfs = NULL;
+			return 0;
+		}
+
+		// Try the general Fibonacci polynomial search only after all existing
+		// special-form detectors have failed.
+		poly = (snfs_t*)malloc(sizeof(snfs_t));
+		if (poly == NULL)
+		{
+			job->snfs = NULL;
+			return 0;
+		}
+		snfs_init(poly);
+		poly->form_type = SNFS_LUCAS;
+		poly->coeff1 = 1;
+		poly->coeff2 = -1;
+		mpz_set(poly->n, fobj->nfs_obj.gmp_n);
+		fibonacci_fallback = 1;
+		if (fobj->VFLAG >= 0)
+			printf("nfs: trying Fibonacci LLL polynomial search\n");
 	}
+
+	converted_xyyxf = 0;
+	if (!fibonacci_fallback)
+	{
+		xyyxf_to_cyclo_form(fobj, poly);
+		converted_xyyxf = xyyxf_to_hcunningham(poly);
 
 	// todo: move this and subsequent dealing with primitive factors out of here.  
 	// if the user is calling snfs or nfs and we find primitive factors we should maybe
@@ -274,7 +401,7 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 	// if the user is calling factor() then we are in a better position to remove factors
 	// we find and continue down the best path.
 	// AVX-ECM also uses this to help determine if it is better to do special reductions when possible.
-	if (remove_binomial_power_factors(fobj, poly, fobj->VFLAG))
+	if (!poly->cyclo_form && remove_binomial_power_factors(fobj, poly, fobj->VFLAG))
 	{
 		// a sum/difference of powers split the input; check what is left
 		if (nfs_check_special_case(fobj) == 1)
@@ -286,7 +413,7 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		}
 	}
 
-	if ((poly->form_type != SNFS_DIRECT) && (poly->form_type != SNFS_XYYXF) &&
+	if (!poly->cyclo_form && (poly->form_type != SNFS_DIRECT) && (poly->form_type != SNFS_XYYXF) &&
 		(poly->coeff1 == 1) && (abs(poly->coeff2) == 1))
 	{
 		// see if there are algebraic factors we can remove from the input nfs_obj.gmp_n
@@ -303,6 +430,7 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 			free(poly);
 			return -2;
 		}
+	}
 	}
 
 	// with the form detected and algebraic factors removed, 
@@ -331,7 +459,11 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		return -2;
 	}
 
-	if (poly->form_type == SNFS_XYYXF)
+	if (fibonacci_fallback)
+	{
+		polys = gen_lucas_poly(fobj, poly, &npoly);
+	}
+	else if (poly->form_type == SNFS_XYYXF)
 	{
 		polys = gen_xyyxf_poly(fobj, poly, &npoly);
 	}
@@ -342,6 +474,19 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 	else
 	{
 		polys = gen_brent_poly(fobj, poly, &npoly);
+	}
+
+	if (converted_xyyxf)
+	{
+		// The H-Cunningham difficulty heuristic assumes small bases.  A converted
+		// XYYXF form can have a large second base, so keep its estimate at least
+		// as large as the actual cofactor size.
+		double input_digits = (double)gmp_base10(poly->n);
+		for (i = 0; i < npoly; i++)
+		{
+			if (polys[i].difficulty < input_digits)
+				polys[i].difficulty = input_digits;
+		}
 	}
 
 	// everything generated is cleared at the end, whatever survives the

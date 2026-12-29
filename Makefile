@@ -385,9 +385,14 @@ ifndef SM
         # Query compute capability for every GPU, strip the dot (8.0 → 80),
         # sort numerically, and take the lowest value so the .ptx is
         # compatible with every card in the system.
-        _SMS_RAW := $(shell nvidia-smi --query-gpu=compute_cap \
-                        --format=csv,noheader 2>/dev/null | tr -d '.' | sort -n)
-        ifneq (,$(_SMS_RAW))
+_SMS_RAW := $(shell \
+    if caps=$$(nvidia-smi --query-gpu=compute_cap \
+        --format=csv,noheader 2>/dev/null); then \
+        printf '%s\n' "$$caps" | \
+        awk '/^[[:space:]]*[0-9]+\.[0-9]+[[:space:]]*$$/ { gsub(/[.[:space:]]/, ""); print }' | \
+        sort -n; \
+    fi)
+		ifneq (,$(_SMS_RAW))
             SM := $(firstword $(_SMS_RAW))
             $(info CUDA: auto-detected SM=$(SM) \
                 (lowest capability across $(words $(_SMS_RAW)) GPU(s): $(_SMS_RAW)))
@@ -407,6 +412,8 @@ endif
 # -----------------------------------------------------------------------------
 # 6. BASE CFLAGS
 # -----------------------------------------------------------------------------
+# GCC 12+ strict aliasing is more aggressive than GCC 11 and triggers
+# violations in the AVX2 sieve buffer casting code. 
 CFLAGS := \
     -fno-common \
     -m64 \
@@ -418,13 +425,12 @@ CFLAGS := \
     -D_LARGEFILE64_SOURCE \
 	-DHAVE_CPU_HASHTABLE \
     -Wall \
-    -Wconversion
+    -Wconversion \
+    -fno-strict-aliasing
 
-# GCC 12+ strict aliasing is more aggressive than GCC 11 and triggers
-# violations in the AVX2 sieve buffer casting code. 
 # Todo: audit __m256i casts throughout siqs when using avx2 only.
 ifeq ($(OS),Windows_NT)
-    CFLAGS += -fno-strict-aliasing -DULL_NO_UL -DBITS_PER_GMP_ULONG=32
+    CFLAGS += -DULL_NO_UL -DBITS_PER_GMP_ULONG=32
 endif
 
 ifeq ($(IS_ARM),1)
@@ -886,6 +892,7 @@ MSIEVE_YAFU_OBJS = $(MSIEVE_YAFU_SRCS:.c=$(OBJ_EXT))
 # -----------------------------------------------------------------------------
 YAFU_SRCS = \
     top/driver.c \
+    top/sigill.c \
     top/test.c \
     factor/tune.c \
     factor/autofactor.c \
@@ -1075,12 +1082,18 @@ ECM_BIN_SRCS = \
 # 18. NFS sources
 # -----------------------------------------------------------------------------
 YAFU_NFS_SRCS = \
+    arith/lll.c \
     factor/nfs/nfs_sieving.c \
     factor/nfs/nfs_poly.c \
     factor/nfs/nfs_postproc.c \
     factor/nfs/nfs_filemanip.c \
     factor/nfs/nfs_threading.c \
     factor/nfs/snfs.c \
+    factor/nfs/snfs_aurif.c \
+    factor/nfs/snfs_brent.c \
+    factor/nfs/snfs_xyyxf.c \
+    factor/nfs/snfs_fibluc.c \
+    factor/nfs/snfs_direct.c \
     factor/nfs/nfs.c
 
 ifdef BATCH_CUDA
@@ -1502,6 +1515,21 @@ lasieve-clean:
 # -----------------------------------------------------------------------------
 # 26. COMPILE RULES
 # -----------------------------------------------------------------------------
+
+# Build the SIGILL handler for the x86-64 baseline even when the rest of YAFU
+# is compiled with optional SIMD extensions enabled.
+ifneq (,$(findstring x86_64,$(DETECTED_ARCH)))
+top/sigill.o: top/sigill.c | $(DEPS_SUBDIRS)
+ifeq ($(COMPILER_FAMILY),icc)
+	$(CC) $(CFLAGS) -xSSE2 -MMD -MP -MF $(DEPS_DIR)/top/sigill.d -c -o $@ $<
+else
+	$(CC) $(CFLAGS) -march=x86-64 -mtune=generic \
+	    -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 \
+	    -mno-avx -mno-avx2 -mno-bmi -mno-bmi2 \
+	    -mno-avx512f -mno-avx512bw \
+	    -MMD -MP -MF $(DEPS_DIR)/top/sigill.d -c -o $@ $<
+endif
+endif
 
 # Standard .c → .o
 # -MF redirects the dependency file into .deps/, mirroring the source tree.

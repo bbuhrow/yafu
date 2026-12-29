@@ -13,6 +13,8 @@ $Id: integrate.c 23 2009-07-20 02:59:07Z jasonp_sf $
 --------------------------------------------------------------------*/
 
 #include <integrate.h>
+#include <stdint.h>
+#include <stdlib.h>
 
 /* This code implements numerical integration via double-exponential (DE)
    transformation. Basically the integrand is evaluated at a set of
@@ -41,6 +43,7 @@ $Id: integrate.c 23 2009-07-20 02:59:07Z jasonp_sf $
 /* bound on the amount of memory allocated */
 
 #define MAX_TRAP_LEVELS 7
+#define LONG_PI_2 1.570796326794896619231321691639751442L
 
 /* macro for evaluating the integrand. base is always
    the left or right integration endpoint, and the integrand
@@ -58,21 +61,21 @@ $Id: integrate.c 23 2009-07-20 02:59:07Z jasonp_sf $
 /* describes the integration of one subinterval */
 
 typedef struct {
-	double left;          /* left endpoint */
-	double right;         /* right endpoint */
-	double result;        /* numerical value of the integral */
-	double error;         /* estimated error */
+	long double left;     /* left endpoint */
+	long double right;    /* right endpoint */
+	long double result;   /* numerical value of the integral */
+	long double error;    /* estimated error */
 	uint32 level;
 } subinterval_t;
 
 /* describes one point in the interval to evaluate */
 
 typedef struct {
-	double abscissa;        /* distance from the left or right endpoint
+	long double abscissa;   /* distance from the left or right endpoint
 				   where the integrand is evaluated */
-	double weight;          /* weight applied to the integrand at
+	long double weight;     /* weight applied to the integrand at
 				   'abscissa' before adding to integral value */
-	double residual_weight; /* weight applied to the integrand at
+	long double residual_weight; /* weight applied to the integrand at
 				   'abscissa' before adding to residual */
 } de_point_t;
 
@@ -97,7 +100,7 @@ typedef struct {
 				      allowed, beyond which the abscissas
 				      are of size close to the limit of double 
 				      precision */
-	double relative_error;     /* the allowed relative error */
+	long double relative_error; /* the allowed relative error */
 	de_point_t center_point;   /* initial sample point of the interval */
 	de_point_t *initial_rule;  /* further trapezoid sample points at the 
 				      coarsest step size (1.0). There are 
@@ -124,9 +127,9 @@ typedef struct {
 
 /*-----------------------------------------------------------------------*/
 static void de_fill_sample_group(de_point_t *rule, 
-			uint32 num_points, double first_sample, 
-			double abscissa_range,
-			double expo_large, double expo_small) {
+			uint32 num_points, long double first_sample,
+			long double abscissa_range,
+			long double expo_large, long double expo_small) {
 
 	/* fill the information for the num_points trapezoid
 	   panels, with the first abscissa at (first_sample * 
@@ -137,15 +140,15 @@ static void de_fill_sample_group(de_point_t *rule,
 	   quickly to zero */
 
 	uint32 i;
-	double curr_expo = exp(first_sample * abscissa_range);
-	double curr_expo_large = M_PI_2 * curr_expo;
-	double curr_expo_small = M_PI_2 / curr_expo;
+	long double curr_expo = expl(first_sample * abscissa_range);
+	long double curr_expo_large = LONG_PI_2 * curr_expo;
+	long double curr_expo_small = LONG_PI_2 / curr_expo;
 
 	for (i = 0; i < num_points; i++) {
 		de_point_t *curr_point = rule + i;
-		double abscissa = 1.0 / (1.0 + exp(curr_expo_large -
+		long double abscissa = 1.0L / (1.0L + expl(curr_expo_large -
 						   curr_expo_small));
-		double weight = abscissa * (1.0 - abscissa) * abscissa_range;
+		long double weight = abscissa * (1.0L - abscissa) * abscissa_range;
 
 		curr_point->abscissa = abscissa;
 		curr_point->weight = weight * (curr_expo_large +
@@ -158,7 +161,7 @@ static void de_fill_sample_group(de_point_t *rule,
 }
 
 /*-----------------------------------------------------------------------*/
-static void de_init(integrate_t *aux, double relative_error) {
+static void de_init(integrate_t *aux, long double relative_error) {
 
 	/* initialize for all future integrations using aux */
 
@@ -171,18 +174,18 @@ static void de_init(integrate_t *aux, double relative_error) {
 	   (-abscissa_scale,abscissa_scale), presumably to avoid 
 	   truncation error */
 
-	const double min_val = 1e-30;
-	const double abscissa_scale = 8.5;
+	const long double min_val = 1e-30L;
+	const long double abscissa_scale = 8.5L;
 
 	uint32 i, j;
 	de_t *integ;
 	de_point_t *curr_samples;
 	uint32 num_points;
-	double log_min_val = -log(min_val);
-	double log_relative_error = 1.0 - log(relative_error);
-	double abscissa_range = abscissa_scale / log_relative_error;
-	double expo_large = exp(abscissa_range);
-	double expo_small = 1.0 / expo_large;
+	long double log_min_val = -logl(min_val);
+	long double log_relative_error = 1.0L - logl(relative_error);
+	long double abscissa_range = abscissa_scale / log_relative_error;
+	long double expo_large = expl(abscissa_range);
+	long double expo_small = 1.0L / expo_large;
 
 	/* fill error bounds */
 
@@ -192,12 +195,12 @@ static void de_init(integrate_t *aux, double relative_error) {
 	/* describe the initial sample point, in the middle 
 	   of the interval */
 
-	integ->center_point.weight = M_PI_2 * abscissa_range * 0.5;
+	integ->center_point.weight = LONG_PI_2 * abscissa_range * 0.5L;
 	integ->center_point.residual_weight = abscissa_range;
 
 	/* figure out the maximum number of samples needed */
 
-	num_points = integ->num_points = (uint32)(log(log_min_val / M_PI_2) /
+	num_points = integ->num_points = (uint32)(logl(log_min_val / LONG_PI_2) /
 						 abscissa_range) + 1;
 
 	curr_samples = integ->initial_rule = (de_point_t *)xmalloc(
@@ -225,8 +228,8 @@ static void de_init(integrate_t *aux, double relative_error) {
 
 	for (i = 0; i < MAX_TRAP_LEVELS; i++) {
 		uint32 num_groups = 1 << i;
-		double step_size = 1.0 / num_groups;
-		double sample_val = 0.5 * step_size;
+		long double step_size = 1.0L / num_groups;
+		long double sample_val = 0.5L * step_size;
 
 		for (j = 0; j < num_groups; j++) {
 			de_fill_sample_group(curr_samples, num_points, 
@@ -258,7 +261,7 @@ static void de_free(integrate_t *aux) {
 }
 
 /*-----------------------------------------------------------------------*/
-static void de_run_core(integrate_t *aux, integrand_t func, 
+static void de_run_core(integrate_t *aux, integrand_ld_t func,
 			void *params, subinterval_t *range) {
 
 	/* compute the integral of func(x, params) in the
@@ -269,19 +272,19 @@ static void de_run_core(integrate_t *aux, integrand_t func,
 	de_t *integ = (de_t *)aux->internal;
 	de_point_t *points;
 	uint32 num_points = integ->num_points;
-	double lower_limit = range->left;
-	double upper_limit = range->right;
-	double interval = upper_limit - lower_limit;
-	double step_size = 1.0;
-	double result;
-	double residual;
-	double curr_error;
-	double target_error;
-	double left_val, right_val;
+	long double lower_limit = range->left;
+	long double upper_limit = range->right;
+	long double interval = upper_limit - lower_limit;
+	long double step_size = 1.0L;
+	long double result;
+	long double residual;
+	long double curr_error;
+	long double target_error;
+	long double left_val, right_val;
 
 	/* evaluate func at the middle of the interval */
 
-	result = FUNC_EVAL(0.5 * (lower_limit + upper_limit), 0.0);
+	result = FUNC_EVAL(0.5L * (lower_limit + upper_limit), 0.0L);
 	residual = result * integ->center_point.residual_weight;
 	result *= integ->center_point.weight;
 
@@ -293,7 +296,7 @@ static void de_run_core(integrate_t *aux, integrand_t func,
 
 	for (i = 0; i < num_points; i++) {
 		de_point_t *p = points + i;
-		double abscissa = interval * p->abscissa;
+		long double abscissa = interval * p->abscissa;
 		left_val = FUNC_EVAL(lower_limit, abscissa);
 		right_val = FUNC_EVAL(upper_limit, -abscissa);
 		result += (left_val + right_val) * p->weight;
@@ -309,8 +312,8 @@ static void de_run_core(integrate_t *aux, integrand_t func,
 	num_groups = 1;
 
 	do {
-		double old_result = result;
-		double old_residual = residual;
+		long double old_result = result;
+		long double old_residual = residual;
 
 		/* compute the trapezoid rule with step size 2^-(i+1) by
 		   adding in 2^i groups of additional sample points.
@@ -324,7 +327,7 @@ static void de_run_core(integrate_t *aux, integrand_t func,
 
 			for (k = 0; k < num_points; k++) {
 				de_point_t *p = points + k;
-				double abscissa = interval * p->abscissa;
+				long double abscissa = interval * p->abscissa;
 				left_val = FUNC_EVAL(lower_limit, abscissa);
 				right_val = FUNC_EVAL(upper_limit, -abscissa);
 				result += (left_val + right_val) * p->weight;
@@ -337,11 +340,11 @@ static void de_run_core(integrate_t *aux, integrand_t func,
 		   the two different step sizes, to update the error 
 		   estimate */
 
-		curr_error = fabs(result - 2.0 * old_result) +
-			     fabs(residual - 2.0 * old_residual);
+		curr_error = fabsl(result - 2.0L * old_result) +
+			     fabsl(residual - 2.0L * old_residual);
 
-		target_error = 0.1 * integ->relative_error * fabs(result);
-		step_size *= 0.5;
+		target_error = 0.1L * integ->relative_error * fabsl(result);
+		step_size *= 0.5L;
 		num_groups *= 2;
 
 	} while (++i < MAX_TRAP_LEVELS && curr_error > target_error);
@@ -410,15 +413,15 @@ static void make_heap(subinterval_t *h, uint32 size) {
 /*-----------------------------------------------------------------------*/
 #define MAX_LEVELS 30
 
-static uint32 de_run(integrate_t *aux, integrand_t func, 
-			void *params, double *endpoints,
+static uint32 de_run(integrate_t *aux, integrand_ld_t func,
+			void *params, long double *endpoints,
 			uint32 num_endpoints) {
 
 	uint32 i;
 	de_t *integ = (de_t *)aux->internal;
-	double result = 0;
-	double error = 0;
-	double rel_err = integ->relative_error;
+	long double result = 0;
+	long double error = 0;
+	long double rel_err = integ->relative_error;
 
 	if (num_endpoints < 2)
 		return 1;
@@ -443,7 +446,7 @@ static uint32 de_run(integrate_t *aux, integrand_t func,
 	}
 	integ->num_heap = i;
 
-	if (error < rel_err * fabs(result)) {
+	if (error < rel_err * fabsl(result)) {
 		aux->result = result;
 		aux->error = error;
 		return 0;
@@ -451,11 +454,11 @@ static uint32 de_run(integrate_t *aux, integrand_t func,
 
 	make_heap(integ->heap, integ->num_heap);
 
-	while (error > rel_err * fabs(result)) {
+	while (error > rel_err * fabsl(result)) {
 
 		subinterval_t *s = integ->heap;
-		double left = s->left;
-		double right = s->right;
+		long double left = s->left;
+		long double right = s->right;
 		uint32 level = s->level;
 
 		if (level > MAX_LEVELS)
@@ -464,7 +467,7 @@ static uint32 de_run(integrate_t *aux, integrand_t func,
 		result -= s->result;
 		error -= s->error;
 		s->left = left;
-		s->right = 0.5 * (left + right);
+		s->right = 0.5L * (left + right);
 		s->level = level + 1;
 		de_run_core(aux, func, params, s);
 		result += s->result;
@@ -479,7 +482,7 @@ static uint32 de_run(integrate_t *aux, integrand_t func,
 		}
 
 		s = integ->heap + integ->num_heap++;
-		s->left = 0.5 * (left + right);
+		s->left = 0.5L * (left + right);
 		s->right = right;
 		s->level = level + 1;
 		de_run_core(aux, func, params, s);
@@ -495,7 +498,7 @@ static uint32 de_run(integrate_t *aux, integrand_t func,
 
 /*------------------------- external interface --------------------------*/
 
-void integrate_init(integrate_t *aux, 
+void integrate_init(integrate_t *aux,
 			double relative_error,
 			enum integrator_type type) {
 
@@ -510,9 +513,9 @@ void integrate_free(integrate_t *aux) {
 		de_free(aux);
 }
 
-uint32 integrate_run(integrate_t *aux, 
-			integrand_t func, void *params,
-			double *endpoints, uint32 num_endpoints) {
+uint32 integrate_run_ld(integrate_t *aux,
+			integrand_ld_t func, void *params,
+			long double *endpoints, uint32 num_endpoints) {
 
 	aux->result = 0.0;
 	aux->error = 0.0;
@@ -520,4 +523,38 @@ uint32 integrate_run(integrate_t *aux,
 		return de_run(aux, func, params, 
 				endpoints, num_endpoints);
 	return 1;
+}
+
+typedef struct {
+	integrand_t func;
+	void *params;
+} double_integrand_params_t;
+
+static long double double_integrand_adapter(long double base,
+		long double offset, void *params) {
+	double_integrand_params_t *adapter = (double_integrand_params_t *)params;
+	return (long double)adapter->func((double)base, (double)offset,
+		adapter->params);
+}
+
+uint32 integrate_run(integrate_t *aux, integrand_t func, void *params,
+		double *endpoints, uint32 num_endpoints) {
+	long double *wide_endpoints;
+	uint32 i, status;
+	double_integrand_params_t adapter;
+
+	if (num_endpoints > SIZE_MAX / sizeof(long double))
+		return 1;
+	wide_endpoints = (long double *)malloc(num_endpoints * sizeof(long double));
+	if (wide_endpoints == NULL)
+		return 1;
+
+	for (i = 0; i < num_endpoints; i++)
+		wide_endpoints[i] = endpoints[i];
+	adapter.func = func;
+	adapter.params = params;
+	status = integrate_run_ld(aux, double_integrand_adapter, &adapter,
+		wide_endpoints, num_endpoints);
+	free(wide_endpoints);
+	return status;
 }
