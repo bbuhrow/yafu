@@ -250,70 +250,121 @@ static void get_default_params(double digits, poly_params_t* params,
 
 #define NUM_TIME_LIMITS sizeof(time_limits)/sizeof(time_limits[0])
 
+typedef struct
+{
+	mpz_t n;
+	snfs_t** forms;
+	int nforms;
+	int cap;
+	int normal_checked;
+	int power_checked;
+	snfs_t* power_form;
+} snfs_detect_cache_t;
+
+static snfs_t* snfs_clone_form(const snfs_t* src)
+{
+	snfs_t* dst = (snfs_t*)malloc(sizeof(snfs_t));
+	if (dst == NULL)
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	snfs_init(dst);
+	snfs_copy_poly((snfs_t*)src, dst);
+	dst->valid = src->valid;
+	dst->rank = src->rank;
+	return dst;
+}
+
+void snfs_clear_detection_cache(fact_obj_t* fobj)
+{
+	snfs_detect_cache_t* cache;
+	int i;
+
+	if (fobj == NULL)
+		return;
+	cache = (snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+	if (cache == NULL)
+		return;
+
+	if (cache->forms != NULL)
+	{
+		for (i = 0; i < cache->nforms; i++)
+		{
+			if (cache->forms[i] != NULL)
+			{
+				snfs_clear(cache->forms[i]);
+				free(cache->forms[i]);
+			}
+		}
+		free(cache->forms);
+	}
+	if (cache->power_form != NULL)
+	{
+		snfs_clear(cache->power_form);
+		free(cache->power_form);
+	}
+	mpz_clear(cache->n);
+	free(cache);
+	fobj->nfs_obj.snfs_detection_cache = NULL;
+}
+
+static snfs_detect_cache_t* snfs_get_detection_cache(fact_obj_t* fobj, mpz_t n)
+{
+	snfs_detect_cache_t* cache =
+		(snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+
+	if ((cache != NULL) && (mpz_cmp(cache->n, n) == 0))
+		return cache;
+
+	snfs_clear_detection_cache(fobj);
+	cache = (snfs_detect_cache_t*)calloc(1, sizeof(snfs_detect_cache_t));
+	if (cache == NULL)
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	mpz_init_set(cache->n, n);
+	fobj->nfs_obj.snfs_detection_cache = cache;
+	return cache;
+}
+
+static void snfs_detect_normal_forms_cached(fact_obj_t* fobj, mpz_t n,
+	snfs_detect_cache_t* cache);
+static void snfs_detect_power_form_cached(fact_obj_t* fobj, mpz_t n,
+	snfs_detect_cache_t* cache);
+
 snfs_t * snfs_find_form(fact_obj_t *fobj, mpz_t n)
 {
-	snfs_t* poly;
+	snfs_t* poly = NULL;
+	snfs_detect_cache_t* cache;
     struct timeval stopt;	// stop time of this job
     struct timeval startt;	// start time of this job
     double t_time;
 
     gettimeofday(&startt, NULL);
 
-	poly = (snfs_t*)malloc(sizeof(snfs_t));
-	if( !poly )
+	cache = snfs_get_detection_cache(fobj, n);
+	snfs_detect_normal_forms_cached(fobj, n, cache);
+
+	if (cache->nforms > 0)
 	{
-		printf("gen: initial malloc failed\n");
-		exit(-1);
+		poly = snfs_clone_form(cache->forms[0]);
 	}
-	snfs_init(poly);
-
-	if (poly->form_type == SNFS_NONE)
+	else
 	{
-		if (fobj->VFLAG >= 0) printf("nfs: searching for brent special forms...\n");
-
-		find_brent_form(n, poly, fobj->VFLAG, fobj->flogname);
-	}
-
-	if (poly->form_type == SNFS_NONE)
-	{
-		if (fobj->VFLAG >= 0) printf("nfs: searching for homogeneous cunningham special forms...\n");
-		find_hcunn_form(n, poly, fobj->VFLAG, fobj->flogname);
-	}
-
-	if (poly->form_type == SNFS_NONE)
-	{
-		if (fobj->VFLAG >= 0) printf("nfs: searching for XYYXF special forms...\n");
-		find_xyyxf_form(n, poly, fobj->VFLAG, fobj->flogname);
-	}
-
-    if (poly->form_type == SNFS_NONE)
-    {
-        if (fobj->VFLAG >= 0) printf("nfs: searching for direct special forms...\n");
-        find_direct_form(n, poly, fobj->VFLAG, fobj->flogname);
-    }
-
-	if (poly->form_type == SNFS_NONE)
-	{
-		if (fobj->VFLAG >= 0) printf("nfs: searching for lucas/fibonacci special forms...\n");
-		find_lucas_form(n, poly, fobj->VFLAG, fobj->flogname);
-	}
-
-	if (poly->form_type == SNFS_NONE)
-	{
-		if (fobj->VFLAG >= 0) printf("nfs: searching for brent perfect-power special forms...\n");
-		find_brent_power_form(n, poly, fobj->VFLAG, fobj->flogname);
+		snfs_detect_power_form_cached(fobj, n, cache);
+		if (cache->power_form != NULL)
+			poly = snfs_clone_form(cache->power_form);
 	}
 
     gettimeofday(&stopt, NULL);
     t_time = ytools_difftime(&startt, &stopt);
 	if (fobj->VFLAG >= 0) printf("nfs: snfs form detection took %lf seconds\n", t_time);
 
-	if (poly->form_type == SNFS_NONE)
+	if (poly == NULL)
 	{
 		if (fobj->VFLAG >= 0) printf("nfs: no built-in special form found\n");
-		
-		snfs_clear(poly);
-		free(poly);
 		return NULL;
 	}
 
@@ -489,51 +540,90 @@ static void snfs_add_forms_result(snfs_t*** forms, int* nforms, int* cap,
 	}
 }
 
-static int snfs_collect_forms(fact_obj_t* fobj, mpz_t n, snfs_t*** out_forms)
+static void snfs_detect_normal_forms_cached(fact_obj_t* fobj, mpz_t n,
+	snfs_detect_cache_t* cache)
 {
-	snfs_t** forms = NULL;
-	int nforms = 0, cap = 0;
 	snfs_t* f;
 
-	*out_forms = NULL;
+	if (cache->normal_checked)
+		return;
+	cache->normal_checked = 1;
 
 	if (fobj->VFLAG >= 0) printf("nfs: searching for brent special forms...\n");
 	f = (snfs_t*)malloc(sizeof(snfs_t));
 	snfs_init(f);
 	find_brent_form(n, f, fobj->VFLAG, fobj->flogname);
-	snfs_add_forms_result(&forms, &nforms, &cap, f, fobj->VFLAG);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
 
 	if (fobj->VFLAG >= 0) printf("nfs: searching for homogeneous cunningham special forms...\n");
 	f = (snfs_t*)malloc(sizeof(snfs_t));
 	snfs_init(f);
 	find_hcunn_form(n, f, fobj->VFLAG, fobj->flogname);
-	snfs_add_forms_result(&forms, &nforms, &cap, f, fobj->VFLAG);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
 
 	if (fobj->VFLAG >= 0) printf("nfs: searching for XYYXF special forms...\n");
 	f = (snfs_t*)malloc(sizeof(snfs_t));
 	snfs_init(f);
 	find_xyyxf_form(n, f, fobj->VFLAG, fobj->flogname);
-	snfs_add_forms_result(&forms, &nforms, &cap, f, fobj->VFLAG);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
 
 	if (fobj->VFLAG >= 0) printf("nfs: searching for direct special forms...\n");
 	f = (snfs_t*)malloc(sizeof(snfs_t));
 	snfs_init(f);
 	find_direct_form(n, f, fobj->VFLAG, fobj->flogname);
-	snfs_add_forms_result(&forms, &nforms, &cap, f, fobj->VFLAG);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
 
 	if (fobj->VFLAG >= 0) printf("nfs: searching for lucas/fibonacci special forms...\n");
 	f = (snfs_t*)malloc(sizeof(snfs_t));
 	snfs_init(f);
 	find_lucas_form(n, f, fobj->VFLAG, fobj->flogname);
-	snfs_add_forms_result(&forms, &nforms, &cap, f, fobj->VFLAG);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
+}
 
-	if (nforms == 0)
+static void snfs_detect_power_form_cached(fact_obj_t* fobj, mpz_t n,
+	snfs_detect_cache_t* cache)
+{
+	snfs_t* f;
+
+	if (cache->power_checked)
+		return;
+	cache->power_checked = 1;
+
+	if (fobj->VFLAG >= 0) printf("nfs: searching for brent perfect-power special forms...\n");
+	f = (snfs_t*)malloc(sizeof(snfs_t));
+	snfs_init(f);
+	find_brent_power_form(n, f, fobj->VFLAG, fobj->flogname);
+	if (f->form_type != SNFS_NONE)
+		cache->power_form = f;
+	else
 	{
-		free(forms);
-		return 0;
+		snfs_clear(f);
+		free(f);
 	}
+}
+
+static int snfs_collect_forms(fact_obj_t* fobj, mpz_t n, snfs_t*** out_forms)
+{
+	snfs_detect_cache_t* cache;
+	snfs_t** forms = NULL;
+	int i;
+
+	*out_forms = NULL;
+	cache = snfs_get_detection_cache(fobj, n);
+	snfs_detect_normal_forms_cached(fobj, n, cache);
+	if (cache->nforms == 0)
+		return 0;
+
+	forms = (snfs_t**)malloc((size_t)cache->nforms * sizeof(snfs_t*));
+	if (forms == NULL)
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	for (i = 0; i < cache->nforms; i++)
+		forms[i] = snfs_clone_form(cache->forms[i]);
 	*out_forms = forms;
-	return nforms;
+	return cache->nforms;
 }
 
 // Perfect-power residual detection is deliberately deferred until after the
@@ -542,20 +632,18 @@ static int snfs_collect_forms(fact_obj_t* fobj, mpz_t n, snfs_t*** out_forms)
 static int snfs_append_power_form(fact_obj_t* fobj, mpz_t n,
 	snfs_t*** forms, int* nforms, int verbose)
 {
+	snfs_detect_cache_t* cache;
 	snfs_t* f;
 	snfs_t** grown;
 	int i;
 
-	if (verbose >= 0) printf("nfs: searching for brent perfect-power special forms...\n");
-	f = (snfs_t*)malloc(sizeof(snfs_t));
-	snfs_init(f);
-	find_brent_power_form(n, f, fobj->VFLAG, fobj->flogname);
-	if (f->form_type == SNFS_NONE)
-	{
-		snfs_clear(f);
-		free(f);
+	(void)verbose;
+	cache = snfs_get_detection_cache(fobj, n);
+	snfs_detect_power_form_cached(fobj, n, cache);
+	if (cache->power_form == NULL)
 		return 0;
-	}
+
+	f = snfs_clone_form(cache->power_form);
 	for (i = 0; i < *nforms; i++)
 	{
 		if (snfs_forms_equal(f, (*forms)[i]))

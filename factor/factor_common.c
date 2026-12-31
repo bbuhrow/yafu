@@ -318,6 +318,7 @@ void init_factobj(fact_obj_t* fobj)
     strcpy(fobj->nfs_obj.cuda_dev, "");
     strcpy(fobj->nfs_obj.cuda_sieve, "");
     fobj->nfs_obj.skip_snfs_check = 0;
+    fobj->nfs_obj.snfs_detection_cache = NULL;
 
     //initialize autofactor object
     //whether we want to output certain info to their own files...
@@ -690,6 +691,7 @@ void copy_factobj(fact_obj_t* dest, fact_obj_t* src, int parameters_only)
         mpz_set(dest->nfs_obj.gmp_n, src->nfs_obj.gmp_n);
         mpz_set(dest->nfs_obj.snfs_fullinput, src->nfs_obj.snfs_fullinput);
     }
+    dest->nfs_obj.snfs_detection_cache = NULL;
     dest->nfs_obj.murphy_e_heuristic = src->nfs_obj.murphy_e_heuristic;
     dest->nfs_obj.snfs = src->nfs_obj.snfs;
     dest->nfs_obj.gnfs = src->nfs_obj.gnfs;

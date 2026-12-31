@@ -704,6 +704,7 @@ void nfs(fact_obj_t *fobj)
 
 	fobj->nfs_obj.snfs = user_snfs;
 	fobj->nfs_obj.gnfs = user_gnfs;
+	snfs_clear_detection_cache(fobj);
 	return;
 }
 
@@ -929,6 +930,7 @@ static void nfs_run(fact_obj_t *fobj)
 					// try to build and optimize (if found) a SNFS poly
 					snfs_status = snfs_choose_poly(fobj, &job, NULL, 1);
 				}
+				snfs_clear_detection_cache(fobj);
 
 				if (mpz_cmp(orig_n, fobj->nfs_obj.gmp_n) != 0)
 				{

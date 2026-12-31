@@ -573,6 +573,11 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 	}
 #endif
 
+#ifdef USE_NFS
+	if (target_job_type == job_siqs)
+		snfs_clear_detection_cache(fobj);
+#endif
+
 	return target_job_type;
 }
 
@@ -2932,6 +2937,10 @@ void factor(fact_obj_t *fobj)
 					fwork.snfs_equiv_size = 0;
 					fobj->nfs_obj.snfs = 0;
 					fwork.target_job_type = qs_wins ? job_siqs : job_gnfs;
+#ifdef USE_NFS
+					if (qs_wins)
+						snfs_clear_detection_cache(fobj);
+#endif
 					if (fobj->VFLAG >= 0)
 						printf("fac: job type determined to be %s\n",
 							qs_wins ? "siqs" : "gnfs");
@@ -3120,6 +3129,9 @@ void factor(fact_obj_t *fobj)
 
 	if (fobj->refactor_depth == 0)
 	{
+#ifdef USE_NFS
+		snfs_clear_detection_cache(fobj);
+#endif
 		write_factor_json(fobj, &fwork, &start, &stop);
 	}
 
