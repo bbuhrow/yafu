@@ -1283,6 +1283,7 @@ static void nfs_run(fact_obj_t *fobj)
 			struct stat cycle_stat;
 			int nrclients;
 			int n;
+			int cado_sqside;
 
 			if (fobj->nfs_obj.cado_prefix[0] != '\0') {
 				const char *base;
@@ -1394,6 +1395,17 @@ static void nfs_run(fact_obj_t *fobj)
 				initial_cado = 0;
 			}
 
+			if (fobj->nfs_obj.sq_side != 0)
+				cado_sqside = fobj->nfs_obj.sq_side > 0 ?
+					ALGEBRAIC_SPQ : RATIONAL_SPQ;
+			else if (fobj->nfs_obj.cado_poly_import)
+				cado_sqside = fobj->nfs_obj.cado_poly_sqside;
+			else if (job.snfs != NULL)
+				cado_sqside = job.snfs->poly->side == RATIONAL_SPQ ?
+					RATIONAL_SPQ : ALGEBRAIC_SPQ;
+			else
+				cado_sqside = NEITHER_SPQ;
+
 			if (fobj->nfs_obj.cado_poly_import) {
 				size_t command_len = strlen(syscmd);
 				n = snprintf(syscmd + command_len,
@@ -1403,13 +1415,6 @@ static void nfs_run(fact_obj_t *fobj)
 						sizeof(syscmd) - command_len) {
 					printf("nfs: CADO command is too long\n");
 					exit(-1);
-				}
-				if (fobj->nfs_obj.cado_poly_sqside != NEITHER_SPQ) {
-					command_len = strlen(syscmd);
-					n = snprintf(syscmd + command_len,
-							sizeof(syscmd) - command_len,
-							"tasks.sieve.sqside=%d ",
-							fobj->nfs_obj.cado_poly_sqside == ALGEBRAIC_SPQ);
 				}
 			}
 			else if (job.snfs != NULL) {
@@ -1465,14 +1470,25 @@ static void nfs_run(fact_obj_t *fobj)
 					size_t command_len = strlen(syscmd);
 					n = snprintf(syscmd + command_len,
 						sizeof(syscmd) - command_len,
-						"tasks.polyselect.import=nfs.poly "
-						"tasks.sieve.sqside=%d ",
-						job.snfs->poly->side == RATIONAL_SPQ ? 0 : 1);
+						"tasks.polyselect.import=nfs.poly ");
 					if (n < 0 || (size_t)n >=
 							sizeof(syscmd) - command_len) {
 						printf("nfs: CADO command is too long\n");
 						exit(-1);
 					}
+				}
+			}
+
+			if (cado_sqside != NEITHER_SPQ) {
+				size_t command_len = strlen(syscmd);
+				n = snprintf(syscmd + command_len,
+						sizeof(syscmd) - command_len,
+						"tasks.sieve.sqside=%d ",
+						cado_sqside == ALGEBRAIC_SPQ);
+				if (n < 0 || (size_t)n >=
+						sizeof(syscmd) - command_len) {
+					printf("nfs: CADO command is too long\n");
+					exit(-1);
 				}
 			}
 
