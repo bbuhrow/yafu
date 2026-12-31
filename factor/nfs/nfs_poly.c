@@ -576,6 +576,417 @@ static int snfs_append_power_form(fact_obj_t* fobj, mpz_t n,
 	return 1;
 }
 
+typedef struct
+{
+	mpz_t base;
+	int alpha;
+	int beta;
+	int r;
+	int nopts;
+	int t_opt[2];
+	mpz_t w_opt[2];
+} binomial_atom_t;
+
+static void binomial_atom_add(binomial_atom_t** atoms, int* natoms, int* cap,
+	mpz_t base, int exp, int side)
+{
+	int i;
+	binomial_atom_t* grown;
+
+	if (exp <= 0)
+		return;
+
+	for (i = 0; i < *natoms; i++)
+	{
+		if (mpz_cmp((*atoms)[i].base, base) == 0)
+		{
+			if (side == 0)
+				(*atoms)[i].alpha += exp;
+			else
+				(*atoms)[i].beta += exp;
+			return;
+		}
+	}
+
+	if (*natoms >= *cap)
+	{
+		int newcap = (*cap == 0) ? 8 : (*cap * 2);
+		grown = (binomial_atom_t*)realloc(*atoms,
+			(size_t)newcap * sizeof(binomial_atom_t));
+		if (grown == NULL)
+		{
+			printf("out of memory\n");
+			exit(-1);
+		}
+		*atoms = grown;
+		*cap = newcap;
+	}
+
+	i = (*natoms)++;
+	mpz_init_set((*atoms)[i].base, base);
+	(*atoms)[i].alpha = (side == 0) ? exp : 0;
+	(*atoms)[i].beta = (side == 1) ? exp : 0;
+	(*atoms)[i].r = 0;
+	(*atoms)[i].nopts = 1;
+	(*atoms)[i].t_opt[0] = 0;
+	(*atoms)[i].t_opt[1] = 0;
+	mpz_init_set_ui((*atoms)[i].w_opt[0], 1);
+	mpz_init_set_ui((*atoms)[i].w_opt[1], 1);
+}
+
+static void binomial_factor_remaining(mpz_t rem, int side, int mult,
+	binomial_atom_t** atoms, int* natoms, int* cap)
+{
+	int k, maxk;
+	mpz_t root;
+
+	if (mpz_cmp_ui(rem, 1) <= 0)
+		return;
+
+	if (mpz_probab_prime_p(rem, 15))
+	{
+		binomial_atom_add(atoms, natoms, cap, rem, mult, side);
+		return;
+	}
+
+	if (mpz_perfect_power_p(rem))
+	{
+		maxk = (int)mpz_sizeinbase(rem, 2);
+		if (maxk > 128)
+			maxk = 128;
+		mpz_init(root);
+		for (k = 2; k <= maxk; k++)
+		{
+			if (mpz_root(root, rem, (unsigned long)k))
+			{
+				binomial_factor_remaining(root, side, mult * k,
+					atoms, natoms, cap);
+				mpz_clear(root);
+				return;
+			}
+		}
+		mpz_clear(root);
+	}
+
+	binomial_atom_add(atoms, natoms, cap, rem, mult, side);
+}
+
+static void binomial_factor_mpz(fact_obj_t* fobj, mpz_t n, int side,
+	binomial_atom_t** atoms, int* natoms, int* cap)
+{
+	uint64_t i;
+	mpz_t rem, p;
+
+	if (mpz_cmp_ui(n, 1) <= 0)
+		return;
+
+	mpz_init_set(rem, n);
+	mpz_abs(rem, rem);
+	mpz_init(p);
+
+	for (i = 0; i < fobj->num_p; i++)
+	{
+		uint64_t pv = fobj->primes[i];
+		int e = 0;
+
+		if (pv > 1000000ULL)
+			break;
+		if (mpz_cmp_ui(rem, 1) <= 0)
+			break;
+
+		mpz_set_ui(p, (unsigned long)pv);
+		while (mpz_divisible_p(rem, p))
+		{
+			mpz_divexact(rem, rem, p);
+			e++;
+		}
+		if (e > 0)
+			binomial_atom_add(atoms, natoms, cap, p, e, side);
+	}
+
+	if (mpz_cmp_ui(rem, 1) > 0)
+		binomial_factor_remaining(rem, side, 1, atoms, natoms, cap);
+
+	mpz_clear(p);
+	mpz_clear(rem);
+}
+
+typedef struct
+{
+	int natoms;
+	binomial_atom_t* atoms;
+	int* order;
+	char* choice;
+	char* best_choice;
+	mpz_t best_a;
+	mpz_t best_b;
+	mpz_t best_obj;
+	int found;
+} binomial_search_t;
+
+static void binomial_search_dfs(binomial_search_t* s, int pos,
+	mpz_t cur_a, mpz_t cur_b)
+{
+	int opt;
+	int idx;
+
+	if (pos >= s->natoms)
+	{
+		mpz_t obj;
+		mpz_init(obj);
+		mpz_mul(obj, cur_a, cur_a);
+		mpz_addmul(obj, cur_b, cur_b);
+		if (!s->found || (mpz_cmp(obj, s->best_obj) < 0))
+		{
+			s->found = 1;
+			mpz_set(s->best_a, cur_a);
+			mpz_set(s->best_b, cur_b);
+			mpz_set(s->best_obj, obj);
+			memcpy(s->best_choice, s->choice,
+				(size_t)s->natoms * sizeof(char));
+		}
+		mpz_clear(obj);
+		return;
+	}
+
+	idx = s->order[pos];
+	for (opt = 0; opt < s->atoms[idx].nopts; opt++)
+	{
+		mpz_t next_a, next_b, obj;
+		mpz_inits(next_a, next_b, obj, NULL);
+		mpz_set(next_a, cur_a);
+		mpz_set(next_b, cur_b);
+
+		if (opt == 0)
+			mpz_mul(next_a, next_a, s->atoms[idx].w_opt[0]);
+		else
+			mpz_mul(next_b, next_b, s->atoms[idx].w_opt[1]);
+
+		mpz_mul(obj, next_a, next_a);
+		mpz_addmul(obj, next_b, next_b);
+		if (!s->found || (mpz_cmp(obj, s->best_obj) < 0))
+		{
+			s->choice[idx] = (char)opt;
+			binomial_search_dfs(s, pos + 1, next_a, next_b);
+		}
+		mpz_clears(next_a, next_b, obj, NULL);
+	}
+}
+
+static void snfs_optimize_binomial_poly(fact_obj_t* fobj, snfs_t* poly)
+{
+	int d = (int)poly->poly->alg.degree;
+	int i, natoms = 0, cap = 0;
+	int opt, t;
+	mpz_t a, b, common, a0, b0, c_num, c_den, inv, y, tmp;
+	mpz_t g1, g0, gg, skew_num, skew_den;
+	mpz_t old_obj;
+	binomial_atom_t* atoms = NULL;
+	binomial_search_t search;
+	int* order = NULL;
+	char* choice = NULL;
+	char* best_choice = NULL;
+	snfs_t cand;
+	int sign_b;
+
+	if ((d < 2) || (poly->poly->rat.degree != 1) ||
+		(mpz_sgn(poly->poly->rat.coeff[1]) == 0))
+		return;
+
+	if ((mpz_sgn(poly->c[d]) == 0) || (mpz_sgn(poly->c[0]) == 0))
+		return;
+	for (i = 1; i < d; i++)
+		if (mpz_sgn(poly->c[i]) != 0)
+			return;
+
+	if ((mpz_sgn(poly->poly->rat.coeff[1]) == 0) ||
+		(mpz_sgn(poly->poly->rat.coeff[0]) == 0))
+		return;
+
+	mpz_inits(a, b, common, a0, b0, c_num, c_den, inv, y, tmp,
+		g1, g0, gg, skew_num, skew_den, old_obj, NULL);
+
+	mpz_set(a, poly->c[d]);
+	mpz_set(b, poly->c[0]);
+	sign_b = (mpz_sgn(a) < 0) ? -1 : 1;
+	if (mpz_sgn(b) < 0)
+		sign_b = -sign_b;
+	mpz_abs(a, a);
+	mpz_abs(b, b);
+
+	mpz_gcd(common, a, b);
+	mpz_divexact(a0, a, common);
+	mpz_divexact(b0, b, common);
+
+	binomial_factor_mpz(fobj, a0, 0, &atoms, &natoms, &cap);
+	binomial_factor_mpz(fobj, b0, 1, &atoms, &natoms, &cap);
+
+	for (i = 0; i < natoms; i++)
+	{
+		int diff = atoms[i].alpha - atoms[i].beta;
+		int r = diff % d;
+		if (r < 0)
+			r += d;
+		atoms[i].r = r;
+		if (r == 0)
+		{
+			atoms[i].nopts = 1;
+			atoms[i].t_opt[0] = (0 - atoms[i].alpha + atoms[i].beta) / d;
+			atoms[i].t_opt[1] = atoms[i].t_opt[0];
+			mpz_set_ui(atoms[i].w_opt[0], 1);
+			mpz_set_ui(atoms[i].w_opt[1], 1);
+		}
+		else
+		{
+			atoms[i].nopts = 2;
+			mpz_pow_ui(atoms[i].w_opt[0], atoms[i].base, (unsigned long)r);
+			mpz_pow_ui(atoms[i].w_opt[1], atoms[i].base, (unsigned long)(d - r));
+			atoms[i].t_opt[0] = (r - atoms[i].alpha + atoms[i].beta) / d;
+			atoms[i].t_opt[1] = atoms[i].t_opt[0] - 1;
+		}
+	}
+
+	order = (int*)malloc((size_t)(natoms > 0 ? natoms : 1) * sizeof(int));
+	choice = (char*)calloc((size_t)(natoms > 0 ? natoms : 1), sizeof(char));
+	best_choice = (char*)calloc((size_t)(natoms > 0 ? natoms : 1), sizeof(char));
+	if ((order == NULL) || (choice == NULL) || (best_choice == NULL))
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	for (i = 0; i < natoms; i++)
+		order[i] = i;
+	for (i = 0; i < natoms; i++)
+	{
+		int j, bestj = i;
+		size_t bestbits = 0;
+		for (j = i; j < natoms; j++)
+		{
+			size_t bits = mpz_sizeinbase(atoms[order[j]].w_opt[0], 2);
+			size_t bits2 = mpz_sizeinbase(atoms[order[j]].w_opt[1], 2);
+			if (bits2 > bits)
+				bits = bits2;
+			if ((j == i) || (bits > bestbits))
+			{
+				bestbits = bits;
+				bestj = j;
+			}
+		}
+		if (bestj != i)
+		{
+			int tmpidx = order[i];
+			order[i] = order[bestj];
+			order[bestj] = tmpidx;
+		}
+	}
+
+	search.natoms = natoms;
+	search.atoms = atoms;
+	search.order = order;
+	search.choice = choice;
+	search.best_choice = best_choice;
+	mpz_inits(search.best_a, search.best_b, search.best_obj, NULL);
+	search.found = 0;
+
+	mpz_set_ui(a, 1);
+	mpz_set_ui(b, 1);
+	binomial_search_dfs(&search, 0, a, b);
+
+	mpz_set_ui(c_num, 1);
+	mpz_set_ui(c_den, 1);
+	for (i = 0; i < natoms; i++)
+	{
+		opt = (int)best_choice[i];
+		t = atoms[i].t_opt[opt];
+		if (t > 0)
+		{
+			mpz_pow_ui(tmp, atoms[i].base, (unsigned long)t);
+			mpz_mul(c_num, c_num, tmp);
+		}
+		else if (t < 0)
+		{
+			mpz_pow_ui(tmp, atoms[i].base, (unsigned long)(-t));
+			mpz_mul(c_den, c_den, tmp);
+		}
+	}
+
+	// Can we take c = c_num/c_den modulo the input?
+	mpz_gcd(gg, c_num, poly->n);
+	if (mpz_cmp_ui(gg, 1) != 0)
+		goto cleanup;
+
+	mpz_invert(inv, c_num, poly->n);
+	mpz_mul(y, poly->poly->m, c_den);
+	mpz_mod(y, y, poly->n);
+	mpz_mul(y, y, inv);
+	mpz_mod(y, y, poly->n);
+
+	mpz_mul(g1, poly->poly->rat.coeff[1], c_num);
+	mpz_mul(g0, poly->poly->rat.coeff[0], c_den);
+	mpz_gcd(gg, g1, g0);
+	mpz_abs(gg, gg);
+	if (mpz_cmp_ui(gg, 1) > 0)
+	{
+		mpz_divexact(g1, g1, gg);
+		mpz_divexact(g0, g0, gg);
+	}
+	if (mpz_sgn(g1) < 0)
+	{
+		mpz_neg(g1, g1);
+		mpz_neg(g0, g0);
+	}
+
+	mpz_mul(old_obj, poly->c[d], poly->c[d]);
+	mpz_addmul(old_obj, poly->c[0], poly->c[0]);
+	if (mpz_cmp(search.best_obj, old_obj) > 0)
+		goto cleanup;
+
+	snfs_init(&cand);
+	snfs_copy_poly(poly, &cand);
+	for (i = 0; i <= MAX_POLY_DEGREE; i++)
+		mpz_set_ui(cand.c[i], 0);
+	mpz_set(cand.c[d], search.best_a);
+	mpz_set(cand.c[0], search.best_b);
+	if (sign_b < 0)
+		mpz_neg(cand.c[0], cand.c[0]);
+
+	mpz_set(cand.poly->rat.coeff[1], g1);
+	mpz_set(cand.poly->rat.coeff[0], g0);
+	cand.poly->rat.degree = 1;
+	mpz_set(cand.poly->m, y);
+	mpz_set(skew_num, search.best_b);
+	mpz_set(skew_den, search.best_a);
+	cand.poly->skew = pow(fabs(mpz_get_d(skew_num)) /
+		fabs(mpz_get_d(skew_den)), 1.0 / (double)d);
+
+	check_poly(&cand, 999);
+	if (cand.valid)
+	{
+		approx_norms(&cand);
+		if (cand.valid)
+		{
+			snfs_copy_poly(&cand, poly);
+			poly->valid = 1;
+		}
+	}
+	snfs_clear(&cand);
+
+cleanup:
+	for (i = 0; i < natoms; i++)
+	{
+		mpz_clear(atoms[i].base);
+		mpz_clear(atoms[i].w_opt[0]);
+		mpz_clear(atoms[i].w_opt[1]);
+	}
+	free(atoms);
+	free(order);
+	free(choice);
+	free(best_choice);
+	mpz_clears(search.best_a, search.best_b, search.best_obj, NULL);
+	mpz_clears(a, b, common, a0, b0, c_num, c_den, inv, y, tmp,
+		g1, g0, gg, skew_num, skew_den, old_obj, NULL);
+}
+
 static snfs_t* snfs_generate_form_polys(fact_obj_t* fobj, snfs_t* form_in,
 	int fibonacci_fallback, int* npolys_out, int* special_done, int* converted_out)
 {
@@ -705,6 +1116,12 @@ static snfs_t* snfs_generate_form_polys(fact_obj_t* fobj, snfs_t* form_in,
 			if (polys[i].difficulty < input_digits)
 				polys[i].difficulty = input_digits;
 		}
+	}
+
+	if (polys != NULL)
+	{
+		for (i = 0; i < npoly; i++)
+			snfs_optimize_binomial_poly(fobj, &polys[i]);
 	}
 
 	snfs_clear(poly);
