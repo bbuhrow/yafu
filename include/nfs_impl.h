@@ -292,6 +292,7 @@ void find_xyyxf_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 void find_direct_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 void find_lucas_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 snfs_t* gen_brent_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys); // the workhorse
+void snfs_optimize_binomial_poly(fact_obj_t* fobj, snfs_t* poly);
 snfs_t* gen_xyyxf_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys);
 snfs_t* gen_lucas_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys);
 int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t *polyin, int optimize_poly);

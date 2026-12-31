@@ -773,7 +773,7 @@ static void binomial_search_dfs(binomial_search_t* s, int pos,
 	}
 }
 
-static void snfs_optimize_binomial_poly(fact_obj_t* fobj, snfs_t* poly)
+void snfs_optimize_binomial_poly(fact_obj_t* fobj, snfs_t* poly)
 {
 	int d = (int)poly->poly->alg.degree;
 	int i, natoms = 0, cap = 0;

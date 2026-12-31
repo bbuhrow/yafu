@@ -1405,6 +1405,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		mpz_set(polys->n, fobj->nfs_obj.gmp_n);
 		fobj->nfs_obj.pref_degree = (int)polys->poly->alg.degree;
 		polys->poly->skew = 1.0;
+		snfs_optimize_binomial_poly(fobj, polys);
 		check_poly(polys, fobj->VFLAG);
 		if (polys->valid)
 			approx_norms(polys);
@@ -1474,6 +1475,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		mpz_mul(polys->poly->m, polys->poly->m, polys->poly->rat.coeff[0]);
 		mpz_mod(polys->poly->m, polys->poly->m, fobj->nfs_obj.gmp_n);
 
+		snfs_optimize_binomial_poly(fobj, &polys[0]);
 		check_poly(&polys[0], fobj->VFLAG);
 		approx_norms(&polys[0]);
 
@@ -2007,6 +2009,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		}
 		logprint_oc(fobj->nfs_obj.logfile, "a", "gen: considering the following polynomials:\n");
 
+		snfs_optimize_binomial_poly(fobj, &polys[0]);
 		check_poly(&polys[0], fobj->VFLAG);
 		approx_norms(&polys[0]);
 
@@ -2146,6 +2149,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				mpz_tdiv_q(polys[npoly].c[i], polys[npoly].c[i], tmp);
 				mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 				
+				snfs_optimize_binomial_poly(fobj, &polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 				approx_norms(&polys[npoly]);
 				
@@ -2224,6 +2228,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				//printf("exp: %d\nmul: %d\nd  : %lf\n", e, i, d);
 				//printf("coeff1: %d\ncoeff2: %d\n", poly->coeff1, poly->coeff2);
 
+				snfs_optimize_binomial_poly(fobj, &polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 				approx_norms(&polys[npoly]);
 				
@@ -2307,6 +2312,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				mpz_tdiv_q(polys[npoly].c[i], polys[npoly].c[i], tmp);
 				mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 				
+				snfs_optimize_binomial_poly(fobj, &polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 				approx_norms(&polys[npoly]);
 				
@@ -2420,7 +2426,8 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 						mpz_tdiv_q(polys[npoly].c[i], polys[npoly].c[i], tmp);
 						mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 
-						check_poly(&polys[npoly], fobj->VFLAG);
+						snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+				check_poly(&polys[npoly], fobj->VFLAG);
 						approx_norms(&polys[npoly]);
 						
 						if (polys[npoly].valid)
@@ -2516,7 +2523,8 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 						mpz_tdiv_q(polys[npoly].c[i], polys[npoly].c[i], tmp);
 						mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 
-						check_poly(&polys[npoly], fobj->VFLAG);
+						snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+				check_poly(&polys[npoly], fobj->VFLAG);
 						approx_norms(&polys[npoly]);
 						
 						if (polys[npoly].valid)
@@ -2598,6 +2606,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				mpz_set_si(polys->poly->rat.coeff[1], -1);
 			}			
 		}
+		snfs_optimize_binomial_poly(fobj, polys);
 		check_poly(polys, fobj->VFLAG);
 		approx_norms(polys);
 
