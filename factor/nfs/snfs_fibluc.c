@@ -987,6 +987,17 @@ static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, mpz_t search_n,
 		if (mpz_cmp_ui(gcd, 1) != 0)
 			continue;
 
+		mpz_set_ui(gcd, 0);
+		for (i = 1; i < rows; i++)
+			mpz_gcd(gcd, gcd, row[i]);
+		if (mpz_sgn(gcd) == 0)
+			continue;
+		if (mpz_cmp_ui(gcd, 1) != 0)
+		{
+			for (i = 1; i < rows; i++)
+				mpz_divexact(row[i], row[i], gcd);
+		}
+
 		mpz_set_ui(relation_norm, 0);
 		for (i = 1; i < rows; i++)
 			mpz_addmul(relation_norm, row[i], row[i]);
