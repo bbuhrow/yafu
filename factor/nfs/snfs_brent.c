@@ -1368,6 +1368,25 @@ done:
 	return;
 }
 
+static void brent_update_difficulty(snfs_t* p)
+{
+	int d;
+	double y0, y1, mscale;
+
+	if ((p->form_type != SNFS_H_CUNNINGHAM) || (p->exp1 != 1))
+		return;
+	d = (int)p->poly->alg.degree;
+	if ((d <= 0) || (mpz_sgn(p->c[d]) == 0))
+		return;
+	y0 = fabs(mpz_get_d(p->poly->rat.coeff[0]));
+	y1 = fabs(mpz_get_d(p->poly->rat.coeff[1]));
+	mscale = (y0 > y1) ? y0 : y1;
+	if (mscale <= 0.0)
+		return;
+	p->difficulty = (double)d * log10(mscale) +
+		log10(fabs(mpz_get_d(p->c[d])));
+}
+
 // thanks to Alex Kruppa for his phi program, on which a lot
 // of this routine is based.
 snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
@@ -1377,7 +1396,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 	mpz_t b, b2;
 	mpz_t n, m, t;
 	double d, skew, k;
-	int f[100];
+	int* f = NULL;
 	int numf = 0;
 	snfs_t *polys = NULL;
 	int npoly = 0;
@@ -1406,6 +1425,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		fobj->nfs_obj.pref_degree = (int)polys->poly->alg.degree;
 		polys->poly->skew = 1.0;
 		snfs_optimize_binomial_poly(fobj, polys);
+		brent_update_difficulty(polys);
 		check_poly(polys, fobj->VFLAG);
 		if (polys->valid)
 			approx_norms(polys);
@@ -1476,6 +1496,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		mpz_mod(polys->poly->m, polys->poly->m, fobj->nfs_obj.gmp_n);
 
 		snfs_optimize_binomial_poly(fobj, &polys[0]);
+		brent_update_difficulty(&polys[0]);
 		check_poly(&polys[0], fobj->VFLAG);
 		approx_norms(&polys[0]);
 
@@ -2010,6 +2031,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		logprint_oc(fobj->nfs_obj.logfile, "a", "gen: considering the following polynomials:\n");
 
 		snfs_optimize_binomial_poly(fobj, &polys[0]);
+		brent_update_difficulty(&polys[0]);
 		check_poly(&polys[0], fobj->VFLAG);
 		approx_norms(&polys[0]);
 
@@ -2033,6 +2055,13 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		mpz_set(m, b);
 		if (!mpz_probab_prime_p(m, 10))
 		{
+			size_t fcap = (size_t)mpz_sizeinbase(b, 2) + 2;
+			f = (int*)malloc(fcap * sizeof(int));
+			if (f == NULL)
+			{
+				printf("out of memory\n");
+				exit(-1);
+			}
 			numf = tdiv_mpz(b, f, fobj->primes, fobj->num_p);
 			//gmp_printf("gen: composite base %Zd has %d factors\n", b, numf);
 		}
@@ -2150,6 +2179,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 				
 				snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+				brent_update_difficulty(&polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 				approx_norms(&polys[npoly]);
 				
@@ -2229,6 +2259,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				//printf("coeff1: %d\ncoeff2: %d\n", poly->coeff1, poly->coeff2);
 
 				snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+				brent_update_difficulty(&polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 				approx_norms(&polys[npoly]);
 				
@@ -2313,6 +2344,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 				
 				snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+				brent_update_difficulty(&polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 				approx_norms(&polys[npoly]);
 				
@@ -2427,6 +2459,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 						mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 
 						snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+						brent_update_difficulty(&polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 						approx_norms(&polys[npoly]);
 						
@@ -2524,6 +2557,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 						mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 
 						snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+						brent_update_difficulty(&polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 						approx_norms(&polys[npoly]);
 						
@@ -2607,6 +2641,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 			}			
 		}
 		snfs_optimize_binomial_poly(fobj, polys);
+		brent_update_difficulty(polys);
 		check_poly(polys, fobj->VFLAG);
 		approx_norms(polys);
 
@@ -2625,6 +2660,7 @@ done:
 		snfs_clear(&polys[i]);
 	}
 
+	free(f);
 	mpz_clear(m);
 	mpz_clear(n);
 	mpz_clear(t);
