@@ -1006,7 +1006,7 @@ static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, mpz_t search_n,
 		if (mpz_cmp_ui(relation_norm, (degree + 1) * (uint64_t)pow(mpz_sizeinbase(form->n, 2), 2)) > 0)
 			continue;
 		if (!luc_lll_irreducible(row + 1, degree) ||
-			!mpz_invert(inverse, b, search_n))
+			!mpz_invert(inverse, b, form->n))
 			continue;
 
 		snfs_copy_poly(form, candidate);
