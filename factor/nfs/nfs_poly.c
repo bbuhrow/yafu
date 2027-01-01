@@ -259,6 +259,11 @@ typedef struct
 	int normal_checked;
 	int power_checked;
 	snfs_t* power_form;
+	int lindep_checked;
+	mpz_t lindep_scan_n;
+	mpz_t lindep_form_n;
+	snfs_t** lindep_polys;
+	int lindep_npolys;
 } snfs_detect_cache_t;
 
 static snfs_t* snfs_clone_form(const snfs_t* src)
@@ -274,6 +279,29 @@ static snfs_t* snfs_clone_form(const snfs_t* src)
 	dst->valid = src->valid;
 	dst->rank = src->rank;
 	return dst;
+}
+
+static void snfs_lindep_cache_clear(snfs_detect_cache_t* cache)
+{
+	int i;
+
+	if (cache->lindep_polys != NULL)
+	{
+		for (i = 0; i < cache->lindep_npolys; i++)
+		{
+			if (cache->lindep_polys[i] != NULL)
+			{
+				snfs_clear(cache->lindep_polys[i]);
+				free(cache->lindep_polys[i]);
+			}
+		}
+		free(cache->lindep_polys);
+		cache->lindep_polys = NULL;
+	}
+	cache->lindep_npolys = 0;
+	cache->lindep_checked = 0;
+	mpz_set_ui(cache->lindep_scan_n, 0);
+	mpz_set_ui(cache->lindep_form_n, 0);
 }
 
 void snfs_clear_detection_cache(fact_obj_t* fobj)
@@ -304,6 +332,9 @@ void snfs_clear_detection_cache(fact_obj_t* fobj)
 		snfs_clear(cache->power_form);
 		free(cache->power_form);
 	}
+	snfs_lindep_cache_clear(cache);
+	mpz_clear(cache->lindep_scan_n);
+	mpz_clear(cache->lindep_form_n);
 	mpz_clear(cache->n);
 	free(cache);
 	fobj->nfs_obj.snfs_detection_cache = NULL;
@@ -325,8 +356,102 @@ static snfs_detect_cache_t* snfs_get_detection_cache(fact_obj_t* fobj, mpz_t n)
 		exit(-1);
 	}
 	mpz_init_set(cache->n, n);
+	mpz_init(cache->lindep_scan_n);
+	mpz_init(cache->lindep_form_n);
 	fobj->nfs_obj.snfs_detection_cache = cache;
 	return cache;
+}
+
+static int snfs_lindep_cache_matches(snfs_detect_cache_t* cache,
+	mpz_t scan_n, mpz_t form_n)
+{
+	return (cache != NULL) && cache->lindep_checked &&
+		(mpz_cmp(cache->lindep_scan_n, scan_n) == 0) &&
+		(mpz_cmp(cache->lindep_form_n, form_n) == 0);
+}
+
+static int snfs_lindep_cache_has(fact_obj_t* fobj, mpz_t form_n)
+{
+	snfs_detect_cache_t* cache =
+		(snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+	mpz_t scan_n;
+	int hit;
+
+	mpz_init(scan_n);
+	if (fobj->autofact_obj.autofact_active)
+		mpz_set(scan_n, fobj->input_N);
+	else
+		mpz_set(scan_n, form_n);
+	hit = snfs_lindep_cache_matches(cache, scan_n, form_n);
+	mpz_clear(scan_n);
+	return hit;
+}
+
+int snfs_lindep_cache_lookup(fact_obj_t* fobj, mpz_t scan_n, mpz_t form_n,
+	snfs_t** polys_out, int* npolys_out)
+{
+	snfs_detect_cache_t* cache =
+		(snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+	snfs_t* copies;
+	int i;
+
+	*polys_out = NULL;
+	*npolys_out = 0;
+	if (!snfs_lindep_cache_matches(cache, scan_n, form_n))
+		return 0;
+
+	if (cache->lindep_npolys > 0)
+	{
+		copies = (snfs_t*)malloc((size_t)cache->lindep_npolys *
+			sizeof(snfs_t));
+		if (copies == NULL)
+		{
+			printf("out of memory\n");
+			exit(-1);
+		}
+		for (i = 0; i < cache->lindep_npolys; i++)
+		{
+			snfs_init(&copies[i]);
+			snfs_copy_poly(cache->lindep_polys[i], &copies[i]);
+			copies[i].valid = cache->lindep_polys[i]->valid;
+			copies[i].rank = cache->lindep_polys[i]->rank;
+		}
+		*polys_out = copies;
+		*npolys_out = cache->lindep_npolys;
+	}
+	return 1;
+}
+
+void snfs_lindep_cache_store(fact_obj_t* fobj, mpz_t scan_n, mpz_t form_n,
+	snfs_t* polys, int npolys)
+{
+	snfs_detect_cache_t* cache =
+		(snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+	int i;
+
+	if (cache == NULL)
+		cache = snfs_get_detection_cache(fobj, scan_n);
+
+	snfs_lindep_cache_clear(cache);
+	mpz_set(cache->lindep_scan_n, scan_n);
+	mpz_set(cache->lindep_form_n, form_n);
+	if ((npolys <= 0) || (polys == NULL))
+	{
+		cache->lindep_checked = 1;
+		return;
+	}
+
+	cache->lindep_polys = (snfs_t**)calloc((size_t)npolys,
+		sizeof(snfs_t*));
+	if (cache->lindep_polys == NULL)
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	for (i = 0; i < npolys; i++)
+		cache->lindep_polys[i] = snfs_clone_form(&polys[i]);
+	cache->lindep_npolys = npolys;
+	cache->lindep_checked = 1;
 }
 
 static void snfs_detect_normal_forms_cached(fact_obj_t* fobj, mpz_t n,
@@ -1295,7 +1420,8 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 			poly->coeff2 = -1;
 			mpz_set(poly->n, fobj->nfs_obj.gmp_n);
 			fibonacci_fallback = 1;
-			if (fobj->VFLAG >= 0)
+			if ((fobj->VFLAG >= 0) &&
+				!snfs_lindep_cache_has(fobj, fobj->nfs_obj.gmp_n))
 				printf("nfs: trying Fibonacci LLL polynomial search\n");
 		}
 	}

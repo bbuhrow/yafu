@@ -1267,7 +1267,28 @@ static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
 static snfs_t* gen_lucas_lll_poly(fact_obj_t* fobj, snfs_t* form,
 	int* npolys)
 {
-	return gen_lucas_lll_poly_internal(fobj, form, form->n, npolys, 1);
+	snfs_t* cached = NULL;
+	snfs_t* result;
+	mpz_t scan_n;
+	int ncached = 0;
+
+	mpz_init(scan_n);
+	if (fobj->autofact_obj.autofact_active)
+		mpz_set(scan_n, fobj->input_N);
+	else
+		mpz_set(scan_n, form->n);
+
+	if (snfs_lindep_cache_lookup(fobj, scan_n, form->n, &cached, &ncached))
+	{
+		mpz_clear(scan_n);
+		*npolys = ncached;
+		return cached;
+	}
+
+	result = gen_lucas_lll_poly_internal(fobj, form, form->n, npolys, 1);
+	snfs_lindep_cache_store(fobj, scan_n, form->n, result, *npolys);
+	mpz_clear(scan_n);
+	return result;
 }
 
 // Polynomial for one Aurifeuillian half of L(5k), k odd (see luc_aurif_split):

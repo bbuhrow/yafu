@@ -539,7 +539,7 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 		}
 
 		// don't need the poly anymore.  If this ends up actually going
-		// to snfs, we redo all of the poly formation there.
+		// to snfs, the cached form/lindep results are reused there.
 		if ((snfs_status > 0) && (job.snfs != NULL))
 		{
 			snfs_clear(job.snfs);

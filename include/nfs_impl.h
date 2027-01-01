@@ -295,6 +295,10 @@ snfs_t* gen_brent_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys); // the work
 void snfs_optimize_binomial_poly(fact_obj_t* fobj, snfs_t* poly);
 snfs_t* gen_xyyxf_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys);
 snfs_t* gen_lucas_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys);
+int snfs_lindep_cache_lookup(fact_obj_t* fobj, mpz_t scan_n, mpz_t form_n,
+    snfs_t** polys_out, int* npolys_out);
+void snfs_lindep_cache_store(fact_obj_t* fobj, mpz_t scan_n, mpz_t form_n,
+    snfs_t* polys, int npolys);
 int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t *polyin, int optimize_poly);
 void check_poly(snfs_t* poly, int VFLAG);
 void compute_difficulty_from_poly(snfs_t* poly, int VFLAG);
