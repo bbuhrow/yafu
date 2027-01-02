@@ -1263,7 +1263,7 @@ static void nfs_run(fact_obj_t *fobj)
 #if defined(WIN32) || defined(_WIN64)
 			printf("cadoMsieve is not available on Windows! Bailing\n");
 			exit(-1);
-
+#else
 			char cado_root[GSTR_MAXSIZE];
 			char cado_script[GSTR_MAXSIZE];
 			char cado_replay[GSTR_MAXSIZE];
