@@ -1608,8 +1608,8 @@ static void nfs_run(fact_obj_t *fobj)
 			fobj->nfs_obj.mobj = obj;
 			nfs_state = NFS_STATE_LINALG;
 			break;
-		}
 #endif
+		}
 
 		case NFS_STATE_FILTER:
 
