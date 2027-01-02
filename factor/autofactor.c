@@ -2477,6 +2477,7 @@ static void work_snaps_switch(work_snap_list_t* L, fact_obj_t* fobj,
 }
 
 
+
 void factor(fact_obj_t *fobj)
 {
 	//run a varity of factoring algorithms on b.
@@ -2941,9 +2942,6 @@ void factor(fact_obj_t *fobj)
 					if (qs_wins)
 						snfs_clear_detection_cache(fobj);
 #endif
-					if (fobj->VFLAG >= 0)
-						printf("fac: job type determined to be %s\n",
-							qs_wins ? "siqs" : "gnfs");
 				}
 			}
 

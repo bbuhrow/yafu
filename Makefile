@@ -115,14 +115,20 @@ $(firstword $(foreach d,$(2),$(if $(wildcard $(d)/$(1)),$(d))))
 endef
 
 ifeq ($(DETECTED_OS),Windows)
-    SYS_INC_PATHS := /mingw64/include /mingw32/include /usr/include
-    SYS_LIB_PATHS := /mingw64/lib     /mingw32/lib     /usr/lib
+    # MSYS2 sets MINGW_PREFIX to the active environment (/ucrt64, /mingw64, ...).
+    # Search it first so we never mix libraries from another installed one.
+    SYS_INC_PATHS := $(addsuffix /include,$(MINGW_PREFIX) /ucrt64 /mingw64 /mingw32 /usr)
+    SYS_LIB_PATHS := $(addsuffix /lib,$(MINGW_PREFIX) /ucrt64 /mingw64 /mingw32 /usr)
 else
+    MULTIARCH := $(shell $(CC) -print-multiarch 2>/dev/null)
     SYS_INC_PATHS := /usr/include /usr/local/include /opt/local/include
     SYS_LIB_PATHS := /usr/lib /usr/lib64 /usr/local/lib \
                      /usr/lib/x86_64-linux-gnu
+    ifneq ($(strip $(MULTIARCH)),)
+        SYS_INC_PATHS += /usr/include/$(MULTIARCH)
+        SYS_LIB_PATHS += /usr/lib/$(MULTIARCH)
+    endif
 endif
-
 
 # ---- 4a. GMP  (required) ---------------------------------------------------
 ifdef GMP_PREFIX
@@ -385,9 +391,14 @@ ifndef SM
         # Query compute capability for every GPU, strip the dot (8.0 → 80),
         # sort numerically, and take the lowest value so the .ptx is
         # compatible with every card in the system.
-        _SMS_RAW := $(shell nvidia-smi --query-gpu=compute_cap \
-                        --format=csv,noheader 2>/dev/null | tr -d '.' | sort -n)
-        ifneq (,$(_SMS_RAW))
+_SMS_RAW := $(shell \
+    if caps=$$(nvidia-smi --query-gpu=compute_cap \
+        --format=csv,noheader 2>/dev/null); then \
+        printf '%s\n' "$$caps" | \
+        awk '/^[[:space:]]*[0-9]+\.[0-9]+[[:space:]]*$$/ { gsub(/[.[:space:]]/, ""); print }' | \
+        sort -n; \
+    fi)
+		ifneq (,$(_SMS_RAW))
             SM := $(firstword $(_SMS_RAW))
             $(info CUDA: auto-detected SM=$(SM) \
                 (lowest capability across $(words $(_SMS_RAW)) GPU(s): $(_SMS_RAW)))
@@ -512,6 +523,9 @@ else
             # Requires that GMP, ECM, zlib etc. were installed as static (.a) libs
             # (pacman -S mingw-w64-x86_64-gmp etc. includes both static and shared).
             LDFLAGS_EXTRA += -static -static-libgcc
+            # MSYS2's gmp.h (6.3.0-3 and later) declares GMP functions dllimport
+            # unless this is defined, which breaks linking against libgmp.a.
+            CFLAGS        += -DGMP_STATICLIB
         else
             LDFLAGS_EXTRA += -static-libgcc
         endif
@@ -893,6 +907,7 @@ YAFU_SRCS = \
     factor/tune.c \
     factor/autofactor.c \
     factor/bayes_sim.c \
+	factor/brilliant.c \
     top/cmdParser/cmdOptions.c \
     top/cmdParser/calc.c
 
@@ -1029,6 +1044,7 @@ YAFU_SIQS_SRCS = \
     factor/qs/siqs_params.c \
     factor/qs/smallmpqs.c \
     factor/qs/SIQS.c \
+    factor/qs/hittmeir_siqs.c \
     factor/qs/med_sieve_32k.c \
     factor/qs/poly_roots_32k.c \
     factor/qs/cofactorize_siqs.c

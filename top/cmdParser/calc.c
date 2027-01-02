@@ -54,6 +54,8 @@ SOFTWARE.
 #include "tinyprp.h"
 #include "smallmpqs.h"
 #include "cofactorize.h"
+#include "brilliant.h"
+
 
 #ifdef __MINGW32__
 #include <sys/time.h>
@@ -63,7 +65,7 @@ SOFTWARE.
 #define CALC_VERBOSE 0
 
 // the number of functions defined
-#define NUM_FUNC 86
+#define NUM_FUNC 89
 
 // symbols in calc
 #define EOE 1
@@ -151,7 +153,7 @@ gmp_randstate_t gmp_randstate;
 uvars_t uvars;
 strvars_t strvars;
 
-static char function_names[NUM_FUNC][11] = {
+static char function_names[NUM_FUNC][20] = {
     "fib", "luc", "expr", "gcd", "jacobi",
     "rand", "lg2", "log", "ln", "size",
     "issquare", "isprime", "sqrt", "modinv", "modexp",
@@ -169,7 +171,7 @@ static char function_names[NUM_FUNC][11] = {
     "fermat", "nfs", "tune", "bpsw", "aprcl",
     "semiprimes", "fftmul", "tinyprp", "toom3", "special",
     "divisors", "expansion", "siqstune", "ecmtune", "bayestune",
-    "bayessim"};
+    "bayessim", "hsss", "brilliant", "bigprimegaps"};
 
 // Declared arity per function.  This table is what the argument-collection
 // loop in calc() uses to place actual arguments:  with arity na and k
@@ -196,7 +198,7 @@ static int function_nargs[NUM_FUNC] = {
     3, 1, 0, 1, 1,
     2, 4, 0, 3, 1,
     1, 0, 0, 0, 1,
-    0};
+    0, 1, 4, 4};
 
 
 // =====================================================================
@@ -4288,6 +4290,138 @@ int feval(int funcnum, int nargs, meta_t *metadata)
         bayes_sim(fobj);
         mpz_set_ui(operands[0], 1);
         break;
+
+    case 86:
+        // hsss - one argument: standalone Smooth Subsum Search (arXiv:2301.10529)
+        if (check_args(funcnum, nargs)) break;
+
+        // set up a new factorization of the provided input
+        new_factorization(fobj, operands[0]);
+
+        // customize for this method
+        mpz_set(fobj->qs_obj.gmp_n, operands[0]);
+        hittmeir_siqs(fobj);
+        mpz_set(operands[0], fobj->qs_obj.gmp_n);
+        print_factors(fobj);
+        break;
+
+    case 87:
+        // brilliant(k, D, mode [, start]): search for k-brilliant numbers with D
+        // digits; mode 0 = minimal (search up), 1 = maximal (search down).
+        // Returns the last one found (0 if none).  Tunables are read from
+        // optional user variables, set on earlier lines of input:
+        //   brill_sieve, brill_window, brill_batch, brill_siqsmax, brill_small,
+        //   brill_onfail, brill_count, brill_maxcand, brill_report (integers);
+        //   brill_ecmfinal, brill_ecmmult, brill_pretest (percent: 200 = 2.0)
+    {
+        brilliant_params_t bp;
+        int a0;
+
+        if (nargs == 4)
+            a0 = 0;
+        else if (nargs == 3)
+            a0 = 1;     // three arguments of a four-argument function land in 1..3
+        else
+        {
+            printf("usage: brilliant(k, digits, mode [, start]), mode 0 = minimal, 1 = maximal\n");
+            mpz_set_ui(operands[0], 0);
+            break;
+        }
+
+        brilliant_default_params(&bp);
+        bp.k = (int)mpz_get_ui(operands[a0]);
+        bp.D = (int)mpz_get_ui(operands[a0 + 1]);
+        bp.mode = (int)mpz_get_ui(operands[a0 + 2]);
+        if (nargs == 4)
+            mpz_set(bp.start, operands[3]);
+
+        if (get_uvar("brill_sieve", mp1) == 0) bp.sieve_bound = (uint32_t)mpz_get_ui(mp1);
+        if (get_uvar("brill_window", mp1) == 0) bp.window = (uint32_t)mpz_get_ui(mp1);
+        if (get_uvar("brill_batch", mp1) == 0) bp.ecm_batch = (uint32_t)mpz_get_ui(mp1);
+        if (get_uvar("brill_siqsmax", mp1) == 0) bp.siqs_max = (int)mpz_get_ui(mp1);
+        if (get_uvar("brill_small", mp1) == 0) bp.small_digits = (int)mpz_get_ui(mp1);
+        if (get_uvar("brill_onfail", mp1) == 0) bp.on_fail = (int)mpz_get_ui(mp1);
+        if (get_uvar("brill_count", mp1) == 0) bp.count = (int)mpz_get_ui(mp1);
+        if (get_uvar("brill_maxcand", mp1) == 0) bp.max_candidates = mpz_get_u64(mp1);
+        if (get_uvar("brill_report", mp1) == 0) bp.report_seconds = (int)mpz_get_ui(mp1);
+        if (get_uvar("brill_ecmfinal", mp1) == 0) bp.ecm_final = mpz_get_ui(mp1) / 100.0;
+        if (get_uvar("brill_ecmmult", mp1) == 0) bp.ecm_mult = mpz_get_ui(mp1) / 100.0;
+        if (get_uvar("brill_pretest", mp1) == 0) bp.pretest = mpz_get_ui(mp1) / 100.0;
+        if (bp.window < 1) bp.window = 1;
+        if (bp.ecm_batch < 1) bp.ecm_batch = 1;
+
+        brilliant_search(fobj, &bp, operands[0]);
+        brilliant_clear_params(&bp);
+    }
+    break;
+
+    case 88:
+    if (check_args(funcnum, nargs)) break;
+
+    {
+
+        mpz_t x;
+        mpz_init(x);
+        mpz_set_ui(x, 413);
+        while (1)
+        {
+            printf("x has %d bits (%d digits)\n", mpz_sizeinbase(x, 2), mpz_sizeinbase(x, 10));
+            int s = mpz_probab_prime_p(x, 1);
+            if (s >= 1)
+            {
+                gmp_printf("%Zd is prp(%d)\n", x, s);
+                break;
+            }
+            mpz_mul_2exp(x, x, 2);
+            mpz_sub_ui(x, x, 1);
+        }
+
+
+
+
+        uint64_t num_found;
+        uint64_t* gaps;
+        UNUSED_VAR uint64_t range;
+        mpz_t lowz, highz;
+
+        gaps = NULL;
+
+        mpz_init(lowz);
+        mpz_init(highz);
+        mpz_set(lowz, operands[0]);
+        mpz_set(highz, operands[1]);
+
+        gettimeofday(&tstart, NULL);
+
+        soe_staticdata_t* sdata_in = soe_init(fobj->VFLAG, fobj->THREADS, 32768);
+
+        if (mpz_cmp_ui(operands[3], 2000000000ull) > 0)
+        {
+            printf("resetting sieve primes max to limit = 2e9\n");
+            mpz_set_ui(operands[3], 2000000000ull);
+        }
+
+        sdata_in->witnesses = 1;
+        sdata_in->analysis = metadata->soe_analysis;
+
+        gaps = bigprime_gaps(sdata_in, lowz, highz, mpz_get_d(operands[2]) / 10.0,
+            mpz_get_ui(operands[3]), &num_found, metadata->pfile, metadata->pscreen);
+
+        gettimeofday(&tstop, NULL);
+        t = ytools_difftime(&tstart, &tstop);
+
+        printf("elapsed time = %6.4f\n", t);
+
+        if (!NULL)
+            free(gaps);
+
+        mpz_clear(lowz);
+        mpz_clear(highz);
+        mpz_set_u64(operands[0], num_found);
+        soe_finalize(sdata_in);
+    }
+
+    break;
 
 	default:
 		printf("unrecognized function code\n");

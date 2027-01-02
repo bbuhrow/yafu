@@ -871,15 +871,14 @@ static int find_brent_form_internal(mpz_t n, snfs_t* form, int verbose,
 	int returncode = 0;
 
 	// cunningham numbers take the form a^n +- 1 with with a=2, 3, 5, 6, 7, 10, 11, 12
-	// brent numbers take the form a^n +/- 1.  The classic range is 13<=a<=99,
-	// but larger bases also occur in cyclotomic quotients, so scan bases up to 1000.
+	// brent numbers take the form a^n +/- 1, where 13<=a<=99 and the product is less than 10^255.
 	// generallized cullen/woodall numbers take the form a*b^a +/- 1
 	// many oddperfect proof terms take the form a^n-1 for very large a
 	// others of interest include k*2^n +/- 1, repunits, mersenne plus 2, etc.
 	// All of the above forms (and more) can be represented by the generic form a*b^n +/- c
 	// This routine will quickly discover any such generic form less than MAX_SNFS_BITS bits in size.
 
-	maxa = 10000;
+	maxa = 100;
 	maxb = 100;
     startb = 31;
 
