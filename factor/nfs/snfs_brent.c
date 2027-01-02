@@ -102,6 +102,17 @@ static int try_homogeneous_binomial_form(mpz_t base, int exponent, int leading_c
 		mpz_pow_ui(form->base1, base, (unsigned long)(exponent / degree));
 		mpz_mul(form->base1, form->base1, coeff_root);
 		mpz_abs(form->base2, root);
+		{
+			mpz_t common;
+			mpz_init(common);
+			mpz_gcd(common, form->base1, form->base2);
+			if (mpz_cmp_ui(common, 1) > 0)
+			{
+				mpz_divexact(form->base1, form->base1, common);
+				mpz_divexact(form->base2, form->base2, common);
+			}
+			mpz_clear(common);
+		}
 		mpz_set(form->n, n);
 
 		mpz_clear(root);
@@ -113,6 +124,119 @@ static int try_homogeneous_binomial_form(mpz_t base, int exponent, int leading_c
 	mpz_clear(root);
 	mpz_clear(coeff_root);
 	mpz_clear(coeff);
+	return 0;
+}
+
+// The divisors d of an exponent that give a polynomial degree phi(d) in
+// [4, 12].  Together with a cheap modular residue filter, a perfect d-th
+// power residue of i^j (mod n) gives a homogeneous binomial form just like
+// the d-th power +/- 1 Brent case.
+typedef struct
+{
+	int d;
+	unsigned long prime;
+	uint64_t mask;
+} power_divisor_t;
+
+static const power_divisor_t power_divisors[] = {
+	{  5, 41, 0x1410800420bULL },
+	{  7, 43, 0x430000000c3ULL },
+	{  8, 41, 0x2000050403ULL },
+	{  9, 37, 0x1080000043ULL },
+	{ 10, 41, 0x10100000203ULL },
+	{ 11, 23, 0x400003ULL },
+	{ 12, 37, 0x4000403ULL },
+	{ 13, 53, 0x10000040800003ULL },
+	{ 14, 43, 0x1000000043ULL },
+	{ 15, 31, 0x40000003ULL },
+	{ 16, 17, 0x3ULL },
+	{ 18, 37, 0x1000000003ULL },
+	{ 20, 41, 0x10000000003ULL },
+	{ 21, 43, 0x40000000003ULL },
+	{ 22, 23, 0x3ULL },
+	{ 24, 37, 0x4000403ULL },
+	{ 26, 53, 0x10000000000003ULL },
+	{ 28, 29, 0x3ULL },
+	{ 30, 31, 0x3ULL },
+	{ 36, 37, 0x3ULL },
+	{ 42, 43, 0x3ULL }
+};
+
+static int try_power_residue_form(mpz_t base, int exponent, mpz_t residue,
+	int sign, mpz_t n, snfs_t* form, int verbose, char* flogname)
+{
+	int i;
+	mpz_t root, base1, common;
+
+	if (mpz_sgn(residue) <= 0)
+		return 0;
+
+	mpz_inits(root, base1, common, NULL);
+	for (i = 0; i < (int)(sizeof(power_divisors) / sizeof(power_divisors[0])); i++)
+	{
+		const power_divisor_t* pd = &power_divisors[i];
+		unsigned long rem;
+
+		if (pd->d > exponent)
+			break;
+		if ((exponent % pd->d) != 0)
+			continue;
+
+		rem = mpz_fdiv_ui(residue, pd->prime);
+		if (((pd->mask >> rem) & 1ULL) == 0)
+			continue;
+		if (!mpz_root(root, residue, (unsigned long)pd->d))
+			continue;
+
+		mpz_pow_ui(base1, base, (unsigned long)(exponent / pd->d));
+		mpz_gcd(common, base1, root);
+		if (mpz_cmp_ui(common, 1) > 0)
+		{
+			mpz_divexact(base1, base1, common);
+			mpz_divexact(root, root, common);
+		}
+		if (mpz_cmp_ui(root, 1) <= 0)
+			continue;
+
+		// If both terms are squares, this is really a difference/sum of
+		// (2d)-th powers.  Expose the larger cyclotomic exponent so the
+		// algebraic-factor splitter handles it, rather than handing a
+		// non-primitive odd-power form to the Aurifeuillian code.
+		{
+			int form_exp = pd->d;
+			while (mpz_perfect_square_p(base1) && mpz_perfect_square_p(root))
+			{
+				mpz_sqrt(base1, base1);
+				mpz_sqrt(root, root);
+				form_exp *= 2;
+			}
+
+			form->form_type = SNFS_H_CUNNINGHAM;
+			form->coeff1 = 1;
+			form->coeff2 = sign;
+			form->exp1 = form_exp;
+			mpz_set(form->base1, base1);
+			mpz_set(form->base2, root);
+			mpz_set(form->n, n);
+
+			if (verbose >= 0)
+				gmp_printf("nfs: input divides %Zd^%d %c %Zd^%d\n",
+					form->base1, form_exp, (sign < 0) ? '-' : '+', root, form_exp);
+			{
+				char* s1 = mpz_get_str(NULL, 10, form->base1);
+				char* s2 = mpz_get_str(NULL, 10, root);
+				logprint_oc(flogname, "a", "nfs: input divides %s^%d %c %s^%d\n",
+					s1, form_exp, (sign < 0) ? '-' : '+', s2, form_exp);
+				free(s1);
+				free(s2);
+			}
+		}
+
+		mpz_clears(root, base1, common, NULL);
+		return 1;
+	}
+
+	mpz_clears(root, base1, common, NULL);
 	return 0;
 }
 
@@ -738,7 +862,8 @@ cleanup:
 	return ok;
 }
 
-int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
+static int find_brent_form_internal(mpz_t n, snfs_t* form, int verbose,
+	char* flogname, int power_search)
 {
 	int i,j,maxa,maxb,startb;
 	mpz_t p, a, b, r, q;
@@ -786,6 +911,21 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 		{
 			// find any n = a*i^j + c, where a is arbitrary and c < 2^32
 			mpz_mul(p, p, b);		// p = i^j
+			if (power_search)
+			{
+				mpz_mod(r, p, n);
+				mpz_sub(q, n, r);
+				if (mpz_cmp_ui(r, 0) > 0)
+				{
+					if ((mpz_cmp(r, p) != 0) &&
+						try_power_residue_form(b, j, r, -1, n, form, verbose, flogname))
+						goto done;
+					if ((mpz_cmp(q, n) != 0) &&
+						try_power_residue_form(b, j, q, 1, n, form, verbose, flogname))
+						goto done;
+				}
+				continue;
+			}
 			mpz_add_ui(r, n, inc);	// r = n + 2^30
 			mpz_mod(r, r, p);		// r = (n + 2^30) % i^j
 			//gmp_printf("base = %d, exp = %d, p = %Zd, r = %Zd, size(r) = %d\n", i, j, p, r, mpz_sizeinbase(r, 2));
@@ -970,6 +1110,9 @@ int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 		}
 	}
 
+	if (power_search)
+		goto done;
+
 	// this checks x^n +- p, p small, up to a larger exponent value
 	maxb = 1000;
 	//gmp_printf("checking input %Zd for forms x^n +- p, p small\n", n);
@@ -1127,6 +1270,16 @@ done:
 	return returncode;
 }
 
+int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
+{
+	return find_brent_form_internal(n, form, verbose, flogname, 0);
+}
+
+int find_brent_power_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
+{
+	return find_brent_form_internal(n, form, verbose, flogname, 1);
+}
+
 void find_hcunn_form(mpz_t n, snfs_t* form, int verbose, char* flogname)
 {
 	int i,j,k,maxa,kmax;
@@ -1214,6 +1367,25 @@ done:
 	return;
 }
 
+static void brent_update_difficulty(snfs_t* p)
+{
+	int d;
+	double y0, y1, mscale;
+
+	if ((p->form_type != SNFS_H_CUNNINGHAM) || (p->exp1 != 1))
+		return;
+	d = (int)p->poly->alg.degree;
+	if ((d <= 0) || (mpz_sgn(p->c[d]) == 0))
+		return;
+	y0 = fabs(mpz_get_d(p->poly->rat.coeff[0]));
+	y1 = fabs(mpz_get_d(p->poly->rat.coeff[1]));
+	mscale = (y0 > y1) ? y0 : y1;
+	if (mscale <= 0.0)
+		return;
+	p->difficulty = (double)d * log10(mscale) +
+		log10(fabs(mpz_get_d(p->c[d])));
+}
+
 // thanks to Alex Kruppa for his phi program, on which a lot
 // of this routine is based.
 snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
@@ -1223,7 +1395,7 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 	mpz_t b, b2;
 	mpz_t n, m, t;
 	double d, skew, k;
-	int f[100];
+	int* f = NULL;
 	int numf = 0;
 	snfs_t *polys = NULL;
 	int npoly = 0;
@@ -1251,6 +1423,8 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		mpz_set(polys->n, fobj->nfs_obj.gmp_n);
 		fobj->nfs_obj.pref_degree = (int)polys->poly->alg.degree;
 		polys->poly->skew = 1.0;
+		snfs_optimize_binomial_poly(fobj, polys);
+		brent_update_difficulty(polys);
 		check_poly(polys, fobj->VFLAG);
 		if (polys->valid)
 			approx_norms(polys);
@@ -1320,6 +1494,8 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		mpz_mul(polys->poly->m, polys->poly->m, polys->poly->rat.coeff[0]);
 		mpz_mod(polys->poly->m, polys->poly->m, fobj->nfs_obj.gmp_n);
 
+		snfs_optimize_binomial_poly(fobj, &polys[0]);
+		brent_update_difficulty(&polys[0]);
 		check_poly(&polys[0], fobj->VFLAG);
 		approx_norms(&polys[0]);
 
@@ -1853,6 +2029,8 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		}
 		logprint_oc(fobj->nfs_obj.logfile, "a", "gen: considering the following polynomials:\n");
 
+		snfs_optimize_binomial_poly(fobj, &polys[0]);
+		brent_update_difficulty(&polys[0]);
 		check_poly(&polys[0], fobj->VFLAG);
 		approx_norms(&polys[0]);
 
@@ -1876,6 +2054,13 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 		mpz_set(m, b);
 		if (!mpz_probab_prime_p(m, 10))
 		{
+			size_t fcap = (size_t)mpz_sizeinbase(b, 2) + 2;
+			f = (int*)malloc(fcap * sizeof(int));
+			if (f == NULL)
+			{
+				printf("out of memory\n");
+				exit(-1);
+			}
 			numf = tdiv_mpz(b, f, fobj->primes, fobj->num_p);
 			//gmp_printf("gen: composite base %Zd has %d factors\n", b, numf);
 		}
@@ -1992,6 +2177,8 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				mpz_tdiv_q(polys[npoly].c[i], polys[npoly].c[i], tmp);
 				mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 				
+				snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+				brent_update_difficulty(&polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 				approx_norms(&polys[npoly]);
 				
@@ -2070,6 +2257,8 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				//printf("exp: %d\nmul: %d\nd  : %lf\n", e, i, d);
 				//printf("coeff1: %d\ncoeff2: %d\n", poly->coeff1, poly->coeff2);
 
+				snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+				brent_update_difficulty(&polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 				approx_norms(&polys[npoly]);
 				
@@ -2153,6 +2342,8 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				mpz_tdiv_q(polys[npoly].c[i], polys[npoly].c[i], tmp);
 				mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 				
+				snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+				brent_update_difficulty(&polys[npoly]);
 				check_poly(&polys[npoly], fobj->VFLAG);
 				approx_norms(&polys[npoly]);
 				
@@ -2266,7 +2457,9 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 						mpz_tdiv_q(polys[npoly].c[i], polys[npoly].c[i], tmp);
 						mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 
-						check_poly(&polys[npoly], fobj->VFLAG);
+						snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+						brent_update_difficulty(&polys[npoly]);
+				check_poly(&polys[npoly], fobj->VFLAG);
 						approx_norms(&polys[npoly]);
 						
 						if (polys[npoly].valid)
@@ -2362,7 +2555,9 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 						mpz_tdiv_q(polys[npoly].c[i], polys[npoly].c[i], tmp);
 						mpz_tdiv_q(polys[npoly].c[0], polys[npoly].c[0], tmp);
 
-						check_poly(&polys[npoly], fobj->VFLAG);
+						snfs_optimize_binomial_poly(fobj, &polys[npoly]);
+						brent_update_difficulty(&polys[npoly]);
+				check_poly(&polys[npoly], fobj->VFLAG);
 						approx_norms(&polys[npoly]);
 						
 						if (polys[npoly].valid)
@@ -2444,6 +2639,8 @@ snfs_t* gen_brent_poly(fact_obj_t *fobj, snfs_t *poly, int* npolys)
 				mpz_set_si(polys->poly->rat.coeff[1], -1);
 			}			
 		}
+		snfs_optimize_binomial_poly(fobj, polys);
+		brent_update_difficulty(polys);
 		check_poly(polys, fobj->VFLAG);
 		approx_norms(polys);
 
@@ -2462,6 +2659,7 @@ done:
 		snfs_clear(&polys[i]);
 	}
 
+	free(f);
 	mpz_clear(m);
 	mpz_clear(n);
 	mpz_clear(t);

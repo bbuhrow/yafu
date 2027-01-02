@@ -122,7 +122,127 @@ static void mpz_poly_monic_derivative(mpz_poly_t *src, mpz_poly_t *dest) {
 }
 
 /*-------------------------------------------------------------------*/
-static void mpz_poly_mul(mpz_poly_t *p1, mpz_poly_t *p2,
+static uint64 mpz_poly_coeff_bits(mpz_poly_t *p) {
+
+	uint32 i;
+	uint64 bits = 0;
+
+	for (i = 0; i <= p->degree; i++) {
+		if (mpz_sgn(p->coeff[i]) != 0) {
+			uint64 b = (uint64)mpz_sizeinbase(p->coeff[i], 2);
+			bits = MAX(bits, b);
+		}
+	}
+	return bits;
+}
+
+/*-------------------------------------------------------------------*/
+static void mpz_poly_pack(mpz_t out, mpz_t *coeff, uint32 deg,
+			mp_bitcnt_t B, size_t words) {
+
+	int32 i, top = (int32)deg;
+	int32 sign;
+	int carry = 0;
+	size_t j, total = (size_t)(deg + 1) * words;
+	mp_ptr limbs;
+	mpz_t tmp;
+
+	while (top >= 0 && mpz_sgn(coeff[top]) == 0)
+		top--;
+	if (top < 0) {
+		mpz_set_ui(out, 0);
+		return;
+	}
+	sign = mpz_sgn(coeff[top]);
+
+	limbs = mpz_limbs_write(out, (mp_size_t)total);
+	memset(limbs, 0, total * sizeof(mp_limb_t));
+
+	mpz_init(tmp);
+
+	for (i = 0; i <= top; i++) {
+		size_t ts;
+		mpz_set(tmp, coeff[i]);
+		if (sign < 0)
+			mpz_neg(tmp, tmp);
+		if (carry)
+			mpz_sub_ui(tmp, tmp, 1);
+		if (mpz_sgn(tmp) < 0) {
+			carry = -1;
+			mpz_fdiv_r_2exp(tmp, tmp, B);
+		}
+		else {
+			carry = 0;
+		}
+		ts = mpz_size(tmp);
+		for (j = 0; j < words; j++) {
+			mp_limb_t v = 0;
+			if (j < ts)
+				v = mpz_getlimbn(tmp, (mp_size_t)j);
+			limbs[(size_t)i * words + j] = v;
+		}
+	}
+
+	mpz_limbs_finish(out, (mp_size_t)total);
+	if (sign < 0)
+		mpz_neg(out, out);
+	mpz_clear(tmp);
+}
+
+/*-------------------------------------------------------------------*/
+static void mpz_poly_unpack(mpz_t *coeff, uint32 count, mpz_t packed,
+			mp_bitcnt_t B, size_t words) {
+
+	uint32 i;
+	int carry = 0;
+	int sign = mpz_sgn(packed);
+	mp_size_t cl = (mp_size_t)mpz_size(packed);
+	mp_srcptr cp = mpz_limbs_read(packed);
+	mpz_t digit;
+
+	mpz_init(digit);
+
+	for (i = 0; i < count; i++) {
+		size_t off = (size_t)i * words;
+		mp_size_t n = 0;
+		if ((mp_size_t)off < cl) {
+			n = cl - (mp_size_t)off;
+			if ((size_t)n > words)
+				n = (mp_size_t)words;
+		}
+		if (n > 0) {
+			mp_ptr d = mpz_limbs_write(digit, n);
+			memcpy(d, cp + off, (size_t)n * sizeof(mp_limb_t));
+			mpz_limbs_finish(digit, n);
+		}
+		else {
+			mpz_set_ui(digit, 0);
+		}
+		if (carry)
+			mpz_add_ui(digit, digit, 1);
+		if (mpz_tstbit(digit, B - 1)) {
+			mpz_neg(digit, digit);
+			mpz_fdiv_r_2exp(digit, digit, B);
+			mpz_neg(digit, digit);
+			carry = 1;
+		}
+		else if (mpz_tstbit(digit, B)) {
+			mpz_set_ui(digit, 0);
+			carry = 1;
+		}
+		else {
+			carry = 0;
+		}
+		if (sign < 0)
+			mpz_neg(digit, digit);
+		mpz_swap(coeff[i], digit);
+	}
+
+	mpz_clear(digit);
+}
+
+/*-------------------------------------------------------------------*/
+static void mpz_poly_mul_school(mpz_poly_t *p1, mpz_poly_t *p2,
 			mpz_poly_t *mod, uint32 free_p2) {
 
 	/* multiply p1(x) by p2(x) modulo mod(x) (assumed monic)
@@ -207,6 +327,110 @@ static void mpz_poly_mul(mpz_poly_t *p1, mpz_poly_t *p2,
 		i--;
 	}
 	p1->degree = i;
+}
+
+/*-------------------------------------------------------------------*/
+static void mpz_poly_mul_kronecker(mpz_poly_t *p1, mpz_poly_t *p2,
+			mpz_poly_t *mod, uint32 free_p2,
+			uint64 bits1, uint64 bits2) {
+
+	uint32 i, j;
+	uint32 d1 = p1->degree;
+	uint32 d2 = p2->degree;
+	uint32 dm = mod->degree;
+	uint32 D = dm + 1;
+	uint32 terms = MIN(d1, d2) + 1;
+	uint32 extra = 0;
+	uint64 B;
+	size_t words;
+	mp_bitcnt_t Bbits;
+	mpz_t packed1, packed2, product;
+	mpz_t coeff[2 * MAX_POLY_DEGREE + 1];
+	uint32 count = d1 + d2 + 1;
+
+	while (((uint32)1 << extra) < terms)
+		extra++;
+	B = bits1 + bits2 + extra + 2;
+	words = (size_t)((B + GMP_LIMB_BITS - 1) / GMP_LIMB_BITS);
+	B = (uint64)words * GMP_LIMB_BITS;
+	Bbits = (mp_bitcnt_t)B;
+
+	mpz_init(packed1);
+	mpz_poly_pack(packed1, p1->coeff, d1, Bbits, words);
+
+	if (p1 == p2) {
+		mpz_init(product);
+		mpz_mul(product, packed1, packed1);
+	}
+	else {
+		mpz_init(packed2);
+		mpz_poly_pack(packed2, p2->coeff, d2, Bbits, words);
+		mpz_init(product);
+		mpz_mul(product, packed1, packed2);
+		mpz_clear(packed2);
+	}
+	mpz_clear(packed1);
+
+	if (free_p2) {
+		for (i = 0; i <= d2; i++)
+			mpz_realloc2(p2->coeff[i], 1);
+	}
+
+	for (i = 0; i < count; i++)
+		mpz_init(coeff[i]);
+	mpz_poly_unpack(coeff, count, product, Bbits, words);
+	mpz_clear(product);
+
+	for (i = count; i-- > D; ) {
+		if (mpz_sgn(coeff[i]) != 0) {
+			for (j = 0; j < D; j++)
+				mpz_submul(coeff[i - D + j],
+					mod->coeff[j], coeff[i]);
+		}
+	}
+
+	i = D - 1;
+	while (i > 0 && mpz_sgn(coeff[i]) == 0)
+		i--;
+	for (j = 0; j < D; j++)
+		mpz_swap(p1->coeff[j], coeff[j]);
+	p1->degree = i;
+
+	for (j = 0; j < count; j++)
+		mpz_clear(coeff[j]);
+}
+
+/*-------------------------------------------------------------------*/
+#ifndef MPZ_POLY_KRONECKER_MIN_BITS
+#define MPZ_POLY_KRONECKER_MIN_BITS 8192
+#endif
+#ifndef MPZ_POLY_KRONECKER_SQUARE_MIN_BITS
+#define MPZ_POLY_KRONECKER_SQUARE_MIN_BITS 8192
+#endif
+#ifndef MPZ_POLY_KRONECKER_MAX_RATIO
+#define MPZ_POLY_KRONECKER_MAX_RATIO 8
+#endif
+
+static void mpz_poly_mul(mpz_poly_t *p1, mpz_poly_t *p2,
+			mpz_poly_t *mod, uint32 free_p2) {
+
+	uint64 bits1 = mpz_poly_coeff_bits(p1);
+	uint64 bits2 = mpz_poly_coeff_bits(p2);
+	uint64 minbits = MIN(bits1, bits2);
+	uint64 maxbits = MAX(bits1, bits2);
+	uint64 minbits_required = (p1 == p2) ?
+		MPZ_POLY_KRONECKER_SQUARE_MIN_BITS :
+		MPZ_POLY_KRONECKER_MIN_BITS;
+
+	if (p1->degree > 0 && p2->degree > 0 &&
+	    minbits >= minbits_required &&
+	    maxbits <= MPZ_POLY_KRONECKER_MAX_RATIO * minbits) {
+		mpz_poly_mul_kronecker(p1, p2, mod, free_p2,
+					bits1, bits2);
+	}
+	else {
+		mpz_poly_mul_school(p1, p2, mod, free_p2);
+	}
 }
 
 /*-------------------------------------------------------------------*/
@@ -297,7 +521,32 @@ static void relation_to_poly(abpair_t *abpair, mpz_t c,
 }
 
 /*-------------------------------------------------------------------*/
-static void multiply_relations(relation_prod_t *prodinfo, 
+#define RELATION_BLOCK_SIZE 8
+#define RELATION_BLOCKED_BLOCKS 128
+#define RELATION_BLOCKED_MIN_SIZE 128
+
+static void multiply_relations_block(relation_prod_t *prodinfo,
+			uint32 index1, uint32 index2,
+			mpz_poly_t *prod) {
+
+	uint32 i;
+	mpz_poly_t rel;
+
+	relation_to_poly(prodinfo->rlist + index1, prodinfo->c, prod);
+	if (index1 == index2)
+		return;
+
+	mpz_poly_init(&rel);
+	for (i = index1 + 1; i <= index2; i++) {
+		relation_to_poly(prodinfo->rlist + i,
+				 prodinfo->c, &rel);
+		mpz_poly_mul(prod, &rel, prodinfo->monic_poly, 1);
+	}
+	mpz_poly_free(&rel);
+}
+
+/*-------------------------------------------------------------------*/
+static void multiply_relations_serial(relation_prod_t *prodinfo, 
 			uint32 index1, uint32 index2,
 			mpz_poly_t *prod) {
 
@@ -309,45 +558,111 @@ static void multiply_relations(relation_prod_t *prodinfo,
 	   beginning when all the polynomials are small
 	   but the memory allocated for them is large */
 
-	uint32 i;
-	mpz_poly_t prod1, prod2;
+	mpz_poly_t prod2;
 
-	if (index1 == index2) {
-		/* base case of recursion */
-
-		relation_to_poly(prodinfo->rlist + index1,
-				 prodinfo->c, prod);
+	if (index2 - index1 < RELATION_BLOCK_SIZE) {
+		multiply_relations_block(prodinfo, index1, index2, prod);
 		return;
 	}
 
-	mpz_poly_init(&prod1);
-	mpz_poly_init(&prod2);
-	
-	if (index1 == index2 - 1) {
-		/* base case of recursion */
-
-		relation_to_poly(prodinfo->rlist + index1,
-				 prodinfo->c, &prod1);
-		relation_to_poly(prodinfo->rlist + index2,
-				 prodinfo->c, &prod2);
-	}
-	else {
+	{
 		/* recursively compute the product of the first
 		   half and the last half of the relations */
 
 		uint32 mid = (index1 + index2) / 2;
-		multiply_relations(prodinfo, index1, mid, &prod1);
-		multiply_relations(prodinfo, mid + 1, index2, &prod2);
+		multiply_relations_serial(prodinfo, index1, mid, prod);
+		mpz_poly_init(&prod2);
+		multiply_relations_serial(prodinfo, mid + 1, index2, &prod2);
 	}
 
 	/* multiply them together and save the result */
-	mpz_poly_mul(&prod1, &prod2, prodinfo->monic_poly, 1);
-
-	for (i = 0; i <= prod1.degree; i++)
-		mpz_swap(prod->coeff[i], prod1.coeff[i]);
-	prod->degree = prod1.degree;
-	mpz_poly_free(&prod1);
+	mpz_poly_mul(prod, &prod2, prodinfo->monic_poly, 1);
 	mpz_poly_free(&prod2);
+}
+
+/*-------------------------------------------------------------------*/
+static void combine_relation_level(mpz_poly_t **cur, mpz_poly_t **next,
+			uint32 pairs, mpz_poly_t *monic_poly) {
+
+	uint32 j;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(pairs > 1)
+#endif
+	for (j = 0; j < pairs; j++) {
+		mpz_poly_t *pa = cur[2 * j];
+		mpz_poly_t *pb = cur[2 * j + 1];
+		mpz_poly_mul(pa, pb, monic_poly, 1);
+		mpz_poly_free(pb);
+		next[j] = pa;
+	}
+}
+
+/*-------------------------------------------------------------------*/
+static void multiply_relations_blocked(relation_prod_t *prodinfo,
+			uint32 index1, uint32 index2,
+			mpz_poly_t *prod) {
+
+	uint32 b, i;
+	uint32 num_relations = index2 - index1 + 1;
+	mpz_poly_t *pool = (mpz_poly_t *)xmalloc(
+				(size_t)RELATION_BLOCKED_BLOCKS *
+				sizeof(mpz_poly_t));
+	mpz_poly_t *cur_a[RELATION_BLOCKED_BLOCKS];
+	mpz_poly_t *cur_b[RELATION_BLOCKED_BLOCKS];
+	mpz_poly_t **cur = cur_a;
+	mpz_poly_t **next = cur_b;
+
+	for (b = 0; b < RELATION_BLOCKED_BLOCKS; b++)
+		cur[b] = pool + b;
+
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+	for (b = 0; b < RELATION_BLOCKED_BLOCKS; b++) {
+		uint32 lo = index1 + (uint32)(((uint64)b *
+				num_relations) / RELATION_BLOCKED_BLOCKS);
+		uint32 hi = index1 + (uint32)(((uint64)(b + 1) *
+				num_relations) / RELATION_BLOCKED_BLOCKS) - 1;
+		mpz_poly_init(cur[b]);
+		multiply_relations_serial(prodinfo, lo, hi, cur[b]);
+	}
+
+	combine_relation_level(cur, next, 64, prodinfo->monic_poly);
+	{ mpz_poly_t **t = cur; cur = next; next = t; }
+	combine_relation_level(cur, next, 32, prodinfo->monic_poly);
+	{ mpz_poly_t **t = cur; cur = next; next = t; }
+	combine_relation_level(cur, next, 16, prodinfo->monic_poly);
+	{ mpz_poly_t **t = cur; cur = next; next = t; }
+	combine_relation_level(cur, next, 8, prodinfo->monic_poly);
+	{ mpz_poly_t **t = cur; cur = next; next = t; }
+	combine_relation_level(cur, next, 4, prodinfo->monic_poly);
+	{ mpz_poly_t **t = cur; cur = next; next = t; }
+	combine_relation_level(cur, next, 2, prodinfo->monic_poly);
+	{ mpz_poly_t **t = cur; cur = next; next = t; }
+	combine_relation_level(cur, next, 1, prodinfo->monic_poly);
+	{ mpz_poly_t **t = cur; cur = next; next = t; }
+
+	for (i = 0; i <= cur[0]->degree; i++)
+		mpz_swap(prod->coeff[i], cur[0]->coeff[i]);
+	prod->degree = cur[0]->degree;
+	mpz_poly_free(cur[0]);
+	free(pool);
+}
+
+/*-------------------------------------------------------------------*/
+static void multiply_relations(relation_prod_t *prodinfo, 
+			uint32 index1, uint32 index2,
+			mpz_poly_t *prod) {
+
+	uint32 num_relations = index2 - index1 + 1;
+
+	if (num_relations >= RELATION_BLOCKED_MIN_SIZE) {
+		multiply_relations_blocked(prodinfo, index1, index2, prod);
+	}
+	else {
+		multiply_relations_serial(prodinfo, index1, index2, prod);
+	}
 }
 
 /*-------------------------------------------------------------------*/
@@ -451,7 +766,7 @@ static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 
 	for (i = 0; i < num_iter; i++) {
 
-		mpz_poly_t tmp_poly;
+		mpz_poly_t tmp_poly, sq_poly;
 
 		/* square the previous modulus */
 
@@ -460,10 +775,14 @@ static uint32 get_final_sqrt(msieve_obj *obj, mpz_poly_t *alg_poly,
 		/* compute prod(x) * (previous R)^2 */
 
 		mpz_poly_init(&tmp_poly);
+		mpz_poly_init(&sq_poly);
 		mpz_poly_mod_q(prod, q, &tmp_poly);
-		mpz_poly_mul(&tmp_poly, isqrt_mod_q, alg_poly, 0);
-		mpz_poly_mod_q(&tmp_poly, q, &tmp_poly);
-		mpz_poly_mul(&tmp_poly, isqrt_mod_q, alg_poly, 0);
+		sq_poly.degree = isqrt_mod_q->degree;
+		for (j = 0; j <= isqrt_mod_q->degree; j++)
+			mpz_set(sq_poly.coeff[j], isqrt_mod_q->coeff[j]);
+		mpz_poly_mul(&sq_poly, &sq_poly, alg_poly, 0);
+		mpz_poly_mul(&tmp_poly, &sq_poly, alg_poly, 0);
+		mpz_poly_free(&sq_poly);
 		mpz_poly_mod_q(&tmp_poly, q, &tmp_poly);
 
 		/* compute ( (3 - that) / 2 ) mod q */

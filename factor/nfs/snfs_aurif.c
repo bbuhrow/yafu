@@ -104,9 +104,9 @@ static uint32_t trialdiv(mpz_t R, int* p, int* v, uint32_t maxp, uint32_t flen)
 static int find_aurifeuillian(mpz_t N, mpz_t x, mpz_t y, int n, int sbp, int sp)
 {
 	int h;
-	int* highCoeffs;
+	int* highCoeffs = NULL;
 	int* lowCoeffs;
-	int degree;
+	int degree = 0;
 	mpz_t x_powers[MAXAURIFDEGREE + 1];
 	mpz_t y_powers[MAXAURIFDEGREE + 1];
 	int i;
@@ -116,7 +116,6 @@ static int find_aurifeuillian(mpz_t N, mpz_t x, mpz_t y, int n, int sbp, int sp)
 	mpz_t num;
 	int sign;
 
-	highCoeffs = gAurifCoeffs2_3;
 	h = n / sbp;
 	switch (sbp) {
 	case 2:
@@ -165,6 +164,8 @@ static int find_aurifeuillian(mpz_t N, mpz_t x, mpz_t y, int n, int sbp, int sp)
 		highCoeffs = gAurifCoeffs30;
 		degree = 8;
 		break;
+	default:
+		return 0;
 	}
 	lowCoeffs = highCoeffs + (degree + 1);
 	mpz_init_set_ui(x_powers[0], 1);
@@ -294,7 +295,8 @@ int generate_aurif(mpz_t N, mpz_t x, mpz_t y, int n, int sign, int* degree,
 		/* Exponent isn't an odd multiple of SBP. */
 		goto exit;
 	}
-	if (sbp == 19 || sbp == 22 || sbp == 23 || sbp == 26 || sbp == 29 || sbp > 30) {
+	if (sbp <= 1 || sbp == 19 || sbp == 22 || sbp == 23 || sbp == 26 ||
+		sbp == 29 || sbp > 30) {
 		/* We can't make a polynomial with a reasonable degree. */
 		goto exit;
 	}

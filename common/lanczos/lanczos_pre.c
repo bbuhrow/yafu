@@ -9,7 +9,7 @@ useful. Again optionally, if you add to the functionality present here
 please consider making those additions public too, so that others may 
 benefit from your work.	
 
-$Id: lanczos_pre.c 387 2010-09-06 21:26:05Z jasonp_sf $
+$Id$
 --------------------------------------------------------------------*/
 
 #include "lanczos.h"
@@ -19,26 +19,78 @@ typedef struct {
 	uint32 count;
 } row_count_t;
 
+
 static int compare_row_count(const void *x, const void *y) {
 	row_count_t *xx = (row_count_t *)x;
 	row_count_t *yy = (row_count_t *)y;
-	return (int)(yy->count - xx->count);
-}
-
-static int compare_uint32(const void *x, const void *y) {
-	uint32 *xx = (uint32 *)x;
-	uint32 *yy = (uint32 *)y;
-	if (*xx > *yy)
-		return 1;
-	if (*xx < *yy)
-		return -1;
-	return 0;
+	return yy->count - xx->count;
 }
 
 static int compare_weight(const void *x, const void *y) {
 	la_col_t *xx = (la_col_t *)x;
 	la_col_t *yy = (la_col_t *)y;
-	return (int)(xx->weight - yy->weight);
+	return xx->weight - yy->weight;
+}
+
+/* Sorting each column's row numbers is the single most expensive thing
+   reduce_matrix() does: qsort() costs about 7000 cycles to order the ~90
+   entries of one column, nearly all of it the indirect call per comparison
+   and the size-generic element swap. A specialised sort of uint32 with the
+   comparison inlined does the same job for a fraction of that, and the
+   result is identical -- these are just row numbers in increasing order. */
+
+#define SORT_INSERT_CUTOFF 20
+
+static void sort_uint32(uint32 *a, uint32 n) {
+
+	while (n > SORT_INSERT_CUTOFF) {
+		uint32 pivot, i, j;
+		uint32 m = n / 2;
+
+		/* median of first, middle and last, moved to a[0] */
+
+		if (a[m] < a[0]) { pivot = a[m]; a[m] = a[0]; a[0] = pivot; }
+		if (a[n-1] < a[0]) { pivot = a[n-1]; a[n-1] = a[0]; a[0] = pivot; }
+		if (a[m] < a[n-1]) { pivot = a[m]; a[m] = a[n-1]; a[n-1] = pivot; }
+		pivot = a[n-1];
+
+		i = 0;
+		j = n - 1;
+		for (;;) {
+			while (a[++i] < pivot)
+				;
+			while (a[--j] > pivot)
+				;
+			if (i >= j)
+				break;
+			{ uint32 t = a[i]; a[i] = a[j]; a[j] = t; }
+		}
+		{ uint32 t = a[i]; a[i] = a[n-1]; a[n-1] = t; }
+
+		/* recurse into the smaller side, loop on the larger, so the
+		   stack stays O(log n) whatever the input looks like */
+
+		if (i < n - i - 1) {
+			sort_uint32(a, i);
+			a += i + 1;
+			n -= i + 1;
+		}
+		else {
+			sort_uint32(a + i + 1, n - i - 1);
+			n = i;
+		}
+	}
+
+	{
+		uint32 i, j;
+
+		for (i = 1; i < n; i++) {
+			uint32 v = a[i];
+			for (j = i; j > 0 && a[j-1] > v; j--)
+				a[j] = a[j-1];
+			a[j] = v;
+		}
+	}
 }
 
 /*------------------------------------------------------------------*/
@@ -54,7 +106,7 @@ uint64 count_matrix_nonzero(msieve_obj *obj,
 	mem_use = ncols * (sizeof(la_col_t) +
 		sizeof(uint32) * ((num_dense_rows + 31) / 32));
 
-	for (i = (uint32)(total_weight = sparse_weight = 0); i < ncols; i++) {
+	for (i = total_weight = sparse_weight = 0; i < ncols; i++) {
 		uint32 w = cols[i].weight;
 		total_weight += w;
 		sparse_weight += w;
@@ -88,7 +140,8 @@ uint64 count_matrix_nonzero(msieve_obj *obj,
 
 static void combine_cliques(uint32 num_dense_rows, 
 			uint32 *ncols_out, la_col_t *cols, 
-			row_count_t *counts) {
+			row_count_t *counts, uint32 num_rows,
+			uint32 *witness, uint32 *col_id, uint8 *col_bad) {
 
 	uint32 i, j;
 	uint32 ncols = *ncols_out;
@@ -96,14 +149,62 @@ static void combine_cliques(uint32 num_dense_rows,
 
 	uint32 num_merged;
 	uint32 merge_array[MAX_COL_WEIGHT];
+	uint32 touched[MAX_COL_WEIGHT];
+	uint32 num_touched;
+	uint32 id0, id1;
 
-	/* for each row, mark the last column encountered 
-	   that contains a nonzero entry in that row */
+	/* For each row, mark the last column encountered that contains a
+	   nonzero entry in that row. Writing i in increasing order leaves
+	   each row holding the largest column that contains it, so the
+	   same answer comes out of a parallel maximum -- but only if the
+	   starting value cannot win, and the prologue's row sort leaves
+	   index holding a stale permutation, so clear it first. */
 
-	for (i = 0; i < ncols; i++) {
-		la_col_t *c = cols + i;
-		for (j = 0; j < c->weight; j++) {
-			counts[c->data[j]].index = i;
+#if defined(__GNUC__) || defined(__clang__)
+	if (ncols <= 0x7fffffffu && num_rows <= 0x7fffffffu) {
+
+		int32 ci;
+		int32 ri;
+		int32 num_cols = (int32)ncols;
+		int32 nrows = (int32)num_rows;
+
+#pragma omp parallel for schedule(static)
+		for (ri = 0; ri < nrows; ri++)
+			counts[ri].index = 0;
+
+#pragma omp parallel for schedule(dynamic, 256)
+		for (ci = 0; ci < num_cols; ci++) {
+			la_col_t *c = cols + ci;
+			uint32 k2;
+
+			for (k2 = 0; k2 < c->weight; k2++) {
+				uint32 *p = &counts[c->data[k2]].index;
+				uint32 seen = *p;
+
+				while (seen < (uint32)ci) {
+					if (__sync_bool_compare_and_swap(p,
+							seen, (uint32)ci))
+						break;
+					seen = *p;
+				}
+			}
+		}
+	}
+	else
+#endif
+	{
+		/* The maximum is only available in parallel through an atomic
+		   compare-and-swap, and a signed induction variable cannot
+		   carry a count past 2^31. Without both, do it the original
+		   way: writing in increasing order leaves the same answer, and
+		   needs no clearing pass because every row in a column is
+		   written and no other row is ever read. */
+
+		for (i = 0; i < ncols; i++) {
+			la_col_t *c = cols + i;
+			for (j = 0; j < c->weight; j++) {
+				counts[c->data[j]].index = i;
+			}
 		}
 	}
 
@@ -137,12 +238,23 @@ static void combine_cliques(uint32 num_dense_rows,
 		    c0->weight + c1->weight >= MAX_COL_WEIGHT)
 			continue;
 
-		/* remove c0 and c1 from the row counts */
+		/* remove c0 and c1 from the row counts. Both columns stop
+		   holding these rows, so both drop out of their witnesses;
+		   note which rows to look at once the counts have settled */
 
-		for (j = 0; j < c0->weight; j++)
+		id0 = col_id[clique_base];
+		id1 = col_id[i];
+		num_touched = 0;
+		for (j = 0; j < c0->weight; j++) {
 			counts[c0->data[j]].count--;
-		for (j = 0; j < c1->weight; j++)
+			witness[c0->data[j]] ^= id0;
+			touched[num_touched++] = c0->data[j];
+		}
+		for (j = 0; j < c1->weight; j++) {
 			counts[c1->data[j]].count--;
+			witness[c1->data[j]] ^= id1;
+			touched[num_touched++] = c1->data[j];
+		}
 
 		/* merge column c1 into column c0. First merge the
 		   nonzero entries */
@@ -177,6 +289,39 @@ static void combine_cliques(uint32 num_dense_rows,
 			row_count_t *curr_row = counts + c0->data[j];
 			curr_row->count++;
 			curr_row->index = clique_base;
+			witness[c0->data[j]] ^= id0;
+		}
+
+		/* the counts have settled: a row left with one column makes
+		   that column deletable, and its witness names it. c0 also
+		   has different rows now, so its own test has to be redone */
+
+		for (j = 0; j < num_touched; j++) {
+			uint32 r = touched[j];
+			if (counts[r].count == 1)
+				col_bad[witness[r]] = 1;
+		}
+
+		/* c0's flag is recomputed rather than added to. Marks made
+		   from row counts can never go stale, because a count only
+		   ever falls, but the test on c0's largest row can: a column
+		   marked for holding nothing past POST_LANCZOS_ROWS stops
+		   qualifying the moment a merge gives it a larger row, and
+		   leaving the mark set would delete a column the original
+		   would have kept */
+
+		col_bad[id0] = 0;
+		if (c0->weight == 0 ||
+		    c0->data[c0->weight - 1] < POST_LANCZOS_ROWS) {
+			col_bad[id0] = 1;
+		}
+		else {
+			for (j = 0; j < c0->weight; j++) {
+				if (counts[c0->data[j]].count == 1) {
+					col_bad[id0] = 1;
+					break;
+				}
+			}
 		}
 
 		/* kill off c1 */
@@ -187,11 +332,14 @@ static void combine_cliques(uint32 num_dense_rows,
 		c1->cycle.list = NULL;
 	}
 
+
 	/* squeeze out the merged columns from the list */
 
 	for (i = j = 0; i < ncols; i++) {
-		if (cols[i].data != NULL)
+		if (cols[i].data != NULL) {
+			col_id[j] = col_id[i];
 			cols[j++] = cols[i];
+		}
 	}
 	*ncols_out = j;
 }
@@ -224,6 +372,9 @@ uint64 reduce_matrix(msieve_obj *obj, uint32 *nrows,
 	row_count_t *counts, *old_counts;
 	uint32 reduced_rows;
 	uint32 reduced_cols;
+	uint32 *witness;
+	uint32 *col_id;
+	uint8 *col_bad;
 	uint32 prune_cliques = (*ncols >= MIN_POST_LANCZOS_DIM);
 	uint64 sparse_weight;
 
@@ -237,6 +388,12 @@ uint64 reduce_matrix(msieve_obj *obj, uint32 *nrows,
 	reduced_cols = *ncols;
 	passes = 0;
 
+	witness = (uint32 *)xcalloc((size_t)reduced_rows, sizeof(uint32));
+	col_id = (uint32 *)xmalloc((size_t)reduced_cols * sizeof(uint32));
+	col_bad = (uint8 *)xcalloc((size_t)reduced_cols, sizeof(uint8));
+	for (i = 0; i < reduced_cols; i++)
+		col_id[i] = i;
+
 	old_counts = (row_count_t *)xmalloc((size_t)reduced_rows *
 					sizeof(row_count_t));
 	counts = (row_count_t *)xmalloc((size_t)reduced_rows *
@@ -249,7 +406,6 @@ uint64 reduce_matrix(msieve_obj *obj, uint32 *nrows,
 		for (j = 0; j < cols[i].weight; j++)
 			old_counts[cols[i].data[j]].count++;
 	}
-
 	/* permute the row numbers so that the most dense rows
 	   are first, empty rows are squeezed out, and the remaining
 	   rows are sorted within each column. Doing this here is 
@@ -272,15 +428,68 @@ uint64 reduce_matrix(msieve_obj *obj, uint32 *nrows,
 	}
 	reduced_rows = j;
 
-	for (i = 0; i < reduced_cols; i++) {
-		la_col_t *col = cols + i;
-		for (j = 0; j < col->weight; j++) {
-			col->data[j] = old_counts[col->data[j]].index;
+	/* each column is renumbered and sorted independently of every
+	   other, and old_counts is only read here */
+
+	/* witness[row] is the XOR of the columns holding that row. Once only
+	   one is left the XOR is that column, which is what lets a singleton
+	   row name its own column without a reverse index. */
+
+#if defined(__GNUC__) || defined(__clang__)
+	if (reduced_cols <= 0x7fffffffu) {
+
+		int32 ci;
+		int32 num_cols = (int32)reduced_cols;
+
+#pragma omp parallel for schedule(dynamic, 256)
+		for (ci = 0; ci < num_cols; ci++) {
+			la_col_t *col = cols + ci;
+			uint32 k2;
+
+			for (k2 = 0; k2 < col->weight; k2++) {
+				uint32 r = old_counts[col->data[k2]].index;
+
+				col->data[k2] = r;
+				__sync_fetch_and_xor(witness + r, (uint32)ci);
+			}
+			sort_uint32(col->data, col->weight);
 		}
-		qsort(col->data, (size_t)col->weight, 
-				sizeof(uint32), compare_uint32);
+	}
+	else
+#endif
+	{
+		/* no atomic XOR to build the witnesses with, or more columns
+		   than a signed induction variable can count */
+
+		for (i = 0; i < reduced_cols; i++) {
+			la_col_t *col = cols + i;
+
+			for (j = 0; j < col->weight; j++) {
+				uint32 r = old_counts[col->data[j]].index;
+
+				col->data[j] = r;
+				witness[r] ^= i;
+			}
+			sort_uint32(col->data, col->weight);
+		}
 	}
 	free(old_counts);
+
+	/* seed the deletable set: a row held by exactly one column makes
+	   that column deletable, and so do the two tests that depend only
+	   on a column's own contents */
+
+	for (i = 0; i < *nrows; i++) {
+		if (counts[i].count == 1)
+			col_bad[witness[i]] = 1;
+	}
+	for (i = 0; i < reduced_cols; i++) {
+		la_col_t *col = cols + i;
+
+		if (col->weight == 0 || (prune_cliques &&
+		    col->data[col->weight - 1] < POST_LANCZOS_ROWS))
+			col_bad[col_id[i]] = 1;
+	}
 
 	/* prune rows and columns iteratively until the matrix 
 	   has the correct aspect ratio */
@@ -298,30 +507,35 @@ uint64 reduce_matrix(msieve_obj *obj, uint32 *nrows,
 			/* delete columns that are empty or contain 
 			   a singleton row */
 
+			/* Which columns these are is already known: a column
+			   became deletable at the moment one of its rows was
+			   left with nowhere else to live, and that row named it
+			   through its witness. Counts here only ever fall, so a
+			   column that was marked stays deletable, and the marks
+			   made behind the sweep are picked up on the next one --
+			   which is how the original, re-reading every entry,
+			   behaved as well */
+
 			for (i = j = 0; i < reduced_cols; i++) {
 				la_col_t *col = cols + i;
 				uint32 weight = col->weight;
+				uint32 id = col_id[i];
 
-				for (k = 0; k < weight; k++) {
-					if (counts[col->data[k]].count < 2)
-						break;
-				}
-	
-				/* also delete columns that only contain
-				   entries that would be removed from the
-				   matrix before the Lanczos solver starts */
-
-				if (weight == 0 || k < weight ||
-				    (prune_cliques && col->data[weight - 1] < 
-				     			POST_LANCZOS_ROWS)) {
+				if (col_bad[id]) {
 
 					for (k = 0; k < weight; k++) {
-						counts[col->data[k]].count--;
+						uint32 r = col->data[k];
+
+						counts[r].count--;
+						witness[r] ^= id;
+						if (counts[r].count == 1)
+							col_bad[witness[r]] = 1;
 					}
 					free(col->data);
 					free(col->cycle.list);
 				}
 				else {
+					col_id[j] = id;
 					cols[j++] = cols[i];
 				}
 			}
@@ -333,7 +547,8 @@ uint64 reduce_matrix(msieve_obj *obj, uint32 *nrows,
 			if (prune_cliques) {
 				combine_cliques(num_dense_rows, 
 						&reduced_cols, 
-						cols, counts);
+						cols, counts, *nrows,
+						witness, col_id, col_bad);
 			}
 		} while (c != reduced_cols);
 	
@@ -359,8 +574,15 @@ uint64 reduce_matrix(msieve_obj *obj, uint32 *nrows,
 					i < reduced_cols; i++) {
 
 				la_col_t *col = cols + i;
+				uint32 id = col_id[i];
+
 				for (j = 0; j < col->weight; j++) {
-					counts[col->data[j]].count--;
+					uint32 r = col->data[j];
+
+					counts[r].count--;
+					witness[r] ^= id;
+					if (counts[r].count == 1)
+						col_bad[witness[r]] = 1;
 				}
 				free(col->data);
 				free(col->cycle.list);
@@ -384,6 +606,9 @@ uint64 reduce_matrix(msieve_obj *obj, uint32 *nrows,
 
 	if (reduced_cols == 0) {
 		free(counts);
+		free(witness);
+		free(col_id);
+		free(col_bad);
 		*nrows = reduced_rows;
 		*ncols = reduced_cols;
 		return 0;
@@ -416,6 +641,9 @@ uint64 reduce_matrix(msieve_obj *obj, uint32 *nrows,
 	}
 
 	free(counts);
+	free(witness);
+	free(col_id);
+	free(col_bad);
 	*nrows = reduced_rows;
 	*ncols = reduced_cols;
 	return sparse_weight;

@@ -747,9 +747,10 @@ ifdef CUDA_POLY
     endif
 endif
 
-# ifdef CUDA_LA
-#     CFLAGS += -DHAVE_CUDA_LA
-# endif
+ifdef CUDA_LA
+    CFLAGS += -DHAVE_CUDA_LA
+    CUB_ENGINE_ARCH ?= -gencode arch=compute_$(SM),code=sm_$(SM)
+endif
 
 ifeq ($(MPI),1)
     CFLAGS += -DHAVE_MPI
@@ -1277,7 +1278,7 @@ DEPS_SUBDIRS  := $(sort $(dir $(ALL_DEPS)))
 # GPU / PTX objects
 GPU_OBJS :=
 ifdef CUDA_LA
-    GPU_OBJS += lanczos_kernel.ptx
+    GPU_OBJS += lanczos_kernel.ptx cub/spmv_engine.so
 endif
 ifeq ($(CUDA_POLY),1)
     GPU_OBJS += stage1_core.ptx cub/built
@@ -1573,7 +1574,9 @@ stage1_core.ptx: gnfs/poly/stage1/stage1_core_gpu/stage1_core.cu $(NFS_GPU_HDR)
 #	$(NVCC) -arch sm_$(SM) -ptx -o $@ $<
 
 lanczos_kernel.ptx: common/lanczos/gpu/lanczos_kernel.cu
-	$(NVCC) -arch sm_$(SM) -ptx -DVBITS=$(VBITS) -o $@ $<
+	# Build a cubin (loaded via cuModuleLoad) for exact SM compatibility;
+	# PTX emitted by newer toolkits may be rejected by older drivers.
+	$(NVCC) -arch sm_$(SM) -cubin -DVBITS=$(VBITS) -o $@ $<
 
 cuda_ecm$(SM).ptx: $(COMMON_BATCH_GPU_SRCS)
 	$(NVCC) -arch sm_$(SM) -ptx -o $@ $<
@@ -1594,6 +1597,9 @@ else
 	@rm -f cub/collision_engine.so
 endif
 	touch cub/built
+
+cub/spmv_engine.so: cub/spmv_engine.cu cub/spmv_engine.h cub/spmv_format.h
+	$(NVCC) $(CUB_ENGINE_ARCH) --shared -Xcompiler -fPIC -I. -Iinclude -Ims_include -DVBITS=$(VBITS) -O3 -o $@ cub/spmv_engine.cu
 	
 # -----------------------------------------------------------------------------
 # 27. AUTOMATIC DEPENDENCY INCLUSION  (.d files from .deps/)

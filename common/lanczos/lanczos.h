@@ -31,7 +31,7 @@ extern "C" {
 
 #define VWORDS ((VBITS + 63) / 64)
 
-#if VBITS!=64 && VBITS!=128 && VBITS!=256
+#if VBITS!=64 && VBITS!=128 && VBITS!=192 && VBITS!=256 && VBITS!=320 && VBITS!=384 && VBITS!=448 && VBITS!=512
 #error "unsupported VBITS vector size (must be 64, 128, or 256)"
 #endif
 
@@ -41,54 +41,27 @@ typedef struct {
 
 static INLINE v_t v_and(v_t a, v_t b) {
 	v_t res;
-
-	res.w[0] = a.w[0] & b.w[0];
-	#if VWORDS > 1
-	res.w[1] = a.w[1] & b.w[1];
-	#if VWORDS > 2
-	res.w[2] = a.w[2] & b.w[2];
-	#if VWORDS > 3
-	res.w[3] = a.w[3] & b.w[3];
-	#endif
-	#endif
-	#endif
+	int i;
+	for (i = 0; i < VWORDS; i++) res.w[i] = a.w[i] & b.w[i];
 	return res;
 }
 
 static INLINE v_t v_or(v_t a, v_t b) {
 	v_t res;
-
-	res.w[0] = a.w[0] | b.w[0];
-	#if VWORDS > 1
-	res.w[1] = a.w[1] | b.w[1];
-	#if VWORDS > 2
-	res.w[2] = a.w[2] | b.w[2];
-	#if VWORDS > 3
-	res.w[3] = a.w[3] | b.w[3];
-	#endif
-	#endif
-	#endif
+	int i;
+	for (i = 0; i < VWORDS; i++) res.w[i] = a.w[i] | b.w[i];
 	return res;
 }
 
 static INLINE v_t v_xor(v_t a, v_t b) {
 	v_t res;
-
-	res.w[0] = a.w[0] ^ b.w[0];
-	#if VWORDS > 1
-	res.w[1] = a.w[1] ^ b.w[1];
-	#if VWORDS > 2
-	res.w[2] = a.w[2] ^ b.w[2];
-	#if VWORDS > 3
-	res.w[3] = a.w[3] ^ b.w[3];
-	#endif
-	#endif
-	#endif
+	int i;
+	for (i = 0; i < VWORDS; i++) res.w[i] = a.w[i] ^ b.w[i];
 	return res;
 }
 
 static INLINE uint32 v_bitset(v_t a, uint32 bit) {
-	if (a.w[bit / 64] & ((uint64)1 << (bit % 64)))
+	if (a.w[bit >> 6] & ((uint64)1 << (bit & 63)))
 		return 1;
 	return 0;
 }

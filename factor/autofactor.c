@@ -32,6 +32,9 @@ code to the public domain.
 #include "mpz_aprcl.h"
 #include "cmdOptions.h"
 #include <stdint.h>
+#include <errno.h>
+#include <string.h>
+#include <sys/stat.h>
 #include "autofactor.h"
 #include "gmp.h"
 #ifdef HAVE_GMP_ECM
@@ -536,7 +539,7 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 		}
 
 		// don't need the poly anymore.  If this ends up actually going
-		// to snfs, we redo all of the poly formation there.
+		// to snfs, the cached form/lindep results are reused there.
 		if ((snfs_status > 0) && (job.snfs != NULL))
 		{
 			snfs_clear(job.snfs);
@@ -568,6 +571,11 @@ enum job_type_e determine_job_type(fact_obj_t* fobj, int* snfs_equiv_size)
 	{
 		target_job_type = job_siqs;		// only choice if we have no NFS
 	}
+#endif
+
+#ifdef USE_NFS
+	if (target_job_type == job_siqs)
+		snfs_clear_detection_cache(fobj);
 #endif
 
 	return target_job_type;
@@ -2469,6 +2477,7 @@ static void work_snaps_switch(work_snap_list_t* L, fact_obj_t* fobj,
 }
 
 
+
 void factor(fact_obj_t *fobj)
 {
 	//run a varity of factoring algorithms on b.
@@ -2685,9 +2694,60 @@ void factor(fact_obj_t *fobj)
 	}
 
 	// check to see if a nfs job file exists for this input	
-	data = fopen(fobj->nfs_obj.job_infile,"r");
+	fobj->nfs_obj.cado_poly_import = 0;
+	int ignore_nfs_job = 0;
+	if (fobj->nfs_obj.cadoMsieve)
+	{
+		struct stat cado_workdir_stat;
+		fobj->nfs_obj.cado_prefix[0] = '\0';
+		if (stat("cadoWorkdir", &cado_workdir_stat) == 0)
+		{
+			ignore_nfs_job = 1;
+			if (fobj->VFLAG > 0)
+				printf("fac: found CADO work directory, ignoring nfs job file\n");
+			
+			mpz_t g;
+			mpz_init_set(g, b);
+			char* candidate_path = NULL;
+			if (check_cadoWorkdir(g, &candidate_path)) { // match
+				mpz_set(b, g);
+				mpz_set(fobj->N, b);
+				mpz_set(origN, b);
+				mpz_set(copyN, b);
+				nfs_cache_cado_prefix(fobj, candidate_path);
+				if (nfs_poly_file_is_snfs(candidate_path, g, NULL)) {
+					fobj->nfs_obj.snfs = 1;
+					fobj->nfs_obj.gnfs = 0;
+				}
+				copy_file(candidate_path, "nfs.poly"); // so cado can import
+				copy_file(candidate_path, "nfs.job"); // so parse_job_file inside nfs_run succeeds
+				fobj->nfs_obj.cado_poly_import = 1;
+				fobj->nfs_obj.cado_poly_sqside = NEITHER_SPQ;
 
-	if (data != NULL)
+				// override starting point
+				fact_state = state_nfs;
+				override_fact_state = 1;
+
+				// if for some reason nfs doesn't find factors (such as
+				// a user specified time out or -ns, -nc, etc.), 
+				// don't continue ecm-ing, etc.
+				quit_after_sieve_method = 1;
+				free(candidate_path);
+			}
+			else ignore_nfs_job = 0;
+			mpz_clear(g);
+		}
+		else if (errno != ENOENT)
+		{
+			ignore_nfs_job = 1;
+			printf("fac: unable to check CADO work directory: %s; ignoring nfs job file\n",
+				strerror(errno));
+		}
+	}
+
+	data = ignore_nfs_job ? (FILE*)-1 : fopen(fobj->nfs_obj.job_infile,"r");
+
+	if (data != NULL && data != (FILE*)-1)
 	{	
 		char *substr;
 		mpz_t tmpz;
@@ -2708,6 +2768,24 @@ void factor(fact_obj_t *fobj)
             if (fobj->VFLAG > 0)
                 printf("fac: found nfs job file, resuming nfs\n");
 
+			if (fobj->nfs_obj.cadoMsieve)
+			{
+				int sqside;
+				if (ggnfs_to_cado(fobj, tmpz, &sqside))
+				{
+					fobj->nfs_obj.cado_poly_import = 1;
+					fobj->nfs_obj.cado_poly_sqside = sqside;
+					if (nfs_poly_file_is_snfs("nfs.poly", tmpz, NULL)) {
+						fobj->nfs_obj.snfs = 1;
+						fobj->nfs_obj.gnfs = 0;
+					}
+				}
+				else
+				{
+					printf("fac: could not import the saved polynomial; CADO-NFS will select one\n");
+				}
+			}
+
 			// remove any common factor so the input exactly matches
 			// the file
 			mpz_tdiv_q(b, b, g);
@@ -2727,6 +2805,59 @@ void factor(fact_obj_t *fobj)
 		mpz_clear(tmpz);
 		mpz_clear(g);
 		fclose(data);
+	}
+	else if (data == NULL) {
+		data = fopen("nfs.poly", "r");
+		if (data != NULL) {
+			char *substr;
+			mpz_t tmpz;
+			mpz_t g;
+
+			//read in the number from the job file
+			mpz_init(tmpz);
+			mpz_init(g);
+
+			// may not be sufficient, in extreme cases...
+			if (fgets(tmpstr,1024,data) == NULL)
+				strcpy(tmpstr, "n: 0");	// empty savefile: matches no input
+			substr = tmpstr + 2;
+			mpz_set_str(tmpz, substr, 0);	//auto detect the base
+
+			if (resume_check_input_match(tmpz, b, g, fobj->VFLAG))
+			{
+				if (fobj->VFLAG > 0)
+					printf("fac: found nfs.poly file, resuming nfs\n");
+
+				if (fobj->nfs_obj.cadoMsieve)
+				{
+					fobj->nfs_obj.cado_poly_import = 1;
+					fobj->nfs_obj.cado_poly_sqside = NEITHER_SPQ;
+				}
+				if (nfs_poly_file_is_snfs("nfs.poly", tmpz, NULL)) {
+					fobj->nfs_obj.snfs = 1;
+					fobj->nfs_obj.gnfs = 0;
+				}
+
+				// remove any common factor so the input exactly matches
+				// the file
+				mpz_tdiv_q(b, b, g);
+				mpz_set(fobj->N, b);
+				mpz_set(origN, b);
+				mpz_set(copyN, b);
+
+				// override starting point
+				fact_state = state_nfs;
+				override_fact_state = 1;
+
+				// if for some reason nfs doesn't find factors (such as
+				// a user specified time out or -ns, -nc, etc.), 
+				// don't continue ecm-ing, etc.
+				quit_after_sieve_method = 1;
+			}
+			mpz_clear(tmpz);
+			mpz_clear(g);
+			fclose(data);
+		}
 	}
 
 	// Work done (trial division, rho, ECM curves, ...) applies to the number it
@@ -2807,6 +2938,10 @@ void factor(fact_obj_t *fobj)
 					fwork.snfs_equiv_size = 0;
 					fobj->nfs_obj.snfs = 0;
 					fwork.target_job_type = qs_wins ? job_siqs : job_gnfs;
+#ifdef USE_NFS
+					if (qs_wins)
+						snfs_clear_detection_cache(fobj);
+#endif
 				}
 			}
 
@@ -2992,6 +3127,9 @@ void factor(fact_obj_t *fobj)
 
 	if (fobj->refactor_depth == 0)
 	{
+#ifdef USE_NFS
+		snfs_clear_detection_cache(fobj);
+#endif
 		write_factor_json(fobj, &fwork, &start, &stop);
 	}
 

@@ -81,6 +81,8 @@ void snfs_copy_poly(snfs_t *src, snfs_t *dest)
 	dest->form_type = src->form_type;
 	dest->LM = src->LM;
 	dest->cyclo_form = src->cyclo_form;
+	dest->detected_form = src->detected_form;
+	dest->source_id = src->source_id;
 	dest->siever = src->siever;
 
 	for (i=0; i<MAX_POLY_DEGREE + 1; i++)

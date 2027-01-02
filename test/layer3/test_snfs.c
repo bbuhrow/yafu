@@ -289,6 +289,13 @@ static const snfs_case cases[] = {
     { "xyyxf_cyclo42", "105^168+168^105",
       "116828958454431127485239241358684269359134352619682267983198254354987756111412974552694993941108966923531222447507",
       SNFS_XYYXF, ST_POLY, 114, 0, 6, 114.70, 42 },
+    /* cyclotomic quotient: base 118 is outside the old 13..99 brent range */
+    { "brent_quotient_118", "(118^121+1)/(118^11+1)", NULL, SNFS_BRENT, ST_POLY, 225, 0, 5, 227.91, 121 },
+    { "brent_power_residue", "70^95-190^35", NULL, SNFS_H_CUNNINGHAM, ST_POLY, 108, 1, 4, 112.23, 5 },
+    { "brent_power_square_bases", "40^210-210^40", NULL, SNFS_H_CUNNINGHAM, ST_POLY, 115, 3, 4, 118.57, 5 },
+    { "brent_homogeneous_gcd",
+      "94423199644183168316831683168014677444306930693069306930694036200495049504950495049504947400990099009900990099009901",
+      NULL, SNFS_H_CUNNINGHAM, ST_POLY, 117, 0, 4, 117.98, 5 },
 };
 #define NCASES ((int)(sizeof cases / sizeof cases[0]))
 
@@ -383,6 +390,14 @@ static void snfs_case_run(tk_ctx *tk, const snfs_case *c)
         mpz_set(Y0, s->poly->rat.coeff[0]);
         mpz_set(Y1, s->poly->rat.coeff[1]);
         TK_CHECKF(tk, mpz_sgn(Y1) != 0, "%s: Y1 == 0", c->expr);
+        {
+            mpz_t yg;
+            mpz_init(yg);
+            mpz_gcd(yg, Y0, Y1);
+            TK_CHECKF(tk, mpz_cmp_ui(yg, 1) == 0,
+                "%s: rational polynomial coefficients have common factor %Zd", c->expr, yg);
+            mpz_clear(yg);
+        }
         if (mpz_cmp_ui(s->n, 1) > 0)
             TK_CHECKF(tk, ts_common_root(s->n, s->poly->alg.coeff, deg, Y0, Y1),
                 "%s: f and g have no common root mod n", c->expr);
@@ -433,7 +448,7 @@ CASE_FN(18) CASE_FN(19) CASE_FN(20) CASE_FN(21) CASE_FN(22) CASE_FN(23)
 CASE_FN(24) CASE_FN(25) CASE_FN(26) CASE_FN(27) CASE_FN(28) CASE_FN(29)
 CASE_FN(30) CASE_FN(31) CASE_FN(32) CASE_FN(33) CASE_FN(34) CASE_FN(35)
 CASE_FN(36) CASE_FN(37) CASE_FN(38) CASE_FN(39) CASE_FN(40) CASE_FN(41) CASE_FN(42) CASE_FN(43)
-CASE_FN(44)
+CASE_FN(44) CASE_FN(45) CASE_FN(46) CASE_FN(47) CASE_FN(48)
 
 static void t_gnfs_size_estimate(tk_ctx *tk)
 {
@@ -747,7 +762,7 @@ static void t_cli_lindep_snfs_choice(tk_ctx *tk)
     if (!ts_find_bin()) return;
     out = ts_run_input("fib_lll_snfs",
         "factor(" BB_FIB_LLL ")",
-        "-plan none -max_nfs 1 -max_siqs 1 -v -lindep_poly_search 1",
+        "-plan none -max_nfs 1 -max_siqs 1 -v -lindep_poly_search",
         dir, sizeof dir);
     TK_REQUIRE(tk, out != NULL, "could not run yafu");
     if (tk_verbose(tk))
@@ -1146,6 +1161,10 @@ static const tk_test tk__snfs_tests[] = {
     { "cyclo_buildpoly_2", t_case_42, "fast snfs integration cyclotomic" },
     { "cyclo_phi84_10615", t_case_43, "fast snfs integration cyclotomic" },
     { "xyyxf_cyclo42", t_case_44, "fast snfs integration cyclotomic" },
+    { "brent_quotient_118", t_case_45, "fast snfs integration" },
+    { "brent_power_residue", t_case_46, "fast snfs integration" },
+    { "brent_power_square_bases", t_case_47, "fast snfs integration" },
+    { "brent_homogeneous_gcd", t_case_48, "fast snfs integration" },
     { "gnfs_size_estimate", t_gnfs_size_estimate, "fast snfs integration" },
     { "lll_reduction", t_lll_reduction, "lll" },
     { "fibonacci_lll_fallback", t_fibonacci_lll_fallback, "fiblll" },

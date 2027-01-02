@@ -254,7 +254,7 @@ char OptionHelp[NUMOPTIONS][MAXHELPLEN] = {
     "(Integer < 32-bit): vectorized P+/-1: lanes (of 8) that run GMP-ECM P+1 stage 2, 0..8",
     "(Integer < 32-bit): vectorized P+/-1: FFT stage 2 on all 8 lanes, 0 off / 1 on / 2 auto-B2",
     "                  : rho: use the serial 3-polynomial rho instead of the 8-lane vectorized rho (AVX2/AVX512 builds)",
-    "(Integer >= 0)    : Enable the expensive Fibonacci LLL polynomial search when positive",
+    "                  : Enable the expensive Fibonacci LLL polynomial search",
 };
 
 // indication of whether or not an option needs a corresponding argument.
@@ -299,7 +299,7 @@ int needsArg[NUMOPTIONS] = {
     0,             // avxecm_fft
     0, 1, 1,       // novecppm1, vecppm1_stg2, vecppm1_fft
     0,             // novecrho
-    1              // lindep_poly_search
+    0              // lindep_poly_search
 };
 
 // command line option aliases, specified by '--'

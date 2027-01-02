@@ -75,6 +75,8 @@ typedef struct
     enum snfs_form_e form_type;
     int LM;     // 1: M, -1: L, 0: neither
     int cyclo_form; // generated directly from a targeted cyclotomic form
+    int detected_form; // returned by snfs_find_form; snfs_choose_poly may retry all forms
+    int source_id;     // candidate form/state index for aggregated polynomials
 
     mpz_polys_t* poly;
     mpz_t c[MAX_POLY_DEGREE + 1]; // scratch space -- converted to mpz_poly_t
@@ -90,9 +92,13 @@ typedef struct
     int siever;
 } snfs_t;
 
+int check_cadoWorkdir(mpz_ptr target_n, char** candidate_path);
+int nfs_poly_file_is_snfs(const char *filepath, mpz_srcptr n, double *difficulty);
+void nfs_cache_cado_prefix(fact_obj_t *fobj, const char *poly_path);
 /* ============================ interface to nfs factoring ============================ */
 extern void nfs(fact_obj_t* fobj);
 extern snfs_t* snfs_find_form(fact_obj_t* fobj, mpz_t n);
+extern void snfs_clear_detection_cache(fact_obj_t* fobj);
 extern void remove_algebraic_factors(fact_obj_t* fobj, 
     snfs_t* poly, uint64_t* primes, uint64_t num_p, int VFLAG);
 extern int remove_binomial_power_factors(fact_obj_t* fobj, snfs_t* poly, int VFLAG);

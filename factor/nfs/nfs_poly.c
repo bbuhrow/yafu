@@ -250,190 +250,1036 @@ static void get_default_params(double digits, poly_params_t* params,
 
 #define NUM_TIME_LIMITS sizeof(time_limits)/sizeof(time_limits[0])
 
+typedef struct
+{
+	mpz_t n;
+	snfs_t** forms;
+	int nforms;
+	int cap;
+	int normal_checked;
+	int power_checked;
+	snfs_t* power_form;
+	int lindep_checked;
+	mpz_t lindep_scan_n;
+	mpz_t lindep_form_n;
+	snfs_t** lindep_polys;
+	int lindep_npolys;
+} snfs_detect_cache_t;
+
+static snfs_t* snfs_clone_form(const snfs_t* src)
+{
+	snfs_t* dst = (snfs_t*)malloc(sizeof(snfs_t));
+	if (dst == NULL)
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	snfs_init(dst);
+	snfs_copy_poly((snfs_t*)src, dst);
+	dst->valid = src->valid;
+	dst->rank = src->rank;
+	return dst;
+}
+
+static void snfs_lindep_cache_clear(snfs_detect_cache_t* cache)
+{
+	int i;
+
+	if (cache->lindep_polys != NULL)
+	{
+		for (i = 0; i < cache->lindep_npolys; i++)
+		{
+			if (cache->lindep_polys[i] != NULL)
+			{
+				snfs_clear(cache->lindep_polys[i]);
+				free(cache->lindep_polys[i]);
+			}
+		}
+		free(cache->lindep_polys);
+		cache->lindep_polys = NULL;
+	}
+	cache->lindep_npolys = 0;
+	cache->lindep_checked = 0;
+	mpz_set_ui(cache->lindep_scan_n, 0);
+	mpz_set_ui(cache->lindep_form_n, 0);
+}
+
+void snfs_clear_detection_cache(fact_obj_t* fobj)
+{
+	snfs_detect_cache_t* cache;
+	int i;
+
+	if (fobj == NULL)
+		return;
+	cache = (snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+	if (cache == NULL)
+		return;
+
+	if (cache->forms != NULL)
+	{
+		for (i = 0; i < cache->nforms; i++)
+		{
+			if (cache->forms[i] != NULL)
+			{
+				snfs_clear(cache->forms[i]);
+				free(cache->forms[i]);
+			}
+		}
+		free(cache->forms);
+	}
+	if (cache->power_form != NULL)
+	{
+		snfs_clear(cache->power_form);
+		free(cache->power_form);
+	}
+	snfs_lindep_cache_clear(cache);
+	mpz_clear(cache->lindep_scan_n);
+	mpz_clear(cache->lindep_form_n);
+	mpz_clear(cache->n);
+	free(cache);
+	fobj->nfs_obj.snfs_detection_cache = NULL;
+}
+
+static snfs_detect_cache_t* snfs_get_detection_cache(fact_obj_t* fobj, mpz_t n)
+{
+	snfs_detect_cache_t* cache =
+		(snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+
+	if ((cache != NULL) && (mpz_cmp(cache->n, n) == 0))
+		return cache;
+
+	snfs_clear_detection_cache(fobj);
+	cache = (snfs_detect_cache_t*)calloc(1, sizeof(snfs_detect_cache_t));
+	if (cache == NULL)
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	mpz_init_set(cache->n, n);
+	mpz_init(cache->lindep_scan_n);
+	mpz_init(cache->lindep_form_n);
+	fobj->nfs_obj.snfs_detection_cache = cache;
+	return cache;
+}
+
+static int snfs_lindep_cache_matches(snfs_detect_cache_t* cache,
+	mpz_t scan_n, mpz_t form_n)
+{
+	return (cache != NULL) && cache->lindep_checked &&
+		(mpz_cmp(cache->lindep_scan_n, scan_n) == 0) &&
+		(mpz_cmp(cache->lindep_form_n, form_n) == 0);
+}
+
+static int snfs_lindep_cache_has(fact_obj_t* fobj, mpz_t form_n)
+{
+	snfs_detect_cache_t* cache =
+		(snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+	mpz_t scan_n;
+	int hit;
+
+	mpz_init(scan_n);
+	if (fobj->autofact_obj.autofact_active)
+		mpz_set(scan_n, fobj->input_N);
+	else
+		mpz_set(scan_n, form_n);
+	hit = snfs_lindep_cache_matches(cache, scan_n, form_n);
+	mpz_clear(scan_n);
+	return hit;
+}
+
+int snfs_lindep_cache_lookup(fact_obj_t* fobj, mpz_t scan_n, mpz_t form_n,
+	snfs_t** polys_out, int* npolys_out)
+{
+	snfs_detect_cache_t* cache =
+		(snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+	snfs_t* copies;
+	int i;
+
+	*polys_out = NULL;
+	*npolys_out = 0;
+	if (!snfs_lindep_cache_matches(cache, scan_n, form_n))
+		return 0;
+
+	if (cache->lindep_npolys > 0)
+	{
+		copies = (snfs_t*)malloc((size_t)cache->lindep_npolys *
+			sizeof(snfs_t));
+		if (copies == NULL)
+		{
+			printf("out of memory\n");
+			exit(-1);
+		}
+		for (i = 0; i < cache->lindep_npolys; i++)
+		{
+			snfs_init(&copies[i]);
+			snfs_copy_poly(cache->lindep_polys[i], &copies[i]);
+			copies[i].valid = cache->lindep_polys[i]->valid;
+			copies[i].rank = cache->lindep_polys[i]->rank;
+		}
+		*polys_out = copies;
+		*npolys_out = cache->lindep_npolys;
+	}
+	return 1;
+}
+
+void snfs_lindep_cache_store(fact_obj_t* fobj, mpz_t scan_n, mpz_t form_n,
+	snfs_t* polys, int npolys)
+{
+	snfs_detect_cache_t* cache =
+		(snfs_detect_cache_t*)fobj->nfs_obj.snfs_detection_cache;
+	int i;
+
+	if (cache == NULL)
+		cache = snfs_get_detection_cache(fobj, scan_n);
+
+	snfs_lindep_cache_clear(cache);
+	mpz_set(cache->lindep_scan_n, scan_n);
+	mpz_set(cache->lindep_form_n, form_n);
+	if ((npolys <= 0) || (polys == NULL))
+	{
+		cache->lindep_checked = 1;
+		return;
+	}
+
+	cache->lindep_polys = (snfs_t**)calloc((size_t)npolys,
+		sizeof(snfs_t*));
+	if (cache->lindep_polys == NULL)
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	for (i = 0; i < npolys; i++)
+		cache->lindep_polys[i] = snfs_clone_form(&polys[i]);
+	cache->lindep_npolys = npolys;
+	cache->lindep_checked = 1;
+}
+
+static void snfs_detect_normal_forms_cached(fact_obj_t* fobj, mpz_t n,
+	snfs_detect_cache_t* cache);
+static void snfs_detect_power_form_cached(fact_obj_t* fobj, mpz_t n,
+	snfs_detect_cache_t* cache);
+
 snfs_t * snfs_find_form(fact_obj_t *fobj, mpz_t n)
 {
-	snfs_t* poly;
+	snfs_t* poly = NULL;
+	snfs_detect_cache_t* cache;
     struct timeval stopt;	// stop time of this job
     struct timeval startt;	// start time of this job
     double t_time;
 
     gettimeofday(&startt, NULL);
 
-	poly = (snfs_t*)malloc(sizeof(snfs_t));
-	if( !poly )
+	cache = snfs_get_detection_cache(fobj, n);
+	snfs_detect_normal_forms_cached(fobj, n, cache);
+
+	if (cache->nforms > 0)
 	{
-		printf("gen: initial malloc failed\n");
-		exit(-1);
+		poly = snfs_clone_form(cache->forms[0]);
 	}
-	snfs_init(poly);
-
-	if (poly->form_type == SNFS_NONE)
+	else
 	{
-		if (fobj->VFLAG >= 0) printf("nfs: searching for brent special forms...\n");
-
-		find_brent_form(n, poly, fobj->VFLAG, fobj->flogname);
-	}
-
-	if (poly->form_type == SNFS_NONE)
-	{
-		if (fobj->VFLAG >= 0) printf("nfs: searching for homogeneous cunningham special forms...\n");
-		find_hcunn_form(n, poly, fobj->VFLAG, fobj->flogname);
-	}
-
-	if (poly->form_type == SNFS_NONE)
-	{
-		if (fobj->VFLAG >= 0) printf("nfs: searching for XYYXF special forms...\n");
-		find_xyyxf_form(n, poly, fobj->VFLAG, fobj->flogname);
-	}
-
-    if (poly->form_type == SNFS_NONE)
-    {
-        if (fobj->VFLAG >= 0) printf("nfs: searching for direct special forms...\n");
-        find_direct_form(n, poly, fobj->VFLAG, fobj->flogname);
-    }
-
-	if (poly->form_type == SNFS_NONE)
-	{
-		if (fobj->VFLAG >= 0) printf("nfs: searching for lucas/fibonacci special forms...\n");
-		find_lucas_form(n, poly, fobj->VFLAG, fobj->flogname);
+		snfs_detect_power_form_cached(fobj, n, cache);
+		if (cache->power_form != NULL)
+			poly = snfs_clone_form(cache->power_form);
 	}
 
     gettimeofday(&stopt, NULL);
     t_time = ytools_difftime(&startt, &stopt);
 	if (fobj->VFLAG >= 0) printf("nfs: snfs form detection took %lf seconds\n", t_time);
 
-	if (poly->form_type == SNFS_NONE)
+	if (poly == NULL)
 	{
 		if (fobj->VFLAG >= 0) printf("nfs: no built-in special form found\n");
-		
-		snfs_clear(poly);
-		free(poly);
 		return NULL;
 	}
 
+	poly->detected_form = 1;
 	return poly;
 }
 
-int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optimize_poly)
+typedef struct
 {
-	snfs_t* poly, * polys = NULL;
-	int i, npoly, npoly_gen = 0, converted_xyyxf, fibonacci_fallback = 0;
-	FILE *f;
-	nfs_job_t *jobs, *best;
+	mpz_t gmp_n;
+	mpz_t div_n;
+	yfactor_list_t factors;
+	int pref_degree;
+	int alt_degree;
+	int valid;
+} snfs_fobj_state_t;
 
-	if (polyin == NULL)
+static void snfs_state_init(snfs_fobj_state_t* st)
+{
+	mpz_inits(st->gmp_n, st->div_n, NULL);
+	memset(&st->factors, 0, sizeof(st->factors));
+	st->pref_degree = 0;
+	st->alt_degree = 0;
+	st->valid = 0;
+}
+
+static void snfs_factor_list_clone(yfactor_list_t* dst, yfactor_list_t* src)
+{
+	int i;
+
+	memset(dst, 0, sizeof(*dst));
+	mpz_init_set(dst->N, src->N);
+	dst->alloc_factors = (src->alloc_factors > src->num_factors) ?
+		src->alloc_factors : src->num_factors;
+	if (dst->alloc_factors < 1)
+		dst->alloc_factors = 1;
+	dst->num_factors = src->num_factors;
+	dst->total_factors = src->total_factors;
+	dst->aprcl_prove_cutoff = src->aprcl_prove_cutoff;
+	dst->aprcl_display_cutoff = src->aprcl_display_cutoff;
+	dst->factors = (yfactor_t*)xmalloc((size_t)dst->alloc_factors * sizeof(yfactor_t));
+	for (i = 0; i < src->num_factors; i++)
 	{
-		if (fobj->autofact_obj.autofact_active)
+		mpz_init_set(dst->factors[i].factor, src->factors[i].factor);
+		dst->factors[i].count = src->factors[i].count;
+		dst->factors[i].type = src->factors[i].type;
+		dst->factors[i].method = src->factors[i].method;
+		dst->factors[i].curve_num = src->factors[i].curve_num;
+		dst->factors[i].sigma = src->factors[i].sigma;
+		dst->factors[i].tid = src->factors[i].tid;
+		dst->factors[i].vid = src->factors[i].vid;
+	}
+	if ((src->factorization_str != NULL) && (src->str_alloc > 0))
+	{
+		dst->str_alloc = src->str_alloc;
+		dst->factorization_str = (char*)xmalloc((size_t)src->str_alloc);
+		memcpy(dst->factorization_str, src->factorization_str, (size_t)src->str_alloc);
+	}
+	else
+	{
+		dst->factorization_str = NULL;
+		dst->str_alloc = 0;
+	}
+}
+
+static void snfs_state_save(snfs_fobj_state_t* st, fact_obj_t* fobj)
+{
+	if (st->valid)
+	{
+		clear_factor_list(&st->factors);
+		st->valid = 0;
+	}
+	mpz_set(st->gmp_n, fobj->nfs_obj.gmp_n);
+	mpz_set(st->div_n, fobj->div_obj.gmp_n);
+	snfs_factor_list_clone(&st->factors, fobj->factors);
+	st->pref_degree = fobj->nfs_obj.pref_degree;
+	st->alt_degree = fobj->nfs_obj.alt_degree;
+	st->valid = 1;
+}
+
+static void snfs_state_restore(fact_obj_t* fobj, snfs_fobj_state_t* st)
+{
+	yfactor_list_t tmp;
+
+	if (!st->valid)
+		return;
+	mpz_set(fobj->nfs_obj.gmp_n, st->gmp_n);
+	mpz_set(fobj->div_obj.gmp_n, st->div_n);
+	snfs_factor_list_clone(&tmp, &st->factors);
+	clear_factor_list(fobj->factors);
+	*fobj->factors = tmp;
+	fobj->nfs_obj.pref_degree = st->pref_degree;
+	fobj->nfs_obj.alt_degree = st->alt_degree;
+}
+
+static void snfs_state_clear(snfs_fobj_state_t* st)
+{
+	if (st->valid)
+	{
+		clear_factor_list(&st->factors);
+		st->valid = 0;
+	}
+	mpz_clear(st->gmp_n);
+	mpz_clear(st->div_n);
+}
+
+static void snfs_release_states(snfs_fobj_state_t* states, int nstates,
+	snfs_fobj_state_t* initial, int have_initial)
+{
+	int i;
+	if (states != NULL)
+	{
+		for (i = 0; i < nstates; i++)
+			snfs_state_clear(&states[i]);
+		free(states);
+	}
+	if (have_initial)
+		snfs_state_clear(initial);
+}
+
+static int snfs_forms_equal(const snfs_t* a, const snfs_t* b)
+{
+	return (a->form_type == b->form_type) &&
+		(a->exp1 == b->exp1) && (a->exp2 == b->exp2) &&
+		(a->coeff1 == b->coeff1) && (a->coeff2 == b->coeff2) &&
+		(a->cyclo_form == b->cyclo_form) && (a->LM == b->LM) &&
+		(mpz_cmp(a->base1, b->base1) == 0) &&
+		(mpz_cmp(a->base2, b->base2) == 0) &&
+		(mpz_cmp(a->n, b->n) == 0);
+}
+
+static void snfs_add_forms_result(snfs_t*** forms, int* nforms, int* cap,
+	snfs_t* f, int verbose)
+{
+	int i;
+	if (f == NULL)
+		return;
+	if (f->form_type != SNFS_NONE)
+	{
+		for (i = 0; i < *nforms; i++)
 		{
-			// if this is a factor() run, restore the original input.  More
-			// forms are likely to be detected if small factors haven't been removed.
-			poly = snfs_find_form(fobj, fobj->input_N);
+			if (snfs_forms_equal(f, (*forms)[i]))
+			{
+				snfs_clear(f);
+				free(f);
+				return;
+			}
 		}
-		else if (fobj->nfs_obj.snfs)
+		if (*nforms >= *cap)
 		{
-			// this input has been user specified as SNFS
-			poly = snfs_find_form(fobj, fobj->nfs_obj.snfs_fullinput);
+			int newcap = (*cap == 0) ? 8 : (*cap * 2);
+			snfs_t** grown = (snfs_t**)realloc(*forms,
+				(size_t)newcap * sizeof(snfs_t*));
+			if (grown == NULL)
+			{
+				printf("out of memory\n");
+				exit(-1);
+			}
+			*forms = grown;
+			*cap = newcap;
 		}
-		else
+		(*forms)[(*nforms)++] = f;
+		if (verbose > 2)
 		{
-			poly = snfs_find_form(fobj, fobj->nfs_obj.gmp_n);
+			printf("nfs: collected special form type %d exponent %d\\n",
+				(int)f->form_type, f->exp1);
 		}
 	}
 	else
 	{
-		poly = (snfs_t*)malloc(sizeof(snfs_t));
-		snfs_init(poly);
-		snfs_copy_poly(polyin, poly);
-		fibonacci_fallback = polyin->form_type == SNFS_LUCAS &&
-			polyin->exp1 == 0 && polyin->coeff1 == 1 &&
-			polyin->coeff2 == -1;
-		if (fibonacci_fallback && fobj->nfs_obj.lindep_poly_search <= 0)
+		snfs_clear(f);
+		free(f);
+	}
+}
+
+static void snfs_detect_normal_forms_cached(fact_obj_t* fobj, mpz_t n,
+	snfs_detect_cache_t* cache)
+{
+	snfs_t* f;
+
+	if (cache->normal_checked)
+		return;
+	cache->normal_checked = 1;
+
+	if (fobj->VFLAG >= 0) printf("nfs: searching for brent special forms...\n");
+	f = (snfs_t*)malloc(sizeof(snfs_t));
+	snfs_init(f);
+	find_brent_form(n, f, fobj->VFLAG, fobj->flogname);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
+
+	if (fobj->VFLAG >= 0) printf("nfs: searching for homogeneous cunningham special forms...\n");
+	f = (snfs_t*)malloc(sizeof(snfs_t));
+	snfs_init(f);
+	find_hcunn_form(n, f, fobj->VFLAG, fobj->flogname);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
+
+	if (fobj->VFLAG >= 0) printf("nfs: searching for XYYXF special forms...\n");
+	f = (snfs_t*)malloc(sizeof(snfs_t));
+	snfs_init(f);
+	find_xyyxf_form(n, f, fobj->VFLAG, fobj->flogname);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
+
+	if (fobj->VFLAG >= 0) printf("nfs: searching for direct special forms...\n");
+	f = (snfs_t*)malloc(sizeof(snfs_t));
+	snfs_init(f);
+	find_direct_form(n, f, fobj->VFLAG, fobj->flogname);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
+
+	if (fobj->VFLAG >= 0) printf("nfs: searching for lucas/fibonacci special forms...\n");
+	f = (snfs_t*)malloc(sizeof(snfs_t));
+	snfs_init(f);
+	find_lucas_form(n, f, fobj->VFLAG, fobj->flogname);
+	snfs_add_forms_result(&cache->forms, &cache->nforms, &cache->cap, f, fobj->VFLAG);
+}
+
+static void snfs_detect_power_form_cached(fact_obj_t* fobj, mpz_t n,
+	snfs_detect_cache_t* cache)
+{
+	snfs_t* f;
+
+	if (cache->power_checked)
+		return;
+	cache->power_checked = 1;
+
+	if (fobj->VFLAG >= 0) printf("nfs: searching for brent perfect-power special forms...\n");
+	f = (snfs_t*)malloc(sizeof(snfs_t));
+	snfs_init(f);
+	find_brent_power_form(n, f, fobj->VFLAG, fobj->flogname);
+	if (f->form_type != SNFS_NONE)
+		cache->power_form = f;
+	else
+	{
+		snfs_clear(f);
+		free(f);
+	}
+}
+
+static int snfs_collect_forms(fact_obj_t* fobj, mpz_t n, snfs_t*** out_forms)
+{
+	snfs_detect_cache_t* cache;
+	snfs_t** forms = NULL;
+	int i;
+
+	*out_forms = NULL;
+	cache = snfs_get_detection_cache(fobj, n);
+	snfs_detect_normal_forms_cached(fobj, n, cache);
+	if (cache->nforms == 0)
+		return 0;
+
+	forms = (snfs_t**)malloc((size_t)cache->nforms * sizeof(snfs_t*));
+	if (forms == NULL)
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	for (i = 0; i < cache->nforms; i++)
+		forms[i] = snfs_clone_form(cache->forms[i]);
+	*out_forms = forms;
+	return cache->nforms;
+}
+
+// Perfect-power residual detection is deliberately deferred until after the
+// algebraic forms above have been processed: processing those forms triggers
+// cyclotomic algebraic factorization and Aurifeuillian splitting first.
+static int snfs_append_power_form(fact_obj_t* fobj, mpz_t n,
+	snfs_t*** forms, int* nforms, int verbose)
+{
+	snfs_detect_cache_t* cache;
+	snfs_t* f;
+	snfs_t** grown;
+	int i;
+
+	(void)verbose;
+	cache = snfs_get_detection_cache(fobj, n);
+	snfs_detect_power_form_cached(fobj, n, cache);
+	if (cache->power_form == NULL)
+		return 0;
+
+	f = snfs_clone_form(cache->power_form);
+	for (i = 0; i < *nforms; i++)
+	{
+		if (snfs_forms_equal(f, (*forms)[i]))
 		{
-			snfs_clear(poly);
-			free(poly);
-			job->snfs = NULL;
+			snfs_clear(f);
+			free(f);
 			return 0;
 		}
 	}
+	grown = (snfs_t**)realloc(*forms, (size_t)(*nforms + 1) * sizeof(snfs_t*));
+	if (grown == NULL)
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	*forms = grown;
+	(*forms)[(*nforms)++] = f;
+	return 1;
+}
 
+typedef struct
+{
+	mpz_t base;
+	int alpha;
+	int beta;
+	int r;
+	int nopts;
+	int t_opt[2];
+	mpz_t w_opt[2];
+} binomial_atom_t;
+
+static void binomial_atom_add(binomial_atom_t** atoms, int* natoms, int* cap,
+	mpz_t base, int exp, int side)
+{
+	int i;
+	binomial_atom_t* grown;
+
+	if (exp <= 0)
+		return;
+
+	for (i = 0; i < *natoms; i++)
+	{
+		if (mpz_cmp((*atoms)[i].base, base) == 0)
+		{
+			if (side == 0)
+				(*atoms)[i].alpha += exp;
+			else
+				(*atoms)[i].beta += exp;
+			return;
+		}
+	}
+
+	if (*natoms >= *cap)
+	{
+		int newcap = (*cap == 0) ? 8 : (*cap * 2);
+		grown = (binomial_atom_t*)realloc(*atoms,
+			(size_t)newcap * sizeof(binomial_atom_t));
+		if (grown == NULL)
+		{
+			printf("out of memory\n");
+			exit(-1);
+		}
+		*atoms = grown;
+		*cap = newcap;
+	}
+
+	i = (*natoms)++;
+	mpz_init_set((*atoms)[i].base, base);
+	(*atoms)[i].alpha = (side == 0) ? exp : 0;
+	(*atoms)[i].beta = (side == 1) ? exp : 0;
+	(*atoms)[i].r = 0;
+	(*atoms)[i].nopts = 1;
+	(*atoms)[i].t_opt[0] = 0;
+	(*atoms)[i].t_opt[1] = 0;
+	mpz_init_set_ui((*atoms)[i].w_opt[0], 1);
+	mpz_init_set_ui((*atoms)[i].w_opt[1], 1);
+}
+
+static void binomial_factor_remaining(mpz_t rem, int side, int mult,
+	binomial_atom_t** atoms, int* natoms, int* cap)
+{
+	int k, maxk;
+	mpz_t root;
+
+	if (mpz_cmp_ui(rem, 1) <= 0)
+		return;
+
+	if (mpz_probab_prime_p(rem, 15))
+	{
+		binomial_atom_add(atoms, natoms, cap, rem, mult, side);
+		return;
+	}
+
+	if (mpz_perfect_power_p(rem))
+	{
+		maxk = (int)mpz_sizeinbase(rem, 2);
+		if (maxk > 128)
+			maxk = 128;
+		mpz_init(root);
+		for (k = 2; k <= maxk; k++)
+		{
+			if (mpz_root(root, rem, (unsigned long)k))
+			{
+				binomial_factor_remaining(root, side, mult * k,
+					atoms, natoms, cap);
+				mpz_clear(root);
+				return;
+			}
+		}
+		mpz_clear(root);
+	}
+
+	binomial_atom_add(atoms, natoms, cap, rem, mult, side);
+}
+
+static void binomial_factor_mpz(fact_obj_t* fobj, mpz_t n, int side,
+	binomial_atom_t** atoms, int* natoms, int* cap)
+{
+	uint64_t i;
+	mpz_t rem, p;
+
+	if (mpz_cmp_ui(n, 1) <= 0)
+		return;
+
+	mpz_init_set(rem, n);
+	mpz_abs(rem, rem);
+	mpz_init(p);
+
+	for (i = 0; i < fobj->num_p; i++)
+	{
+		uint64_t pv = fobj->primes[i];
+		int e = 0;
+
+		if (pv > 1000000ULL)
+			break;
+		if (mpz_cmp_ui(rem, 1) <= 0)
+			break;
+
+		mpz_set_ui(p, (unsigned long)pv);
+		while (mpz_divisible_p(rem, p))
+		{
+			mpz_divexact(rem, rem, p);
+			e++;
+		}
+		if (e > 0)
+			binomial_atom_add(atoms, natoms, cap, p, e, side);
+	}
+
+	if (mpz_cmp_ui(rem, 1) > 0)
+		binomial_factor_remaining(rem, side, 1, atoms, natoms, cap);
+
+	mpz_clear(p);
+	mpz_clear(rem);
+}
+
+typedef struct
+{
+	int natoms;
+	binomial_atom_t* atoms;
+	int* order;
+	char* choice;
+	char* best_choice;
+	mpz_t best_a;
+	mpz_t best_b;
+	mpz_t best_obj;
+	int found;
+} binomial_search_t;
+
+static void binomial_search_dfs(binomial_search_t* s, int pos,
+	mpz_t cur_a, mpz_t cur_b)
+{
+	int opt;
+	int idx;
+
+	if (pos >= s->natoms)
+	{
+		mpz_t obj;
+		mpz_init(obj);
+		mpz_mul(obj, cur_a, cur_a);
+		mpz_addmul(obj, cur_b, cur_b);
+		if (!s->found || (mpz_cmp(obj, s->best_obj) < 0))
+		{
+			s->found = 1;
+			mpz_set(s->best_a, cur_a);
+			mpz_set(s->best_b, cur_b);
+			mpz_set(s->best_obj, obj);
+			memcpy(s->best_choice, s->choice,
+				(size_t)s->natoms * sizeof(char));
+		}
+		mpz_clear(obj);
+		return;
+	}
+
+	idx = s->order[pos];
+	for (opt = 0; opt < s->atoms[idx].nopts; opt++)
+	{
+		mpz_t next_a, next_b, obj;
+		mpz_inits(next_a, next_b, obj, NULL);
+		mpz_set(next_a, cur_a);
+		mpz_set(next_b, cur_b);
+
+		if (opt == 0)
+			mpz_mul(next_a, next_a, s->atoms[idx].w_opt[0]);
+		else
+			mpz_mul(next_b, next_b, s->atoms[idx].w_opt[1]);
+
+		mpz_mul(obj, next_a, next_a);
+		mpz_addmul(obj, next_b, next_b);
+		if (!s->found || (mpz_cmp(obj, s->best_obj) < 0))
+		{
+			s->choice[idx] = (char)opt;
+			binomial_search_dfs(s, pos + 1, next_a, next_b);
+		}
+		mpz_clears(next_a, next_b, obj, NULL);
+	}
+}
+
+void snfs_optimize_binomial_poly(fact_obj_t* fobj, snfs_t* poly)
+{
+	int d = (int)poly->poly->alg.degree;
+	int i, natoms = 0, cap = 0;
+	int opt, t;
+	mpz_t a, b, common, a0, b0, c_num, c_den, inv, y, tmp;
+	mpz_t g1, g0, gg, skew_num, skew_den;
+	mpz_t old_obj;
+	binomial_atom_t* atoms = NULL;
+	binomial_search_t search;
+	int* order = NULL;
+	char* choice = NULL;
+	char* best_choice = NULL;
+	snfs_t cand;
+	int sign_b;
+
+	if ((d < 2) || (poly->poly->rat.degree != 1) ||
+		(mpz_sgn(poly->poly->rat.coeff[1]) == 0))
+		return;
+
+	if ((mpz_sgn(poly->c[d]) == 0) || (mpz_sgn(poly->c[0]) == 0))
+		return;
+	for (i = 1; i < d; i++)
+		if (mpz_sgn(poly->c[i]) != 0)
+			return;
+
+	if ((mpz_sgn(poly->poly->rat.coeff[1]) == 0) ||
+		(mpz_sgn(poly->poly->rat.coeff[0]) == 0))
+		return;
+
+	mpz_inits(a, b, common, a0, b0, c_num, c_den, inv, y, tmp,
+		g1, g0, gg, skew_num, skew_den, old_obj, NULL);
+
+	mpz_set(a, poly->c[d]);
+	mpz_set(b, poly->c[0]);
+	sign_b = (mpz_sgn(a) < 0) ? -1 : 1;
+	if (mpz_sgn(b) < 0)
+		sign_b = -sign_b;
+	mpz_abs(a, a);
+	mpz_abs(b, b);
+
+	mpz_gcd(common, a, b);
+	mpz_divexact(a0, a, common);
+	mpz_divexact(b0, b, common);
+
+	binomial_factor_mpz(fobj, a0, 0, &atoms, &natoms, &cap);
+	binomial_factor_mpz(fobj, b0, 1, &atoms, &natoms, &cap);
+
+	for (i = 0; i < natoms; i++)
+	{
+		int diff = atoms[i].alpha - atoms[i].beta;
+		int r = diff % d;
+		if (r < 0)
+			r += d;
+		atoms[i].r = r;
+		if (r == 0)
+		{
+			atoms[i].nopts = 1;
+			atoms[i].t_opt[0] = (0 - atoms[i].alpha + atoms[i].beta) / d;
+			atoms[i].t_opt[1] = atoms[i].t_opt[0];
+			mpz_set_ui(atoms[i].w_opt[0], 1);
+			mpz_set_ui(atoms[i].w_opt[1], 1);
+		}
+		else
+		{
+			atoms[i].nopts = 2;
+			mpz_pow_ui(atoms[i].w_opt[0], atoms[i].base, (unsigned long)r);
+			mpz_pow_ui(atoms[i].w_opt[1], atoms[i].base, (unsigned long)(d - r));
+			atoms[i].t_opt[0] = (r - atoms[i].alpha + atoms[i].beta) / d;
+			atoms[i].t_opt[1] = atoms[i].t_opt[0] - 1;
+		}
+	}
+
+	order = (int*)malloc((size_t)(natoms > 0 ? natoms : 1) * sizeof(int));
+	choice = (char*)calloc((size_t)(natoms > 0 ? natoms : 1), sizeof(char));
+	best_choice = (char*)calloc((size_t)(natoms > 0 ? natoms : 1), sizeof(char));
+	if ((order == NULL) || (choice == NULL) || (best_choice == NULL))
+	{
+		printf("out of memory\n");
+		exit(-1);
+	}
+	for (i = 0; i < natoms; i++)
+		order[i] = i;
+	for (i = 0; i < natoms; i++)
+	{
+		int j, bestj = i;
+		size_t bestbits = 0;
+		for (j = i; j < natoms; j++)
+		{
+			size_t bits = mpz_sizeinbase(atoms[order[j]].w_opt[0], 2);
+			size_t bits2 = mpz_sizeinbase(atoms[order[j]].w_opt[1], 2);
+			if (bits2 > bits)
+				bits = bits2;
+			if ((j == i) || (bits > bestbits))
+			{
+				bestbits = bits;
+				bestj = j;
+			}
+		}
+		if (bestj != i)
+		{
+			int tmpidx = order[i];
+			order[i] = order[bestj];
+			order[bestj] = tmpidx;
+		}
+	}
+
+	search.natoms = natoms;
+	search.atoms = atoms;
+	search.order = order;
+	search.choice = choice;
+	search.best_choice = best_choice;
+	mpz_inits(search.best_a, search.best_b, search.best_obj, NULL);
+	search.found = 0;
+
+	mpz_set_ui(a, 1);
+	mpz_set_ui(b, 1);
+	binomial_search_dfs(&search, 0, a, b);
+
+	mpz_set_ui(c_num, 1);
+	mpz_set_ui(c_den, 1);
+	for (i = 0; i < natoms; i++)
+	{
+		opt = (int)best_choice[i];
+		t = atoms[i].t_opt[opt];
+		if (t > 0)
+		{
+			mpz_pow_ui(tmp, atoms[i].base, (unsigned long)t);
+			mpz_mul(c_num, c_num, tmp);
+		}
+		else if (t < 0)
+		{
+			mpz_pow_ui(tmp, atoms[i].base, (unsigned long)(-t));
+			mpz_mul(c_den, c_den, tmp);
+		}
+	}
+
+	// Can we take c = c_num/c_den modulo the input?
+	mpz_gcd(gg, c_num, poly->n);
+	if (mpz_cmp_ui(gg, 1) != 0)
+		goto cleanup;
+
+	mpz_invert(inv, c_num, poly->n);
+	mpz_mul(y, poly->poly->m, c_den);
+	mpz_mod(y, y, poly->n);
+	mpz_mul(y, y, inv);
+	mpz_mod(y, y, poly->n);
+
+	mpz_mul(g1, poly->poly->rat.coeff[1], c_num);
+	mpz_mul(g0, poly->poly->rat.coeff[0], c_den);
+	mpz_gcd(gg, g1, g0);
+	mpz_abs(gg, gg);
+	if (mpz_cmp_ui(gg, 1) > 0)
+	{
+		mpz_divexact(g1, g1, gg);
+		mpz_divexact(g0, g0, gg);
+	}
+	if (mpz_sgn(g1) < 0)
+	{
+		mpz_neg(g1, g1);
+		mpz_neg(g0, g0);
+	}
+
+	mpz_mul(old_obj, poly->c[d], poly->c[d]);
+	mpz_addmul(old_obj, poly->c[0], poly->c[0]);
+	if (mpz_cmp(search.best_obj, old_obj) > 0)
+		goto cleanup;
+
+	snfs_init(&cand);
+	snfs_copy_poly(poly, &cand);
+	for (i = 0; i <= MAX_POLY_DEGREE; i++)
+		mpz_set_ui(cand.c[i], 0);
+	mpz_set(cand.c[d], search.best_a);
+	mpz_set(cand.c[0], search.best_b);
+	if (sign_b < 0)
+		mpz_neg(cand.c[0], cand.c[0]);
+
+	mpz_set(cand.poly->rat.coeff[1], g1);
+	mpz_set(cand.poly->rat.coeff[0], g0);
+	cand.poly->rat.degree = 1;
+	mpz_set(cand.poly->m, y);
+	mpz_set(skew_num, search.best_b);
+	mpz_set(skew_den, search.best_a);
+	cand.poly->skew = pow(fabs(mpz_get_d(skew_num)) /
+		fabs(mpz_get_d(skew_den)), 1.0 / (double)d);
+
+	check_poly(&cand, 999);
+	if (cand.valid)
+	{
+		approx_norms(&cand);
+		if (cand.valid)
+		{
+			snfs_copy_poly(&cand, poly);
+			poly->valid = 1;
+		}
+	}
+	snfs_clear(&cand);
+
+cleanup:
+	for (i = 0; i < natoms; i++)
+	{
+		mpz_clear(atoms[i].base);
+		mpz_clear(atoms[i].w_opt[0]);
+		mpz_clear(atoms[i].w_opt[1]);
+	}
+	free(atoms);
+	free(order);
+	free(choice);
+	free(best_choice);
+	mpz_clears(search.best_a, search.best_b, search.best_obj, NULL);
+	mpz_clears(a, b, common, a0, b0, c_num, c_den, inv, y, tmp,
+		g1, g0, gg, skew_num, skew_den, old_obj, NULL);
+}
+
+static snfs_t* snfs_generate_form_polys(fact_obj_t* fobj, snfs_t* form_in,
+	int fibonacci_fallback, int* npolys_out, int* special_done, int* converted_out)
+{
+	snfs_t* poly;
+	snfs_t* polys = NULL;
+	int npoly = 0;
+	int converted = 0;
+	int i;
+
+	*npolys_out = 0;
+	*special_done = 0;
+	*converted_out = 0;
+
+	poly = (snfs_t*)malloc(sizeof(snfs_t));
 	if (poly == NULL)
 	{
-		if (polyin != NULL)
-		{
-			job->snfs = NULL;
-			return 0;
-		}
-		if (fobj->nfs_obj.lindep_poly_search <= 0 ||
-			(fobj->autofact_obj.autofact_active &&
-			 fobj->autofact_obj.has_snfs_form != SNFS_LUCAS))
-		{
-			job->snfs = NULL;
-			return 0;
-		}
-
-		// Try the general Fibonacci polynomial search only after all existing
-		// special-form detectors have failed.
-		poly = (snfs_t*)malloc(sizeof(snfs_t));
-		if (poly == NULL)
-		{
-			job->snfs = NULL;
-			return 0;
-		}
-		snfs_init(poly);
-		poly->form_type = SNFS_LUCAS;
-		poly->coeff1 = 1;
-		poly->coeff2 = -1;
-		mpz_set(poly->n, fobj->nfs_obj.gmp_n);
-		fibonacci_fallback = 1;
-		if (fobj->VFLAG >= 0)
-			printf("nfs: trying Fibonacci LLL polynomial search\n");
+		printf("out of memory\n");
+		exit(-1);
 	}
+	snfs_init(poly);
+	snfs_copy_poly(form_in, poly);
 
-	converted_xyyxf = 0;
 	if (!fibonacci_fallback)
 	{
 		xyyxf_to_cyclo_form(fobj, poly);
-		converted_xyyxf = xyyxf_to_hcunningham(poly);
+		converted = xyyxf_to_hcunningham(poly);
 
-	// todo: move this and subsequent dealing with primitive factors out of here.  
-	// if the user is calling snfs or nfs and we find primitive factors we should maybe
-	// just report them and exit; ask them to restart with the primitive portion.
-	// if the user is calling factor() then we are in a better position to remove factors
-	// we find and continue down the best path.
-	// AVX-ECM also uses this to help determine if it is better to do special reductions when possible.
-	if (!poly->cyclo_form && remove_binomial_power_factors(fobj, poly, fobj->VFLAG))
-	{
-		// a sum/difference of powers split the input; check what is left
-		if (nfs_check_special_case(fobj) == 1)
+		// Homogeneous binomial forms carry two bases with the same exponent.
+		// Remove a common factor so the rational polynomial is primitive.
+		if ((poly->form_type == SNFS_H_CUNNINGHAM) &&
+			(mpz_cmp_ui(poly->base2, 1) > 0))
 		{
-			job->snfs = NULL;
-			snfs_clear(poly);
-			free(poly);
-			return -2;
+			mpz_t common;
+			mpz_init(common);
+			mpz_gcd(common, poly->base1, poly->base2);
+			if (mpz_cmp_ui(common, 1) > 0)
+			{
+				mpz_divexact(poly->base1, poly->base1, common);
+				mpz_divexact(poly->base2, poly->base2, common);
+			}
+			mpz_clear(common);
+		}
+
+		// todo: move this and subsequent dealing with primitive factors out of here.
+		// if the user is calling snfs or nfs and we find primitive factors we should maybe
+		// just report them and exit; ask them to restart with the primitive portion.
+		// if the user is calling factor() then we are in a better position to remove factors
+		// we find and continue down the best path.
+		// AVX-ECM also uses this to help determine if it is better to do special reductions when possible.
+		if (!poly->cyclo_form && remove_binomial_power_factors(fobj, poly, fobj->VFLAG))
+		{
+			// a sum/difference of powers split the input; check what is left
+			if (nfs_check_special_case(fobj) == 1)
+			{
+				snfs_clear(poly);
+				free(poly);
+				*special_done = 1;
+				return NULL;
+			}
+		}
+
+		if (!poly->cyclo_form && (poly->form_type != SNFS_DIRECT) &&
+			(poly->form_type != SNFS_XYYXF) &&
+			(poly->coeff1 == 1) && (abs(poly->coeff2) == 1))
+		{
+			// see if there are algebraic factors we can remove from the input nfs_obj.gmp_n
+			remove_algebraic_factors(fobj, poly, fobj->primes, fobj->num_p, fobj->VFLAG);
+
+			// check if what we have left still qualifies as NFS
+			if (nfs_check_special_case(fobj) == 1)
+			{
+				snfs_clear(poly);
+				free(poly);
+				*special_done = 1;
+				return NULL;
+			}
 		}
 	}
 
-	if (!poly->cyclo_form && (poly->form_type != SNFS_DIRECT) && (poly->form_type != SNFS_XYYXF) &&
-		(poly->coeff1 == 1) && (abs(poly->coeff2) == 1))
-	{
-		// see if there are algebraic factors we can remove from the input nfs_obj.gmp_n
-		remove_algebraic_factors(fobj, poly, fobj->primes, fobj->num_p, fobj->VFLAG);
-
-		// check if what we have left still qualifies as NFS
-		int result = nfs_check_special_case(fobj);
-
-		if (result == 1)
-		{
-			// finished as a special case
-			job->snfs = NULL;
-			snfs_clear(poly);
-			free(poly);
-			return -2;
-		}
-	}
-	}
-
-	// with the form detected and algebraic factors removed, 
+	// with the form detected and algebraic factors removed,
 	// create a good polynomial.  start by making sure the input number
 	// is the one with any previously found factors removed.
 	mpz_gcd(poly->n, poly->n, fobj->nfs_obj.gmp_n);
@@ -453,13 +1299,13 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 
 	if (mpz_cmp_ui(poly->n, 1) <= 0)
 	{
-		job->snfs = NULL;
 		snfs_clear(poly);
 		free(poly);
-		return -2;
+		*special_done = 1;
+		return NULL;
 	}
 
-	if (fibonacci_fallback)
+	if (fibonacci_fallback || poly->form_type == SNFS_LUCAS)
 	{
 		polys = gen_lucas_poly(fobj, poly, &npoly);
 	}
@@ -467,16 +1313,12 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 	{
 		polys = gen_xyyxf_poly(fobj, poly, &npoly);
 	}
-	else if (poly->form_type == SNFS_LUCAS)
-	{
-		polys = gen_lucas_poly(fobj, poly, &npoly);
-	}
 	else
 	{
 		polys = gen_brent_poly(fobj, poly, &npoly);
 	}
 
-	if (converted_xyyxf)
+	if (converted)
 	{
 		// The H-Cunningham difficulty heuristic assumes small bases.  A converted
 		// XYYXF form can have a large second base, so keep its estimate at least
@@ -488,6 +1330,281 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 				polys[i].difficulty = input_digits;
 		}
 	}
+
+	if (polys != NULL)
+	{
+		for (i = 0; i < npoly; i++)
+			snfs_optimize_binomial_poly(fobj, &polys[i]);
+	}
+
+	snfs_clear(poly);
+	free(poly);
+
+	if ((npoly == 0) && (polys != NULL))
+	{
+		free(polys);
+		polys = NULL;
+	}
+
+	*npolys_out = npoly;
+	*converted_out = converted;
+	return polys;
+}
+
+int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optimize_poly)
+{
+	snfs_t *poly = NULL, *polys = NULL;
+	int i, npoly = 0, npoly_gen = 0, fibonacci_fallback = 0;
+	FILE *f;
+	nfs_job_t *jobs = NULL, *best;
+	snfs_fobj_state_t* states = NULL;
+	int nstates = 0;
+	snfs_fobj_state_t initial_state;
+	int have_initial_state = 0;
+	snfs_t** forms = NULL;
+	int nforms = 0;
+	int power_done = 0;
+	mpz_t detect_n;
+
+	mpz_init(detect_n);
+	snfs_state_init(&initial_state);
+
+	if (polyin == NULL)
+	{
+		if (fobj->autofact_obj.autofact_active)
+		{
+			// if this is a factor() run, restore the original input.  More
+			// forms are likely to be detected if small factors haven't been removed.
+			mpz_set(detect_n, fobj->input_N);
+		}
+		else if (fobj->nfs_obj.snfs)
+		{
+			// this input has been user specified as SNFS
+			mpz_set(detect_n, fobj->nfs_obj.snfs_fullinput);
+		}
+		else
+		{
+			mpz_set(detect_n, fobj->nfs_obj.gmp_n);
+		}
+
+		nforms = snfs_collect_forms(fobj, detect_n, &forms);
+		if (nforms == 0)
+		{
+			snfs_append_power_form(fobj, detect_n, &forms, &nforms, fobj->VFLAG);
+			power_done = 1;
+		}
+
+		if (nforms == 0)
+		{
+			if (fobj->nfs_obj.lindep_poly_search <= 0 ||
+				(fobj->autofact_obj.autofact_active &&
+				 fobj->autofact_obj.has_snfs_form != SNFS_LUCAS))
+			{
+				mpz_clear(detect_n);
+				job->snfs = NULL;
+				return 0;
+			}
+
+			// Try the general Fibonacci polynomial search only after all existing
+			// special-form detectors have failed.
+			poly = (snfs_t*)malloc(sizeof(snfs_t));
+			if (poly == NULL)
+			{
+				mpz_clear(detect_n);
+				job->snfs = NULL;
+				return 0;
+			}
+			snfs_init(poly);
+			poly->form_type = SNFS_LUCAS;
+			poly->coeff1 = 1;
+			poly->coeff2 = -1;
+			mpz_set(poly->n, fobj->nfs_obj.gmp_n);
+			fibonacci_fallback = 1;
+			if ((fobj->VFLAG >= 0) &&
+				!snfs_lindep_cache_has(fobj, fobj->nfs_obj.gmp_n))
+				printf("nfs: trying Fibonacci LLL polynomial search\n");
+		}
+	}
+	else if (polyin->detected_form)
+	{
+		// Re-run all available detectors so that polynomials from every form can
+		// be generated and compared.
+		mpz_set(detect_n, polyin->n);
+		nforms = snfs_collect_forms(fobj, detect_n, &forms);
+		if (nforms == 0)
+		{
+			snfs_append_power_form(fobj, detect_n, &forms, &nforms, fobj->VFLAG);
+			power_done = 1;
+		}
+		if (nforms == 0)
+		{
+			poly = (snfs_t*)malloc(sizeof(snfs_t));
+			snfs_init(poly);
+			snfs_copy_poly(polyin, poly);
+			fibonacci_fallback = 0;
+		}
+	}
+	else
+	{
+		poly = (snfs_t*)malloc(sizeof(snfs_t));
+		snfs_init(poly);
+		snfs_copy_poly(polyin, poly);
+		fibonacci_fallback = polyin->form_type == SNFS_LUCAS &&
+			polyin->exp1 == 0 && polyin->coeff1 == 1 &&
+			polyin->coeff2 == -1;
+		if (fibonacci_fallback && fobj->nfs_obj.lindep_poly_search <= 0)
+		{
+			mpz_clear(detect_n);
+			snfs_clear(poly);
+			free(poly);
+			job->snfs = NULL;
+			return 0;
+		}
+	}
+
+	if (nforms > 0)
+	{
+		int fi;
+		if (fobj->VFLAG >= 0 && nforms > 1)
+			printf("nfs: comparing %d special forms\n", nforms);
+
+		snfs_state_save(&initial_state, fobj);
+		have_initial_state = 1;
+		nstates = nforms + 1; // one extra slot for the deferred perfect-power form
+		states = (snfs_fobj_state_t*)calloc((size_t)nstates, sizeof(snfs_fobj_state_t));
+		if (states == NULL)
+		{
+			printf("out of memory\n");
+			exit(-1);
+		}
+		for (i = 0; i < nstates; i++)
+			snfs_state_init(&states[i]);
+
+		fi = 0;
+		while (fi < nforms || !power_done)
+		{
+			if (!power_done && (fi >= nforms))
+			{
+				power_done = 1;
+				snfs_append_power_form(fobj, detect_n, &forms, &nforms, fobj->VFLAG);
+				if (fi >= nforms)
+					break;
+			}
+			if (fi >= nforms)
+				break;
+			int special_done = 0, converted = 0, f_npoly = 0;
+			snfs_t* f_polys;
+
+			snfs_state_restore(fobj, &initial_state);
+			f_polys = snfs_generate_form_polys(fobj, forms[fi], 0, &f_npoly,
+				&special_done, &converted);
+			snfs_state_save(&states[fi], fobj);
+
+			if (special_done)
+			{
+				snfs_state_restore(fobj, &states[fi]);
+				if (f_polys != NULL)
+					free(f_polys);
+				for (i = 0; i < nforms; i++)
+				{
+					if (forms[i] != NULL)
+					{
+						snfs_clear(forms[i]);
+						free(forms[i]);
+					}
+				}
+				free(forms);
+				snfs_release_states(states, nstates, &initial_state, have_initial_state);
+				mpz_clear(detect_n);
+				job->snfs = NULL;
+				return -2;
+			}
+
+			if ((f_npoly > 0) && (f_polys != NULL))
+			{
+				snfs_t* grown = (snfs_t*)realloc(polys,
+					(size_t)(npoly + f_npoly) * sizeof(snfs_t));
+				if (grown == NULL)
+				{
+					printf("out of memory\n");
+					exit(-1);
+				}
+				polys = grown;
+				for (i = 0; i < f_npoly; i++)
+				{
+					polys[npoly + i] = f_polys[i];
+					polys[npoly + i].source_id = fi;
+				}
+				npoly += f_npoly;
+				free(f_polys);
+			}
+			else if (f_polys != NULL)
+			{
+				free(f_polys);
+			}
+			fi++;
+		}
+
+		for (i = 0; i < nforms; i++)
+		{
+			if (forms[i] != NULL)
+			{
+				snfs_clear(forms[i]);
+				free(forms[i]);
+			}
+		}
+		free(forms);
+		forms = NULL;
+		nforms = 0;
+
+		if (npoly == 0)
+		{
+			snfs_state_restore(fobj, &initial_state);
+			snfs_release_states(states, nstates, &initial_state, have_initial_state);
+			states = NULL;
+			have_initial_state = 0;
+			mpz_clear(detect_n);
+			job->snfs = NULL;
+			if (fobj->VFLAG >= 0)
+				printf("nfs: no snfs polynomial with small coefficients found\n");
+			return 0;
+		}
+	}
+	else
+	{
+		int special_done = 0, converted = 0;
+		polys = snfs_generate_form_polys(fobj, poly, fibonacci_fallback,
+			&npoly, &special_done, &converted);
+		if (special_done)
+		{
+			if (poly != NULL)
+			{
+				snfs_clear(poly);
+				free(poly);
+			}
+			mpz_clear(detect_n);
+			job->snfs = NULL;
+			return -2;
+		}
+		if (poly != NULL)
+		{
+			snfs_clear(poly);
+			free(poly);
+			poly = NULL;
+		}
+		if (npoly == 0)
+		{
+			if (polys != NULL)
+				free(polys);
+			mpz_clear(detect_n);
+			job->snfs = NULL;
+			if (fobj->VFLAG >= 0)
+				printf("nfs: no snfs polynomial with small coefficients found\n");
+			return 0;
+		}
+	}
+	poly = NULL;
+	mpz_clear(detect_n);
 
 	// everything generated is cleared at the end, whatever survives the
 	// degree filter and the ranking.
@@ -510,8 +1627,16 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 	if (npoly == 0)
 	{
 		job->snfs = NULL;
-		snfs_clear(poly);
-		free(poly);
+		if (poly != NULL)
+		{
+			snfs_clear(poly);
+			free(poly);
+		}
+		if (have_initial_state)
+			snfs_state_restore(fobj, &initial_state);
+		snfs_release_states(states, nstates, &initial_state, have_initial_state);
+		states = NULL;
+		have_initial_state = 0;
 
 		if (fobj->VFLAG >= 0)
 		{
@@ -547,6 +1672,11 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
         npoly = snfs_rank_polys(fobj, polys, npoly);
     }
 
+	if (states != NULL)
+	{
+		snfs_state_restore(fobj, &states[polys[0].source_id]);
+	}
+
 	if (!optimize_poly)
 	{
 		// autofactor sometimes just wants to know if this could be an snfs job,
@@ -564,9 +1694,15 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 		{
 			snfs_clear(&polys[i]);
 		}
-		snfs_clear(poly);
-		free(poly);
+		if (poly != NULL)
+		{
+			snfs_clear(poly);
+			free(poly);
+		}
 		free(polys);
+		snfs_release_states(states, nstates, &initial_state, have_initial_state);
+		states = NULL;
+		have_initial_state = 0;
 
 		return 1;
 	}
@@ -678,10 +1814,16 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 			{
 				snfs_clear(&polys[i]);
 			}
-			snfs_clear(poly);
-			free(poly);
+			if (poly != NULL)
+			{
+				snfs_clear(poly);
+				free(poly);
+			}
 			free(polys);
 			free(jobs);
+			snfs_release_states(states, nstates, &initial_state, have_initial_state);
+			states = NULL;
+			have_initial_state = 0;
 
             return -1;
         }
@@ -689,6 +1831,11 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 
 	// return best job, which contains the best poly
 	best = snfs_test_sieve(fobj, polys, npoly, jobs, 0);
+
+	if ((states != NULL) && (best != NULL) && (best->snfs != NULL))
+	{
+		snfs_state_restore(fobj, &states[best->snfs->source_id]);
+	}
 
 	if (fobj->VFLAG > 0)
 	{
@@ -771,15 +1918,20 @@ int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t* polyin, int optim
 	// also create a .fb file
 	ggnfs_to_msieve(fobj, job);
 
-cleanup:
     for (i = 0; i < npoly_gen; i++)
     {
         snfs_clear(&polys[i]);
     }
-	snfs_clear(poly);
-	free(poly);
+	if (poly != NULL)
+	{
+		snfs_clear(poly);
+		free(poly);
+	}
 	free(polys);
 	free(jobs);
+	snfs_release_states(states, nstates, &initial_state, have_initial_state);
+	states = NULL;
+	have_initial_state = 0;
 
 	return npoly;
 }

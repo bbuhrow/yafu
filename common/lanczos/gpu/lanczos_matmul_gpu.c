@@ -15,6 +15,10 @@ $Id$
 #include "lanczos_gpu.h"
 #include "lanczos_gpu_core.h"
 
+#if !defined(_WIN32) && !defined(_WIN64)
+#include <unistd.h>
+#endif
+
 static const char * gpu_kernel_names[] = 
 {
 	"lanczos_kernel_mask",
@@ -134,10 +138,7 @@ static void copy_dense(packed_matrix_t *p)
 			CUDA_TRY(cuMemcpy(d->dense_blocks[i],
 				(CUdeviceptr) tmp,
 				ncols * sizeof(v_t)))
-			CUDA_TRY(cuMemAdvise(d->dense_blocks[i],
-				ncols * sizeof(v_t),
-				CU_MEM_ADVISE_SET_READ_MOSTLY,
-				d->gpu_info->device_handle))
+	/* memadvise disabled */
 		} else {
 			/* CUDA_TRY(allocateCompressible((void **)&d->dense_blocks[i], ncols * sizeof(v_t), 1)) */
 			CUDA_TRY(cuMemAlloc(&d->dense_blocks[i],
@@ -421,10 +422,7 @@ static void pack_matrix_block(gpudata_t *d, block_row_t *b,
 		CUDA_TRY(cuMemcpy(b->col_entries,
 				(CUdeviceptr) col_entries,
 				num_entries * sizeof(uint32)))
-		CUDA_TRY(cuMemAdvise(b->col_entries,
-				num_entries * sizeof(uint32),
-				CU_MEM_ADVISE_SET_READ_MOSTLY,
-				d->gpu_info->device_handle))
+		/* memadvise disabled */
 
 		CUDA_TRY(cuMemAllocManaged(&b->row_entries,
 				(num_rows + 1) * sizeof(uint32),
@@ -432,10 +430,7 @@ static void pack_matrix_block(gpudata_t *d, block_row_t *b,
 		CUDA_TRY(cuMemcpy(b->row_entries,
 				(CUdeviceptr) row_entries,
 				(num_rows + 1) * sizeof(uint32)))
-		CUDA_TRY(cuMemAdvise(b->row_entries,
-				(num_rows + 1) * sizeof(uint32),
-				CU_MEM_ADVISE_SET_READ_MOSTLY,
-				d->gpu_info->device_handle))
+		/* memadvise disabled */
 	} else {
 		/* CUDA_TRY(allocateCompressible((void **)&b->col_entries, num_entries * sizeof(uint32), 1)) */
 		CUDA_TRY(cuMemAlloc(&b->col_entries,
@@ -496,7 +491,7 @@ static void gpu_matrix_init(packed_matrix_t *p) {
 		num_entries = extract_block(p->unpacked_cols,
 					0, p->nrows,
 					start_col, p->ncols,
-				 	p->block_nnz,
+				 	(uint32)1750000000,
 					&blocksize,
 					&entries,
 					&num_entries_alloc);
@@ -532,7 +527,7 @@ static void gpu_matrix_init(packed_matrix_t *p) {
 	/* handle the transpose of the matrix */
 
 	/* First rows are heavy so suggest a small initial blocksize */
-	blocksize = p->block_nnz / 10000;
+	blocksize = 175000;
 	while (start_row < p->nrows) {
 
 		block_row_t *b;
@@ -542,7 +537,7 @@ static void gpu_matrix_init(packed_matrix_t *p) {
 					start_row,
 					p->nrows,
 					0, p->ncols,
-					p->block_nnz,
+					(uint32)1750000000,
 					p->num_dense_rows,
 					&blocksize,
 					&entries,
@@ -643,7 +638,50 @@ load_spmv_engine(msieve_obj *obj, gpudata_t *d)
 
 	d->spmv_engine_handle = load_dynamic_lib(libname);
 	if (d->spmv_engine_handle == NULL) {
-		printf("error: failed to load GPU matrix multiply engine\n");
+		/* try common fallback locations */
+		const char *fallbacks[] = {
+			"./spmv_engine.so",
+			"spmv_engine.so",
+			"./cub/spmv_engine.so",
+			"cub/spmv_engine.so",
+			NULL
+		};
+		char exe_lib[1024];
+		int fi;
+		for (fi = 0; fallbacks[fi] != NULL; fi++) {
+			if (strcmp(libname, fallbacks[fi]) == 0)
+				continue;
+			d->spmv_engine_handle = load_dynamic_lib(fallbacks[fi]);
+			if (d->spmv_engine_handle != NULL) {
+				printf("loaded GPU matrix multiply engine from %s\n", fallbacks[fi]);
+				break;
+			}
+		}
+#if !defined(_WIN32) && !defined(_WIN64)
+		if (d->spmv_engine_handle == NULL) {
+			char exe[1024];
+			ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+			if (len > 0) {
+				char *slash;
+				exe[len] = 0;
+				slash = strrchr(exe, '/');
+				if (slash != NULL) {
+					*slash = 0;
+					sprintf(exe_lib, "%s/spmv_engine.so", exe);
+					d->spmv_engine_handle = load_dynamic_lib(exe_lib);
+					if (d->spmv_engine_handle == NULL) {
+						sprintf(exe_lib, "%s/cub/spmv_engine.so", exe);
+						d->spmv_engine_handle = load_dynamic_lib(exe_lib);
+					}
+					if (d->spmv_engine_handle != NULL)
+						printf("loaded GPU matrix multiply engine from %s\n", exe_lib);
+				}
+			}
+		}
+#endif
+	}
+	if (d->spmv_engine_handle == NULL) {
+		printf("error: failed to load GPU matrix multiply engine (tried %s and fallbacks)\n", libname);
 		exit(-1);
 	}
 
@@ -705,9 +743,17 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 
 	/* initialize context */
 
+#if CUDA_VERSION >= 13000
+	{
+		CUctxCreateParams params;
+		memset(&params, 0, sizeof(params));
+		CUDA_TRY(cuCtxCreate(&d->gpu_context, &params, CU_CTX_SCHED_BLOCKING_SYNC, d->gpu_info->device_handle))
+	}
+#else
 	CUDA_TRY(cuCtxCreate(&d->gpu_context,
 			CU_CTX_SCHED_BLOCKING_SYNC,
 			d->gpu_info->device_handle))
+#endif
 
 	/* CUDA_TRY(cuDevicePrimaryCtxRetain(&d->gpu_context,
 			d->gpu_info->device_handle)) */
@@ -721,7 +767,47 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 
 	/* load kernels */
 
-	CUDA_TRY(cuModuleLoad(&d->gpu_module, "lanczos_kernel.ptx"))
+	{
+		CUresult mod_status;
+		const char *ptx_candidates[4];
+		int n_ptx = 0;
+		char exe_ptx[1024];
+		char exe_ptx_cub[1024];
+
+		ptx_candidates[n_ptx++] = "lanczos_kernel.ptx";
+		ptx_candidates[n_ptx++] = "cub/lanczos_kernel.ptx";
+#if !defined(_WIN32) && !defined(_WIN64)
+		{
+			char exe[1024];
+			ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+			if (len > 0) {
+				char *slash;
+				exe[len] = 0;
+				slash = strrchr(exe, '/');
+				if (slash != NULL) {
+					*slash = 0;
+					sprintf(exe_ptx, "%s/lanczos_kernel.ptx", exe);
+					sprintf(exe_ptx_cub, "%s/cub/lanczos_kernel.ptx", exe);
+					ptx_candidates[n_ptx++] = exe_ptx;
+					ptx_candidates[n_ptx++] = exe_ptx_cub;
+				}
+			}
+		}
+#endif
+		mod_status = CUDA_ERROR_FILE_NOT_FOUND;
+		for (i = 0; i < (uint32)n_ptx; i++) {
+			mod_status = cuModuleLoad(&d->gpu_module, ptx_candidates[i]);
+			if (mod_status == CUDA_SUCCESS) {
+				if (i > 0)
+					printf("loaded Lanczos GPU kernel from %s\n", ptx_candidates[i]);
+				break;
+			}
+		}
+		if (mod_status != CUDA_SUCCESS) {
+			cuGetErrorMessageLA(mod_status, __LINE__);
+			exit(-1);
+		}
+	}
 
 	d->launch = (gpu_launch_la_t *)xmalloc(NUM_GPU_FUNCTIONS *
 				sizeof(gpu_launch_la_t));
@@ -740,17 +826,8 @@ void matrix_extra_init(msieve_obj *obj, packed_matrix_t *p,
 
 	CUDA_TRY(cuMemAlloc(&d->gpu_scratch, VBITS * sizeof(v_t)))
 
-	/* Set preferred nonzeros per matrix block */
-
-	p->block_nnz = 1750000000;
-	if (obj->nfs_args != NULL) {
-		const char *tmp;
-		tmp = strstr(obj->nfs_args, "block_nnz=");
-		if (tmp != NULL) p->block_nnz = (uint32)atoi(tmp + 10);
-		if (p->block_nnz < 100000) p->block_nnz = 100000;
-		if (p->block_nnz > 1750000000) p->block_nnz = 1750000000; 
-	}
-	printf("Nonzeros per block: %u\n", p->block_nnz);
+	/* Set preferred nonzeros per matrix block (fixed for YAFU port) */
+	printf("Nonzeros per block: %u\n", (uint32)1750000000);
 
 	/* should we used CUDA managed memory to store the matrix */
 
@@ -813,14 +890,7 @@ static void mul_packed_gpu(packed_matrix_t *p,
 		block_row_t *blk = d->block_rows + i;
 		spmv_data_t spmv_data;
 
-		if (d->use_cudamanaged == 2) {
-			CUDA_TRY(cuMemPrefetchAsync(blk->col_entries,
-				blk->num_col_entries * sizeof(uint32),
-				d->gpu_info->device_handle, 0))
-			CUDA_TRY(cuMemPrefetchAsync(blk->row_entries,
-				(blk->num_rows + 1) * sizeof(uint32),
-				d->gpu_info->device_handle, 0))
-		}
+		/* prefetch disabled for CUDA 13 compatibility */
 		spmv_data.num_rows = blk->num_rows;
 		spmv_data.num_cols = blk->num_cols;
 		spmv_data.num_col_entries = blk->num_col_entries;
@@ -837,11 +907,7 @@ static void mul_packed_gpu(packed_matrix_t *p,
 	/* handle dense rows */
 
 	for (i = 0; i < (p->num_dense_rows + VBITS - 1) / VBITS; i++) {
-		if (d->use_cudamanaged == 2) {
-			CUDA_TRY(cuMemPrefetchAsync(d->dense_blocks[i],
-				p->ncols * sizeof(v_t),
-				d->gpu_info->device_handle, 0))
-		}
+		/* prefetch disabled for CUDA 13 compatibility */
 		mul_BxN_NxB_gpu(p, 
 			d->dense_blocks[i], 
 			x->gpu_vec, 
@@ -868,14 +934,7 @@ static void mul_packed_trans_gpu(packed_matrix_t *p,
 		block_row_t *blk = d->trans_block_rows + i;
 		spmv_data_t spmv_data;
 
-		if (d->use_cudamanaged == 2) {
-			CUDA_TRY(cuMemPrefetchAsync(blk->col_entries,
-				blk->num_col_entries * sizeof(uint32),
-				d->gpu_info->device_handle, 0))
-			CUDA_TRY(cuMemPrefetchAsync(blk->row_entries,
-				(blk->num_rows + 1) * sizeof(uint32),
-				d->gpu_info->device_handle, 0))
-		}
+		/* prefetch disabled for CUDA 13 compatibility */
 		spmv_data.num_rows = blk->num_rows;
 		spmv_data.num_cols = blk->num_cols;
 		spmv_data.num_col_entries = blk->num_col_entries;
@@ -892,11 +951,7 @@ static void mul_packed_trans_gpu(packed_matrix_t *p,
 	/* handle dense rows */
 
 	for (i = 0; i < (p->num_dense_rows + VBITS - 1) / VBITS; i++) {
-		if (d->use_cudamanaged == 2) {
-			CUDA_TRY(cuMemPrefetchAsync(d->dense_blocks[i],
-				p->ncols * sizeof(v_t),
-				d->gpu_info->device_handle, 0))
-		}
+		/* prefetch disabled for CUDA 13 compatibility */
 		mul_NxB_BxB_acc_gpu(p,
 			d->dense_blocks[i],
 			(CUdeviceptr)((v_t *)x->gpu_vec + VBITS * i),

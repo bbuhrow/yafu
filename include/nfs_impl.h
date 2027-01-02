@@ -228,6 +228,7 @@ void* batch_launcher(void* ptr);
 double find_best_msieve_poly(fact_obj_t* fobj, nfs_job_t* job, char *jobfile_name, int write_jobfile);
 void msieve_to_ggnfs(fact_obj_t* fobj, nfs_job_t* job);
 void ggnfs_to_msieve(fact_obj_t* fobj, nfs_job_t* job);
+int ggnfs_to_cado(fact_obj_t* fobj, mpz_srcptr expected_n, int* sqside);
 int get_ggnfs_params(fact_obj_t* fobj, nfs_job_t* job);
 int check_for_sievers(fact_obj_t* fobj, int revert_to_siqs);
 void nfs_set_sievername(fact_obj_t * fobj, nfs_job_t * job);
@@ -284,14 +285,20 @@ int cyclo_eval_homogeneous(mpz_t result, int index, mpz_t a, mpz_t b);
 int cyclo_build_homogeneous_pair(mpz_t n, int index, mpz_t a,
     mpz_t b, snfs_t* form);
 int find_brent_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
+int find_brent_power_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 int xyyxf_to_cyclo_form(fact_obj_t* fobj, snfs_t* form);
 void find_hcunn_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 void find_xyyxf_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 void find_direct_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 void find_lucas_form(mpz_t n, snfs_t* form, int verbose, char* flogname);
 snfs_t* gen_brent_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys); // the workhorse
+void snfs_optimize_binomial_poly(fact_obj_t* fobj, snfs_t* poly);
 snfs_t* gen_xyyxf_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys);
 snfs_t* gen_lucas_poly(fact_obj_t* fobj, snfs_t* poly, int* npolys);
+int snfs_lindep_cache_lookup(fact_obj_t* fobj, mpz_t scan_n, mpz_t form_n,
+    snfs_t** polys_out, int* npolys_out);
+void snfs_lindep_cache_store(fact_obj_t* fobj, mpz_t scan_n, mpz_t form_n,
+    snfs_t* polys, int npolys);
 int snfs_choose_poly(fact_obj_t* fobj, nfs_job_t* job, snfs_t *polyin, int optimize_poly);
 void check_poly(snfs_t* poly, int VFLAG);
 void compute_difficulty_from_poly(snfs_t* poly, int VFLAG);
@@ -335,4 +342,3 @@ extern double ggnfs_table_Gimarel[GGNFS_TABLE_ROWS_NEW][GGNFS_TABLE_COLS_NEW];
 
 
 #endif
-

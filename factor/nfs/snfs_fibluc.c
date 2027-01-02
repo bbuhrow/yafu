@@ -987,6 +987,17 @@ static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, mpz_t search_n,
 		if (mpz_cmp_ui(gcd, 1) != 0)
 			continue;
 
+		mpz_set_ui(gcd, 0);
+		for (i = 1; i < rows; i++)
+			mpz_gcd(gcd, gcd, row[i]);
+		if (mpz_sgn(gcd) == 0)
+			continue;
+		if (mpz_cmp_ui(gcd, 1) != 0)
+		{
+			for (i = 1; i < rows; i++)
+				mpz_divexact(row[i], row[i], gcd);
+		}
+
 		mpz_set_ui(relation_norm, 0);
 		for (i = 1; i < rows; i++)
 			mpz_addmul(relation_norm, row[i], row[i]);
@@ -995,7 +1006,7 @@ static int luc_lll_candidate(fact_obj_t* fobj, snfs_t* form, mpz_t search_n,
 		if (mpz_cmp_ui(relation_norm, (degree + 1) * (uint64_t)pow(mpz_sizeinbase(form->n, 2), 2)) > 0)
 			continue;
 		if (!luc_lll_irreducible(row + 1, degree) ||
-			!mpz_invert(inverse, b, search_n))
+			!mpz_invert(inverse, b, form->n))
 			continue;
 
 		snfs_copy_poly(form, candidate);
@@ -1256,7 +1267,28 @@ static snfs_t* gen_lucas_lll_poly_internal(fact_obj_t* fobj, snfs_t* form,
 static snfs_t* gen_lucas_lll_poly(fact_obj_t* fobj, snfs_t* form,
 	int* npolys)
 {
-	return gen_lucas_lll_poly_internal(fobj, form, form->n, npolys, 1);
+	snfs_t* cached = NULL;
+	snfs_t* result;
+	mpz_t scan_n;
+	int ncached = 0;
+
+	mpz_init(scan_n);
+	if (fobj->autofact_obj.autofact_active)
+		mpz_set(scan_n, fobj->input_N);
+	else
+		mpz_set(scan_n, form->n);
+
+	if (snfs_lindep_cache_lookup(fobj, scan_n, form->n, &cached, &ncached))
+	{
+		mpz_clear(scan_n);
+		*npolys = ncached;
+		return cached;
+	}
+
+	result = gen_lucas_lll_poly_internal(fobj, form, form->n, npolys, 1);
+	snfs_lindep_cache_store(fobj, scan_n, form->n, result, *npolys);
+	mpz_clear(scan_n);
+	return result;
 }
 
 // Polynomial for one Aurifeuillian half of L(5k), k odd (see luc_aurif_split):

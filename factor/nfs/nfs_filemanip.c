@@ -1061,6 +1061,207 @@ void ggnfs_to_msieve(fact_obj_t *fobj, nfs_job_t *job)
 	return;
 }
 
+static int parse_cado_integer(const char *text, char *value, size_t value_size)
+{
+	char token[GSTR_MAXSIZE];
+	size_t len;
+	mpz_t parsed;
+	int valid;
+
+	while (*text == ' ' || *text == '\t')
+		text++;
+	len = strcspn(text, " \t\r\n");
+	if (len == 0 || len >= sizeof(token) || len >= value_size)
+		return 0;
+	memcpy(token, text, len);
+	token[len] = '\0';
+
+	mpz_init(parsed);
+	valid = mpz_set_str(parsed, token, 10) == 0;
+	if (valid)
+		mpz_get_str(value, 10, parsed);
+	mpz_clear(parsed);
+	return valid;
+}
+
+int ggnfs_to_cado(fact_obj_t *fobj, mpz_srcptr expected_n, int *sqside)
+{
+	FILE *in, *out = NULL;
+	char line[GSTR_MAXSIZE];
+	char n_value[GSTR_MAXSIZE] = "";
+	char skew_value[GSTR_MAXSIZE] = "";
+	char c_values[MAX_POLY_DEGREE + 1][GSTR_MAXSIZE] = {{0}};
+	char y_values[2][GSTR_MAXSIZE] = {{0}};
+	char m_value[GSTR_MAXSIZE] = "";
+	int have_y[2] = {0};
+	int have_n = 0, have_skew = 0, have_m = 0;
+	int degree = -1;
+	int side = ALGEBRAIC_SPQ;
+	int ok = 0;
+	int valid_poly = 0;
+	mpz_t parsed, negative_m;
+	char *end;
+
+	in = fopen(fobj->nfs_obj.job_infile, "r");
+	if (in == NULL)
+	{
+		printf("nfs: unable to open %s for CADO polynomial conversion: %s\n",
+			fobj->nfs_obj.job_infile, strerror(errno));
+		return 0;
+	}
+
+	mpz_init(parsed);
+	mpz_init(negative_m);
+	while (fgets(line, sizeof(line), in) != NULL)
+	{
+		char *key = line;
+		char *value;
+		char *colon;
+		size_t key_len;
+
+		while (*key == ' ' || *key == '\t')
+			key++;
+		if (*key == '#')
+		{
+			if (strstr(key, "rational") != NULL)
+				side = RATIONAL_SPQ;
+			else if (strstr(key, "algebraic") != NULL)
+				side = ALGEBRAIC_SPQ;
+			continue;
+		}
+
+		colon = strchr(key, ':');
+		if (colon == NULL)
+			continue;
+		key_len = (size_t)(colon - key);
+		while (key_len > 0 && (key[key_len - 1] == ' ' || key[key_len - 1] == '\t'))
+			key_len--;
+		key[key_len] = '\0';
+		value = colon + 1;
+
+		if (strcmp(key, "n") == 0)
+		{
+			if (!parse_cado_integer(value, n_value, sizeof(n_value)) ||
+				mpz_set_str(parsed, n_value, 10) != 0 ||
+				mpz_cmp(parsed, expected_n) != 0)
+				goto done;
+			have_n = 1;
+		}
+		else if (strcmp(key, "skew") == 0)
+		{
+			while (*value == ' ' || *value == '\t')
+				value++;
+			size_t len = strcspn(value, " \t\r\n");
+			if (len == 0 || len >= sizeof(skew_value))
+				goto done;
+			memcpy(skew_value, value, len);
+			skew_value[len] = '\0';
+			double skew = strtod(skew_value, &end);
+			if (*end != '\0' || !isfinite(skew) || skew <= 0.0)
+				goto done;
+			have_skew = 1;
+		}
+		else if (key[0] == 'c')
+		{
+			char *digit_end;
+			long coeff = strtol(key + 1, &digit_end, 10);
+			if (digit_end == key + 1 || *digit_end != '\0' ||
+				coeff < 0 || coeff > MAX_POLY_DEGREE ||
+				!parse_cado_integer(value, c_values[coeff], sizeof(c_values[coeff])))
+				goto done;
+			if (mpz_set_str(parsed, c_values[coeff], 10) != 0)
+				goto done;
+			if (mpz_sgn(parsed) != 0 && coeff > degree)
+				degree = (int)coeff;
+		}
+		else if (strcmp(key, "Y0") == 0 || strcmp(key, "Y1") == 0)
+		{
+			int index = key[1] - '0';
+			if (!parse_cado_integer(value, y_values[index], sizeof(y_values[index])))
+				goto done;
+			have_y[index] = 1;
+		}
+		else if (strcmp(key, "m") == 0)
+		{
+			if (!parse_cado_integer(value, m_value, sizeof(m_value)))
+				goto done;
+			have_m = 1;
+		}
+		else if (strcmp(key, "type") == 0)
+		{
+			if (strstr(value, "snfs") != NULL)
+			{
+				fobj->nfs_obj.snfs = 1;
+				fobj->nfs_obj.gnfs = 0;
+			}
+			else if (strstr(value, "gnfs") != NULL)
+			{
+				fobj->nfs_obj.gnfs = 1;
+				fobj->nfs_obj.snfs = 0;
+			}
+		}
+	}
+	if (ferror(in) || !have_n || !have_skew || degree < 1 ||
+		(!have_m && !(have_y[0] && have_y[1])))
+		goto done;
+
+	if (have_m && !(have_y[0] && have_y[1]))
+	{
+		mpz_set_str(negative_m, m_value, 10);
+		mpz_neg(negative_m, negative_m);
+		mpz_get_str(y_values[0], 10, negative_m);
+		strcpy(y_values[1], "1");
+	}
+	valid_poly = 1;
+
+	fclose(in);
+	in = NULL;
+	out = fopen("nfs.poly", "w");
+	if (out == NULL)
+	{
+		printf("nfs: unable to create nfs.poly: %s\n", strerror(errno));
+		goto done;
+	}
+	if (fprintf(out, "n: %s\nskew: %s\n", n_value, skew_value) < 0)
+		goto write_error;
+	for (int coeff = degree; coeff >= 0; coeff--)
+	{
+		if (fprintf(out, "c%d: %s\n", coeff,
+				c_values[coeff][0] == '\0' ? "0" : c_values[coeff]) < 0)
+			goto write_error;
+	}
+	if (fprintf(out, "Y1: %s\nY0: %s\n", y_values[1], y_values[0]) < 0)
+		goto write_error;
+	if (fclose(out) != 0)
+	{
+		out = NULL;
+		goto write_error_no_close;
+	}
+	out = NULL;
+	*sqside = side;
+	ok = 1;
+	goto done;
+
+write_error:
+	fclose(out);
+	out = NULL;
+write_error_no_close:
+	printf("nfs: failed writing nfs.poly\n");
+	remove("nfs.poly");
+
+done:
+	if (in != NULL)
+		fclose(in);
+	if (out != NULL)
+		fclose(out);
+	mpz_clear(parsed);
+	mpz_clear(negative_m);
+	if (!valid_poly)
+		printf("nfs: %s does not contain a valid polynomial for the matching input\n",
+			fobj->nfs_obj.job_infile);
+	return ok;
+}
+
 int select_side_from_norms(double a, double r, FILE *flog, int VFLAG)
 {
 	int side;
@@ -1153,20 +1354,27 @@ uint32_t parse_job_file(fact_obj_t *fobj, nfs_job_t *job)
  		{
  			if (strstr(substr + 5, "snfs")) // case sensitive
  			{
- 				job->snfs = malloc(sizeof(snfs_t));
-                is_snfs = 1;
- 				if (job->snfs == NULL)
- 				{
- 					printf("nfs: couldn't allocate memory!\n");
- 					exit(-1);
- 				} 
-                else if (fobj->VFLAG > 0)
-                {
-                    printf("nfs: found type: snfs\n");
-                    printf("nfs: initializing snfs poly\n");
-                }
+				is_snfs = 1;
+				if (job->snfs == NULL)
+				{
+					job->snfs = malloc(sizeof(snfs_t));
+					if (job->snfs == NULL)
+					{
+						printf("nfs: couldn't allocate memory!\n");
+						exit(-1);
+					}
+					if (fobj->VFLAG > 0)
+					{
+						printf("nfs: found type: snfs\n");
+						printf("nfs: initializing snfs poly\n");
+					}
+					snfs_init(job->snfs);
+				}
+				else if (fobj->VFLAG > 0)
+				{
+					printf("nfs: found type: snfs\n");
+				}
 				logprint(flog, "type: snfs\n");
- 				snfs_init(job->snfs);
  			}
 			continue;
 		}
@@ -1730,5 +1938,3 @@ void print_job(nfs_job_t *job, FILE *out)
 }
 
 #endif
-
-

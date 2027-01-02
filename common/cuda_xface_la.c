@@ -14,7 +14,7 @@ $Id$
 
 #include <cuda_xface_la.h>
 
-#ifdef  HAVE_LA_CUDA
+#if defined(HAVE_LA_CUDA) || defined(HAVE_CUDA_LA)
 
 /*------------------------------------------------------------------------*/
 void

@@ -121,7 +121,7 @@ extern "C" {
 	#endif
 #endif
 
-
+void copy_file(const char *source, const char *destination);
 
 /* loop alignment directives need to know whether
    we're using MSVC */

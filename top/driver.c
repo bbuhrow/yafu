@@ -42,6 +42,7 @@ code to the public domain.
 
 #if defined(__unix__)
 #include <termios.h>
+#include <poll.h>
 #elif defined(_MSC_VER)
 #include <io.h>         // _isatty
 #include <direct.h>     // _getcwd
@@ -1016,9 +1017,52 @@ void prepare_batchfile(char *input_exp)
 	return;
 }
 
+/* Return non-zero if stdin should be treated as real batchfile input rather
+   than an idle handle.  A non-tty stdin may still be empty (e.g. /dev/null
+   or an inherited closed pipe), and must not override a command-line
+   expression in that case. */
+static int stdin_has_data(void)
+{
+#if defined(__unix__)
+    struct pollfd pfd;
+    int c;
+
+    pfd.fd = fileno(stdin);
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) <= 0)
+        return 0;
+    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) == 0)
+        return 0;
+
+    /* Data may be followed by EOF (regular files and /dev/null report
+       readable too), so peek at one byte to tell a real redirect from an
+       idle stdin. */
+    c = getc(stdin);
+    if (c == EOF)
+        return 0;
+    ungetc(c, stdin);
+    return 1;
+#elif defined(WIN32) && !defined(__MINGW32__)
+    /* Native Windows: a redirected file is seekable while an idle pipe
+       is not, so keep the original seek-based test. */
+    fseek(stdin, -1, SEEK_END);
+    if (ftell(stdin) >= 0)
+    {
+        rewind(stdin);
+        return 1;
+    }
+    return 0;
+#else
+    return 1;
+#endif
+}
+
 int check_expression(options_t* options)
 {
     int is_cmdline_run = 0;
+    int non_tty = 0;
+    int use_stdin = 0;
 
     if (strlen(options->inputExpr) > 0)
     {
@@ -1029,54 +1073,34 @@ int check_expression(options_t* options)
 #ifdef NO_PIPE
 
 #else
-    // now check for incoming pipes or redirects.  If we see one, ignore the
-    // command line expression and process the pipe/redirect.
-
-    // Different ways to detect depending on the environment.  Here's an attempt
-    // to cover them; msys2 is difficult.
-    // if running in a MSYS2 fake console:
-    // from https://github.com/nodejs/node/issues/3006
-    // When running node in a fake console, it's useful to imagine that you're running it 
-    // with input and output redirected to files(e.g.node foobar.js <infile.txt >outfile.txt).
-    // That's basically what node thinks is going on (a pipe and a file look more-or-less 
-    // the same to node). Things that would work with file redirections 
-    // will work in the fake console.
-    //
-    // not sure how to sort it out in the case of msys2.  recommended running in normal
-    // windows cmd terminal once it is built.
-    // detect if stdin is a pipe
-    // http://stackoverflow.com/questions/1312922/detect-if-stdin-is-a-terminal-or-pipe-in-c-c-qt
-    // But this doesn't work if we are running in a msys console because of how
-    // they interface with stdin/out/err through pipes, so there will always
-    // be a pipe.
-    // https://github.com/msys2/msys2/wiki/Porting
+    // check for incoming pipes or redirects.  An idle non-tty stdin (for
+    // example /dev/null or a pipe inherited from a parent process) should
+    // not override a command-line expression.
 #if defined(__MINGW32__)
-    // I'm not sure how to detect at runtime if this is an msys shell.
-    // So unfortunately if we compile with mingw we basically have to remove 
-    // the ability to process from pipes or redirects.  should be able to use 
-    // batchfiles via command line switch still.
-    if (0)
-    {
-		
-#elif defined(WIN32) 
-    if (_isatty(_fileno(stdin)) == 0)
-    {
-        fseek(stdin, -1, SEEK_END);
-        if (ftell(stdin) >= 0)
-        {
-            rewind(stdin);
+    // msys always reports a pipe, so leave stdin processing disabled
+    non_tty = 0;
+#elif defined(WIN32)
+    non_tty = (_isatty(_fileno(stdin)) == 0);
 #else
-        if (isatty(fileno(stdin)) == 0)
-        {
+    non_tty = (isatty(fileno(stdin)) == 0);
 #endif
 
-            // ok, we also have incoming data.  This is just
-            // batchfile mode with the batchfile = stdin.
-            is_cmdline_run = 2;
-        }
-#if defined(WIN32) && !defined(__MINGW32__)		//not complete, but ok for now
+    if (non_tty && (strlen(options->batchfile) == 0))
+    {
+        if (is_cmdline_run == 0)
+            use_stdin = 1;
+        else if (stdin_has_data())
+            use_stdin = 1;
+        else if (strchr(options->inputExpr, '@') != NULL)
+            use_stdin = 1;
     }
-#endif
+
+    if (use_stdin)
+    {
+        // ok, we also have incoming data.  This is just
+        // batchfile mode with the batchfile = stdin.
+        is_cmdline_run = 2;
+    }
     else
     {
         // no incoming data, just execute the provided expression, if any,
@@ -1089,13 +1113,9 @@ int check_expression(options_t* options)
             is_cmdline_run = 3;
         }
     }
-
-//#if defined(__MINGW32__)
-//    }
-//#endif
 #endif
 
-	return is_cmdline_run;
+    return is_cmdline_run;
 
 }
 

@@ -28,7 +28,7 @@ SOFTWARE.
 #include "microecm.h"
 #include "batch_factor.h"
 #include "gpu_cofactorization.h"
-
+#include "arith/limb/gmp_u64.h"
 #include "kmpqs/kmpqs.h"
 #include "cofactorize.h"
 
@@ -1602,7 +1602,7 @@ device_thread_ctx_t* gpu_ctx_init(device_ctx_t* d) {
 	   threads share the same context causes problems
 	   with the sort engine, because apparently it
 	   changes the GPU cache size on the fly */
-#if toolkit_version >= 13
+#if toolkit_version >= 13 || CUDA_VERSION >= 13000
 	CUctxCreateParams* ctxCreateParams;
 
 	CUDA_TRY(cuCtxCreate(&t->gpu_context,

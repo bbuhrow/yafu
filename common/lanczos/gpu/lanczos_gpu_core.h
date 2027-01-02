@@ -186,6 +186,11 @@ store_bypassL1(uint64 x, uint64 *addr)
 extern "C" {
 #endif
 
+#include <stdint.h>
+#ifndef uint32
+typedef uint32_t uint32;
+#endif
+
 #define MATMUL_THREADS 256
 
 typedef union {
